@@ -466,7 +466,8 @@ def test_benchmark_harness_smoke(tmp_path: Path) -> None:
         "zstd_block_4k",
         "zstd_whole_l3",
         "zstd_whole_l19",
-        "tokzip",
+        "tokzip_v1",
+        "tokzip_v2",
     ]
     assert list(codecs.keys()) == expected_codecs
 
@@ -476,12 +477,13 @@ def test_benchmark_harness_smoke(tmp_path: Path) -> None:
         assert entry["compressed_bytes"] > 0
         assert entry["decode_1t_mb_s"] > 0
 
-    assert codecs["tokzip"]["compressed_bytes"] < codecs["raw_u16"]["compressed_bytes"]
-    assert codecs["tokzip"]["compressed_bytes"] < codecs["zstd_block_4k"]["compressed_bytes"]
-    assert codecs["tokzip"]["decode_mt_mb_s"] > 0
-    assert codecs["tokzip"]["decode_read_all_mb_s"] > 0
+    for tz_name in ("tokzip_v1", "tokzip_v2"):
+        assert codecs[tz_name]["compressed_bytes"] < codecs["raw_u16"]["compressed_bytes"]
+        assert codecs[tz_name]["compressed_bytes"] < codecs["zstd_block_4k"]["compressed_bytes"]
+        assert codecs[tz_name]["decode_mt_mb_s"] > 0
+        assert codecs[tz_name]["decode_read_all_mb_s"] > 0
+        assert codecs[tz_name]["seek_p50_ms"] is not None
     assert codecs["zstd_block_4k"]["decode_mt_mb_s"] > 0
-    assert codecs["tokzip"]["seek_p50_ms"] is not None
     assert codecs["zstd_block_4k"]["seek_p50_ms"] is not None
     assert codecs["raw_u16"]["seek_p50_ms"] is not None
     for non_seekable in ("lz4", "snappy", "zstd_whole_l3", "zstd_whole_l19"):

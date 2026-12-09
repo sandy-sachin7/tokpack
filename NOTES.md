@@ -87,3 +87,49 @@ Periodic log of decisions, benchmarks, dead ends, and milestones for `tokzip`.
 
 - **Rayon `read_all()` throughput:** `984.8 MB/s`.
 - **Scientific insight:** On real FineWeb GPT-2 tokens, `tokzip`'s token-native order-0 rANS (`48.36 MB`, `11.53 bits/tok`) beats both `zstd_block_4k` (`49.64 MB`, `11.84 bits/tok`) and `zstd_whole_l3` (`48.63 MB`, `11.59 bits/tok`) on size while decoding faster (`579.5 MB/s` 1T vs `480.8 MB/s` for `zstd_whole_l3` and `363.0 MB/s` for `zstd_whole_l19`) and using half the peak RSS (`86.8 MB` vs `132.5–219.3 MB` for whole-shard codecs). Byte-level `zstd` splits each 16-bit token across unaligned low/high bytes, wasting entropy in level-3/4K-block mode; meanwhile `zstd_whole_l19` drops to `40.45 MB` (`9.64 bits/tok`) by exploiting multi-token phrases and collocations across a large sliding window (losing seekability and falling to `363.0 MB/s`). That `1.89 bits/tok` gap between order-0 (`11.53`) and `zstd_whole_l19` (`9.64`) motivates v1.1 `CodecId = 2` (order-1 bigram / token-LZ) inside each 4K-token block.
+
+## 2026-12-10 — Layer 1.5 `tokzip_v2` (`bigram_lz`) vs `zstd_whole_l19` on Real 64 MiB FineWeb
+
+- **Harness:** Updated `benchmarks/bench_layer1.py` to benchmark 8 codecs (`raw_u16`/`raw_u32`, `lz4`, `snappy`, `zstd_block_4k` using `--block-tokens`, `zstd_whole_l3`, `zstd_whole_l19`, `tokzip_v1` [`rans_order0`], `tokzip_v2` [`bigram_lz`]) with uniform decimal MB (`1 MB = 10^6 B`), isolated `/proc/self/clear_refs` + `VmHWM` memory measurement, pooled MT streaming, disjoint warm-up seeks, and full-stream SHA-256 verification.
+- **Dataset:** `/tmp/fineweb_real_64mib.bin`, `33,554,432` real FineWeb GPT-2 `uint16` tokens (`67.11 MB`), `cpus=12`.
+
+### `block_tokens = 4096`
+
+- **Command:** `.venv/bin/python benchmarks/bench_layer1.py --input /tmp/fineweb_real_64mib.bin --dtype uint16 --vocab-size 50257 --block-tokens 4096 --seed 42 --seek-iters 1000`
+
+| Codec | Size (MB) | % Raw | B/tok | bits/tok | 1T Dec (MB/s) | MT Dec (MB/s) | Seek p50 (ms) | Seek p99 (ms) | RSS Δ (MB) | Peak RSS (MB) | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `raw_u16` | 67.11 | 100.00% | 2.000 | 16.00 | 15440.6 | N/A | 0.0012 | 0.0017 | 67.7 | 91.3 | PASS |
+| `lz4` | 61.03 | 90.94% | 1.819 | 14.55 | 700.4 | N/A | N/A | N/A | 196.0 | 220.0 | PASS |
+| `snappy` | 63.98 | 95.33% | 1.907 | 15.25 | 1249.5 | N/A | N/A | N/A | 132.2 | 158.0 | PASS |
+| `zstd_block_4k` | 49.64 | 73.97% | 1.479 | 11.84 | 676.2 | 2074.1 | 0.0265 | 0.0348 | 50.1 | 87.1 | PASS |
+| `zstd_whole_l3` | 48.63 | 72.46% | 1.449 | 11.59 | 688.0 | N/A | N/A | N/A | 116.9 | 141.0 | PASS |
+| `zstd_whole_l19` | 40.45 | 60.28% | 1.206 | 9.64 | 536.3 | N/A | N/A | N/A | 108.7 | 132.9 | PASS |
+| `tokzip_v1` | 48.36 | 72.06% | 1.441 | 11.53 | 589.1 | 1531.5 | 0.0269 | 0.0335 | 49.5 | 87.0 | PASS |
+| `tokzip_v2` | 39.30 | 58.57% | 1.171 | 9.37 | 254.8 | 1320.8 | 0.0627 | 0.0872 | 42.5 | 80.0 | PASS |
+
+- **Rayon full-shard `read_all()` throughput:** `tokzip_v1 = 1105.2 MB/s`, `tokzip_v2 = 864.4 MB/s`.
+- **Encode time (MT):** `tokzip_v1 = 0.17s (393.4 MB/s)`, `tokzip_v2 = 0.84s (79.6 MB/s)`, `zstd_whole_l19 = 16.67s (4.0 MB/s)`.
+
+### `block_tokens = 16384` (note: `zstd_block_4k` row uses `block_tokens = 16384` here)
+
+- **Command:** `.venv/bin/python benchmarks/bench_layer1.py --input /tmp/fineweb_real_64mib.bin --dtype uint16 --vocab-size 50257 --block-tokens 16384 --seed 42 --seek-iters 1000`
+
+| Codec | Size (MB) | % Raw | B/tok | bits/tok | 1T Dec (MB/s) | MT Dec (MB/s) | Seek p50 (ms) | Seek p99 (ms) | RSS Δ (MB) | Peak RSS (MB) | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `raw_u16` | 67.11 | 100.00% | 2.000 | 16.00 | 22776.2 | N/A | 0.0024 | 0.0045 | 68.1 | 91.8 | PASS |
+| `lz4` | 61.03 | 90.94% | 1.819 | 14.55 | 703.5 | N/A | N/A | N/A | 196.4 | 220.2 | PASS |
+| `snappy` | 63.98 | 95.33% | 1.907 | 15.25 | 1251.7 | N/A | N/A | N/A | 132.4 | 158.2 | PASS |
+| `zstd_block_4k` | 49.84 | 74.26% | 1.485 | 11.88 | 939.6 | 6362.7 | 0.0746 | 0.0834 | 50.5 | 87.5 | PASS |
+| `zstd_whole_l3` | 48.63 | 72.46% | 1.449 | 11.59 | 682.4 | N/A | N/A | N/A | 117.2 | 141.3 | PASS |
+| `zstd_whole_l19` | 40.45 | 60.28% | 1.206 | 9.64 | 537.6 | N/A | N/A | N/A | 108.7 | 132.8 | PASS |
+| `tokzip_v1` | 48.21 | 71.84% | 1.437 | 11.49 | 633.5 | 4098.6 | 0.1038 | 0.1593 | 49.4 | 86.8 | PASS |
+| `tokzip_v2` | 38.94 | 58.03% | 1.161 | 9.29 | 269.5 | 2072.5 | 0.2381 | 0.3844 | 42.1 | 79.6 | PASS |
+
+- **Rayon full-shard `read_all()` throughput:** `tokzip_v1 = 1091.1 MB/s`, `tokzip_v2 = 868.8 MB/s`.
+- **Encode time (MT):** `tokzip_v1 = 0.17s (393.0 MB/s)`, `tokzip_v2 = 0.86s (78.0 MB/s)`, `zstd_whole_l19 = 16.22s (4.1 MB/s)`.
+
+- **Findings (`tokzip_v2` vs `tokzip_v1` vs `zstd_whole_l19`):**
+  - **Size & encode speed:** `tokzip_v2` compresses real FineWeb tokens to `39.30 MB` (`58.57%` raw, `9.37 bits/tok`) at 4K blocks and `38.94 MB` (`58.03%` raw, `9.29 bits/tok`) at 16K blocks — beating non-seekable `zstd_whole_l19` (`40.45 MB`, `60.28%`, `9.64 bits/tok`) by `1.15 MB` (`-0.27 bits/tok`) at 4K and `1.51 MB` (`-0.35 bits/tok`) at 16K, and beating `tokzip_v1` (`48.36 MB`) by `9.06 MB` (`-2.16 bits/tok`) while encoding ~20x faster than `zstd_whole_l19` (`0.84s` vs `16.67s`).
+  - **Memory & seekability:** `tokzip_v2` achieves the lowest streaming memory of all codecs (`42.5 MB` RSS Δ, `80.0 MB` Peak RSS vs `132.9 MB` for `zstd_whole_l19`) while preserving O(1) random-access block seeks (`0.0627 ms` p50, `0.0872 ms` p99 at 4K blocks).
+  - **1T decode gap (honest assessment):** `tokzip_v2` decodes at `254.8 MB/s` 1T (`269.5 MB/s` at 16K) — below the `>= 500 MB/s` single-thread gate (whereas `tokzip_v1` hits `589.1 MB/s` 1T). Multi-threaded decode remains fast (`1320.8 MB/s` pooled MT and `864.4 MB/s` Rayon `read_all()` at 4K; `2072.5 MB/s` pooled MT at 16K), making `tokzip_v2` well-suited for `DataLoader` training pipelines while leaving single-core Stage-2 bigram/LZ decode optimization as clear follow-up work if `>= 500 MB/s` 1T is required for `v2`.

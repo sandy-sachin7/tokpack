@@ -34,7 +34,8 @@ CODEC_ORDER_TEMPLATE = (
     "zstd_block_4k",
     "zstd_whole_l3",
     "zstd_whole_l19",
-    "tokzip",
+    "tokzip_v1",
+    "tokzip_v2",
 )
 
 
@@ -637,7 +638,7 @@ def _run_rss_worker(
                 _ = dctx.decompress(mv)
             finally:
                 mv.release()
-    elif codec == "tokzip":
+    elif codec in ("tokzip_v1", "tokzip_v2"):
         import tokzip
 
         cleared, pre_mem = _begin_measure()
@@ -879,7 +880,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         zstd4k_path = work_dir / "shard.zstd4k"
         zstd_l3_path = work_dir / "shard.zst3"
         zstd_l19_path = work_dir / "shard.zst19"
-        tzp_path = work_dir / "shard.tzp"
+        tzp_specs = (
+            ("tokzip_v1", "rans_order0", work_dir / "shard_v1.tzp"),
+            ("tokzip_v2", "bigram_lz", work_dir / "shard_v2.tzp"),
+        )
+        encode_times_s: dict[str, float] = {}
 
         # Encode all compressed baselines from raw mmap
         with raw_path.open("rb") as rf, mmap.mmap(
@@ -895,19 +900,25 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 zstd_l3_path.write_bytes(
                     zstd.ZstdCompressor(level=3, threads=-1).compress(raw_mv)
                 )
+                t0 = time.perf_counter()
                 zstd_l19_path.write_bytes(
                     zstd.ZstdCompressor(level=19, threads=-1).compress(raw_mv)
                 )
+                encode_times_s["zstd_whole_l19"] = time.perf_counter() - t0
             finally:
                 raw_mv.release()
 
-            tokzip.encode_bin(
-                raw_path,
-                tzp_path,
-                args.dtype,
-                vocab_size=args.vocab_size,
-                block_tokens=args.block_tokens,
-            )
+            for tz_name, tz_codec, tz_path in tzp_specs:
+                t0 = time.perf_counter()
+                tokzip.encode_bin(
+                    raw_path,
+                    tz_path,
+                    args.dtype,
+                    vocab_size=args.vocab_size,
+                    block_tokens=args.block_tokens,
+                    codec=tz_codec,
+                )
+                encode_times_s[tz_name] = time.perf_counter() - t0
 
             results: dict[str, CodecMetrics] = {}
 
@@ -1033,48 +1044,55 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 block_tokens=args.block_tokens,
             )
 
-            # 7. tokzip
-            shard = tokzip.TzpShard(tzp_path)
-            tsha_ok = _verify_tokzip(shard, raw_sha256)
-            tdec_1t = _measure_throughput(
-                lambda: _decode_tokzip_1t(shard), raw_bytes
-            )
-            mt_workers = max(1, min(cpu_count, shard.num_blocks))
-            with ThreadPoolExecutor(max_workers=mt_workers) as pool:
-                tdec_mt = _measure_throughput(
-                    lambda: _decode_tokzip_mt(pool, shard, mt_workers),
-                    raw_bytes,
+            # 7-8. tokzip_v1 (rans_order0) & tokzip_v2 (bigram_lz)
+            for tz_name, _tz_codec, tz_path in tzp_specs:
+                shard = tokzip.TzpShard(tz_path)
+                tsha_ok = _verify_tokzip(shard, raw_sha256)
+                tdec_1t = _measure_throughput(
+                    lambda s=shard: _decode_tokzip_1t(s), raw_bytes
                 )
-            tdec_read_all = _measure_throughput(
-                lambda: shard.read_all().nbytes, raw_bytes
-            )
-            tseek_p50, tseek_p99 = _measure_seeks(
-                shard.read_range,
-                raw_mm,
-                elem_bytes,
-                np_dtype,
-                total_tokens,
-                seek_window,
-                args.seed,
-                args.seek_iters,
-            )
-            results["tokzip"] = _build_metrics(
-                codec="tokzip",
-                artifact_path=tzp_path,
-                raw_bytes=raw_bytes,
-                total_tokens=total_tokens,
-                raw_utf8_bytes=raw_utf8_bytes,
-                decode_1t_mb_s=tdec_1t,
-                decode_mt_mb_s=tdec_mt,
-                decode_read_all_mb_s=tdec_read_all,
-                seek_p50_ms=tseek_p50,
-                seek_p99_ms=tseek_p99,
-                sha256_ok=tsha_ok,
-                dtype_name=args.dtype,
-                block_tokens=args.block_tokens,
-            )
+                mt_workers = max(1, min(cpu_count, shard.num_blocks))
+                with ThreadPoolExecutor(max_workers=mt_workers) as pool:
+                    tdec_mt = _measure_throughput(
+                        lambda p=pool, s=shard, w=mt_workers: _decode_tokzip_mt(
+                            p, s, w
+                        ),
+                        raw_bytes,
+                    )
+                tdec_read_all = _measure_throughput(
+                    lambda s=shard: s.read_all().nbytes, raw_bytes
+                )
+                tseek_p50, tseek_p99 = _measure_seeks(
+                    shard.read_range,
+                    raw_mm,
+                    elem_bytes,
+                    np_dtype,
+                    total_tokens,
+                    seek_window,
+                    args.seed,
+                    args.seek_iters,
+                )
+                results[tz_name] = _build_metrics(
+                    codec=tz_name,
+                    artifact_path=tz_path,
+                    raw_bytes=raw_bytes,
+                    total_tokens=total_tokens,
+                    raw_utf8_bytes=raw_utf8_bytes,
+                    decode_1t_mb_s=tdec_1t,
+                    decode_mt_mb_s=tdec_mt,
+                    decode_read_all_mb_s=tdec_read_all,
+                    seek_p50_ms=tseek_p50,
+                    seek_p99_ms=tseek_p99,
+                    sha256_ok=tsha_ok,
+                    dtype_name=args.dtype,
+                    block_tokens=args.block_tokens,
+                )
 
     ordered_results = {name: results[name] for name in codec_names}
+    encode_mb_s = {
+        name: round((raw_bytes / 1e6) / dt, 1) if dt > 0 else 0.0
+        for name, dt in encode_times_s.items()
+    }
     report = {
         "metadata": {
             "source": source_desc,
@@ -1088,6 +1106,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "seed": args.seed,
             "seek_iters": args.seek_iters,
             "cpu_count": cpu_count,
+            "encode_times_s": {k: round(v, 3) for k, v in encode_times_s.items()},
+            "encode_mb_s": encode_mb_s,
         },
         "codecs": {name: asdict(metrics) for name, metrics in ordered_results.items()},
     }
@@ -1101,12 +1121,23 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         f"block_tokens={args.block_tokens}, seeks={args.seek_iters}, cpus={cpu_count}\n"
     )
     print(table)
-    tokzip_read_all = ordered_results["tokzip"].decode_read_all_mb_s
-    if tokzip_read_all is not None:
+    read_all_parts = [
+        f"{tz_name}={ordered_results[tz_name].decode_read_all_mb_s:.1f} MB/s"
+        for tz_name in ("tokzip_v1", "tokzip_v2")
+        if ordered_results[tz_name].decode_read_all_mb_s is not None
+    ]
+    if read_all_parts:
         print(
-            f"\nNote: tokzip Rayon full-shard read_all() throughput = {tokzip_read_all:.1f} MB/s "
+            f"\nNote: Rayon full-shard read_all() throughput: {', '.join(read_all_parts)} "
             f"(MT Dec column above uses pooled per-block streaming for apples-to-apples comparison)."
         )
+    encode_parts = [
+        f"{name}={encode_times_s[name]:.2f}s ({encode_mb_s[name]:.1f} MB/s)"
+        for name in ("tokzip_v1", "tokzip_v2", "zstd_whole_l19")
+        if name in encode_times_s
+    ]
+    if encode_parts:
+        print(f"Note: Encode time (MT): {', '.join(encode_parts)}.")
 
     if args.json_out is not None:
         out_path = Path(args.json_out)
