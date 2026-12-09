@@ -45,6 +45,7 @@ class CodecMetrics:
     bits_per_utf8_byte: float | None
     decode_1t_mb_s: float
     decode_mt_mb_s: float | None
+    decode_read_all_mb_s: float | None
     seek_p50_ms: float | None
     seek_p99_ms: float | None
     peak_alloc_mb: float
@@ -118,6 +119,97 @@ def _generate_synthetic_zipf(
     return total_tokens, total_tokens * elem_bytes, h.hexdigest()
 
 
+def _download_fineweb_tokens(
+    dst_path: Path,
+    target_mb: float,
+    dtype_name: str,
+    vocab_size: int,
+) -> tuple[int, int, int, str]:
+    """Stream FineWeb sample-10BT rows via HF datasets-server and tokenize with gpt2."""
+    import numpy as np
+    import requests
+    import tiktoken
+
+    if target_mb <= 0:
+        raise ValueError("--download-fineweb-mb must be > 0")
+
+    enc = tiktoken.get_encoding("gpt2")
+    if vocab_size < enc.n_vocab:
+        raise ValueError(
+            f"gpt2 encoding requires --vocab-size >= {enc.n_vocab}, got {vocab_size}"
+        )
+    if dtype_name == "uint16" and vocab_size > 65536:
+        raise ValueError("vocab_size > 65536 requires --dtype uint32")
+
+    np_dtype, elem_bytes, _ = _dtype_info(dtype_name)
+    target_bytes = max(elem_bytes, int(round(target_mb * 1024 * 1024)))
+    target_tokens = max(1, target_bytes // elem_bytes)
+
+    url = "https://datasets-server.huggingface.co/rows"
+    eot = enc.eot_token
+    offset = 0
+    page_size = 100
+    total_tokens = 0
+    raw_utf8_bytes = 0
+    h = hashlib.sha256()
+
+    session = requests.Session()
+    try:
+        with dst_path.open("wb") as f:
+            while total_tokens < target_tokens:
+                try:
+                    resp = session.get(
+                        url,
+                        params={
+                            "dataset": "HuggingFaceFW/fineweb",
+                            "config": "sample-10BT",
+                            "split": "train",
+                            "offset": offset,
+                            "length": page_size,
+                        },
+                        timeout=30,
+                    )
+                    resp.raise_for_status()
+                    payload = resp.json()
+                except (requests.RequestException, ValueError) as exc:
+                    raise RuntimeError(
+                        f"failed to download FineWeb rows from Hugging Face (check network access): {exc}"
+                    ) from exc
+
+                rows = payload.get("rows") or []
+                if not rows:
+                    break
+
+                batch_tokens: list[int] = []
+                for item in rows:
+                    text = item.get("row", {}).get("text", "")
+                    if not text:
+                        continue
+                    doc_utf8 = len(text.encode("utf-8"))
+                    toks = enc.encode_ordinary(text)
+                    toks.append(eot)
+                    raw_utf8_bytes += doc_utf8
+                    batch_tokens.extend(toks)
+                    if total_tokens + len(batch_tokens) >= target_tokens:
+                        break
+
+                if batch_tokens:
+                    arr = np.asarray(batch_tokens, dtype=np_dtype)
+                    raw = arr.tobytes()
+                    f.write(raw)
+                    h.update(raw)
+                    total_tokens += len(batch_tokens)
+
+                offset += len(rows)
+    finally:
+        session.close()
+
+    if total_tokens == 0:
+        raise RuntimeError("FineWeb download returned 0 tokens")
+
+    return total_tokens, total_tokens * elem_bytes, raw_utf8_bytes, h.hexdigest()
+
+
 def _load_zstd_block_index(mm: mmap.mmap) -> tuple[np.ndarray, int]:
     """Parse [frames][end_offsets: num_blocks * u64][num_blocks: u64] footer."""
     import numpy as np
@@ -180,17 +272,14 @@ def _decode_zstd_block_1t(mm: mmap.mmap, end_offsets: np.ndarray, num_blocks: in
     return total
 
 
-def _decode_zstd_block_mt(
-    mm: mmap.mmap,
-    end_offsets: np.ndarray,
+def _decode_blocks_mt(
+    pool: ThreadPoolExecutor,
     num_blocks: int,
     workers: int,
+    worker_fn: Callable[[int, int], int],
 ) -> int:
-    import zstandard as zstd
-
     if num_blocks == 0:
         return 0
-    mv = memoryview(mm)
     num_workers = max(1, min(workers, num_blocks))
     ranges: list[tuple[int, int]] = []
     base, rem = divmod(num_blocks, num_workers)
@@ -199,6 +288,17 @@ def _decode_zstd_block_mt(
         span = base + (1 if w < rem else 0)
         ranges.append((cur, cur + span))
         cur += span
+    return sum(pool.map(lambda r: worker_fn(r[0], r[1]), ranges))
+
+
+def _decode_zstd_block_mt(
+    pool: ThreadPoolExecutor,
+    mv: memoryview,
+    end_offsets: np.ndarray,
+    num_blocks: int,
+    workers: int,
+) -> int:
+    import zstandard as zstd
 
     def _worker(start_b: int, end_b: int) -> int:
         dctx = zstd.ZstdDecompressor()
@@ -211,11 +311,21 @@ def _decode_zstd_block_mt(
             prev = end
         return local_total
 
-    try:
-        with ThreadPoolExecutor(max_workers=num_workers) as pool:
-            return sum(pool.map(lambda r: _worker(r[0], r[1]), ranges))
-    finally:
-        mv.release()
+    return _decode_blocks_mt(pool, num_blocks, workers, _worker)
+
+
+def _decode_tokzip_mt(
+    pool: ThreadPoolExecutor,
+    shard: tokzip.TzpShard,
+    workers: int,
+) -> int:
+    def _worker(start_b: int, end_b: int) -> int:
+        local_total = 0
+        for b in range(start_b, end_b):
+            local_total += shard.read_block(b).nbytes
+        return local_total
+
+    return _decode_blocks_mt(pool, shard.num_blocks, workers, _worker)
 
 
 def _verify_zstd_block(mm: mmap.mmap, end_offsets: np.ndarray, num_blocks: int, expected_sha256: str) -> bool:
@@ -380,6 +490,17 @@ def _rss_mb_from_rusage() -> float:
     return maxrss / 1024.0
 
 
+def _reset_proc_hwm() -> bool:
+    clear_path = Path("/proc/self/clear_refs")
+    if not clear_path.exists():
+        return False
+    try:
+        clear_path.write_text("5\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
 def _run_rss_worker(
     codec: str,
     artifact_path: Path,
@@ -391,16 +512,20 @@ def _run_rss_worker(
     raw_name = "raw_u16" if dtype_name == "uint16" else "raw_u32"
     block_bytes = block_tokens * elem_bytes
 
-    if codec == raw_name:
-        pre_mem = _read_proc_mem_mb()
+    def _begin_measure() -> tuple[bool, tuple[float, float] | None]:
+        cleared = _reset_proc_hwm()
+        pre = _read_proc_mem_mb()
         tracemalloc.start()
+        return cleared, pre
+
+    if codec == raw_name:
+        cleared, pre_mem = _begin_measure()
         with artifact_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             _decode_raw_1t(mm, raw_bytes, block_bytes)
     elif codec == "lz4":
         import lz4.frame
 
-        pre_mem = _read_proc_mem_mb()
-        tracemalloc.start()
+        cleared, pre_mem = _begin_measure()
         with artifact_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             mv = memoryview(mm)
             try:
@@ -410,8 +535,7 @@ def _run_rss_worker(
     elif codec == "snappy":
         import cramjam
 
-        pre_mem = _read_proc_mem_mb()
-        tracemalloc.start()
+        cleared, pre_mem = _begin_measure()
         with artifact_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             mv = memoryview(mm)
             try:
@@ -422,8 +546,7 @@ def _run_rss_worker(
         import numpy as np  # noqa: F401
         import zstandard as zstd  # noqa: F401
 
-        pre_mem = _read_proc_mem_mb()
-        tracemalloc.start()
+        cleared, pre_mem = _begin_measure()
         with artifact_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             end_offsets, num_blocks = _load_zstd_block_index(mm)
             _decode_zstd_block_1t(mm, end_offsets, num_blocks)
@@ -431,8 +554,7 @@ def _run_rss_worker(
         import zstandard as zstd
 
         dctx = zstd.ZstdDecompressor()
-        pre_mem = _read_proc_mem_mb()
-        tracemalloc.start()
+        cleared, pre_mem = _begin_measure()
         with artifact_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             mv = memoryview(mm)
             try:
@@ -442,8 +564,7 @@ def _run_rss_worker(
     elif codec == "tokzip":
         import tokzip
 
-        pre_mem = _read_proc_mem_mb()
-        tracemalloc.start()
+        cleared, pre_mem = _begin_measure()
         shard = tokzip.TzpShard(artifact_path)
         _decode_tokzip_1t(shard)
     else:
@@ -454,7 +575,10 @@ def _run_rss_worker(
     post_mem = _read_proc_mem_mb()
     if post_mem is not None and pre_mem is not None:
         peak_rss_mb = post_mem[1]
-        rss_delta_mb = max(0.0, post_mem[1] - pre_mem[0])
+        if cleared or post_mem[1] > pre_mem[1]:
+            rss_delta_mb = max(0.0, post_mem[1] - pre_mem[0])
+        else:
+            rss_delta_mb = max(0.0, post_mem[0] - pre_mem[0])
     else:
         peak_rss_mb = _rss_mb_from_rusage()
         rss_delta_mb = peak_rss_mb
@@ -511,6 +635,7 @@ def _build_metrics(
     raw_utf8_bytes: int | None,
     decode_1t_mb_s: float,
     decode_mt_mb_s: float | None,
+    decode_read_all_mb_s: float | None = None,
     seek_p50_ms: float | None,
     seek_p99_ms: float | None,
     sha256_ok: bool,
@@ -537,6 +662,9 @@ def _build_metrics(
         else None,
         decode_1t_mb_s=round(decode_1t_mb_s, 1),
         decode_mt_mb_s=round(decode_mt_mb_s, 1) if decode_mt_mb_s is not None else None,
+        decode_read_all_mb_s=round(decode_read_all_mb_s, 1)
+        if decode_read_all_mb_s is not None
+        else None,
         seek_p50_ms=round(seek_p50_ms, 4) if seek_p50_ms is not None else None,
         seek_p99_ms=round(seek_p99_ms, 4) if seek_p99_ms is not None else None,
         peak_alloc_mb=peak_alloc_mb,
@@ -618,6 +746,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         work_dir = Path(args.work_dir) if args.work_dir else Path(tmp_dir_str)
         work_dir.mkdir(parents=True, exist_ok=True)
 
+        raw_utf8_bytes = args.raw_utf8_bytes
         if args.input is not None:
             raw_path = Path(args.input).resolve()
             if not raw_path.exists():
@@ -630,6 +759,17 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             total_tokens = raw_bytes // elem_bytes
             raw_sha256 = _sha256_file(raw_path)
             source_desc = str(raw_path)
+        elif args.download_fineweb_mb is not None:
+            raw_path = work_dir / f"fineweb_{args.dtype}.bin"
+            total_tokens, raw_bytes, dl_utf8_bytes, raw_sha256 = _download_fineweb_tokens(
+                raw_path,
+                target_mb=args.download_fineweb_mb,
+                dtype_name=args.dtype,
+                vocab_size=args.vocab_size,
+            )
+            if raw_utf8_bytes is None:
+                raw_utf8_bytes = dl_utf8_bytes
+            source_desc = f"fineweb_sample10BT_{args.download_fineweb_mb:g}MiB"
         else:
             raw_path = work_dir / f"synthetic_{args.dtype}.bin"
             total_tokens, raw_bytes, raw_sha256 = _generate_synthetic_zipf(
@@ -700,7 +840,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 artifact_path=raw_path,
                 raw_bytes=raw_bytes,
                 total_tokens=total_tokens,
-                raw_utf8_bytes=args.raw_utf8_bytes,
+                raw_utf8_bytes=raw_utf8_bytes,
                 decode_1t_mb_s=_measure_throughput(
                     lambda: _decode_raw_1t(raw_mm, raw_bytes, block_bytes), raw_bytes
                 ),
@@ -736,7 +876,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     artifact_path=cpath,
                     raw_bytes=raw_bytes,
                     total_tokens=total_tokens,
-                    raw_utf8_bytes=args.raw_utf8_bytes,
+                    raw_utf8_bytes=raw_utf8_bytes,
                     decode_1t_mb_s=dec_1t,
                     decode_mt_mb_s=None,
                     seek_p50_ms=None,
@@ -756,15 +896,17 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     lambda: _decode_zstd_block_1t(zmm, end_offsets, num_blocks),
                     raw_bytes,
                 )
-                zdec_mt = _measure_throughput(
-                    lambda: _decode_zstd_block_mt(
-                        zmm, end_offsets, num_blocks, cpu_count
-                    ),
-                    raw_bytes,
-                )
                 zmv = memoryview(zmm)
                 zdctx = zstd.ZstdDecompressor()
                 try:
+                    mt_workers = max(1, min(cpu_count, num_blocks))
+                    with ThreadPoolExecutor(max_workers=mt_workers) as pool:
+                        zdec_mt = _measure_throughput(
+                            lambda: _decode_zstd_block_mt(
+                                pool, zmv, end_offsets, num_blocks, mt_workers
+                            ),
+                            raw_bytes,
+                        )
                     zseek_p50, zseek_p99 = _measure_seeks(
                         lambda s, w: _seek_zstd_block(
                             zmv,
@@ -792,7 +934,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 artifact_path=zstd4k_path,
                 raw_bytes=raw_bytes,
                 total_tokens=total_tokens,
-                raw_utf8_bytes=args.raw_utf8_bytes,
+                raw_utf8_bytes=raw_utf8_bytes,
                 decode_1t_mb_s=zdec_1t,
                 decode_mt_mb_s=zdec_mt,
                 seek_p50_ms=zseek_p50,
@@ -808,7 +950,13 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             tdec_1t = _measure_throughput(
                 lambda: _decode_tokzip_1t(shard), raw_bytes
             )
-            tdec_mt = _measure_throughput(
+            mt_workers = max(1, min(cpu_count, shard.num_blocks))
+            with ThreadPoolExecutor(max_workers=mt_workers) as pool:
+                tdec_mt = _measure_throughput(
+                    lambda: _decode_tokzip_mt(pool, shard, mt_workers),
+                    raw_bytes,
+                )
+            tdec_read_all = _measure_throughput(
                 lambda: shard.read_all().nbytes, raw_bytes
             )
             tseek_p50, tseek_p99 = _measure_seeks(
@@ -826,9 +974,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 artifact_path=tzp_path,
                 raw_bytes=raw_bytes,
                 total_tokens=total_tokens,
-                raw_utf8_bytes=args.raw_utf8_bytes,
+                raw_utf8_bytes=raw_utf8_bytes,
                 decode_1t_mb_s=tdec_1t,
                 decode_mt_mb_s=tdec_mt,
+                decode_read_all_mb_s=tdec_read_all,
                 seek_p50_ms=tseek_p50,
                 seek_p99_ms=tseek_p99,
                 sha256_ok=tsha_ok,
@@ -845,7 +994,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "block_tokens": args.block_tokens,
             "total_tokens": total_tokens,
             "raw_bytes": raw_bytes,
-            "raw_utf8_bytes": args.raw_utf8_bytes,
+            "raw_utf8_bytes": raw_utf8_bytes,
             "sha256": raw_sha256,
             "seed": args.seed,
             "seek_iters": args.seek_iters,
@@ -855,7 +1004,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     }
 
     table = _format_markdown_table(
-        ordered_results, has_utf8=(args.raw_utf8_bytes is not None)
+        ordered_results, has_utf8=(raw_utf8_bytes is not None)
     )
     print(
         f"Layer 1 Benchmark — source={source_desc}, dtype={args.dtype}, "
@@ -863,6 +1012,12 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         f"block_tokens={args.block_tokens}, seeks={args.seek_iters}, cpus={cpu_count}\n"
     )
     print(table)
+    tokzip_read_all = ordered_results["tokzip"].decode_read_all_mb_s
+    if tokzip_read_all is not None:
+        print(
+            f"\nNote: tokzip Rayon full-shard read_all() throughput = {tokzip_read_all:.1f} MB/s "
+            f"(MT Dec column above uses pooled per-block streaming for apples-to-apples comparison)."
+        )
 
     if args.json_out is not None:
         out_path = Path(args.json_out)
@@ -878,6 +1033,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     src = parser.add_mutually_exclusive_group(required=False)
     src.add_argument("--input", type=Path, help="Input raw little-endian .bin token shard")
+    src.add_argument(
+        "--download-fineweb-mb",
+        type=float,
+        help="Download and GPT-2-tokenize FineWeb sample-10BT rows to this size in MiB",
+    )
     src.add_argument(
         "--synthetic-mb",
         type=float,
@@ -941,8 +1101,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args._rss_worker:
         return args
-    if args.input is None and args.synthetic_mb is None:
-        parser.error("one of --input or --synthetic-mb is required")
+    if args.input is None and args.download_fineweb_mb is None and args.synthetic_mb is None:
+        parser.error("one of --input, --download-fineweb-mb, or --synthetic-mb is required")
     return args
 
 
@@ -956,7 +1116,11 @@ def main(argv: list[str] | None = None) -> int:
             block_tokens=args.block_tokens,
             raw_bytes=args._worker_raw_bytes,
         )
-    run_benchmark(args)
+    try:
+        run_benchmark(args)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

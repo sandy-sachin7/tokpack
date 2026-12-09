@@ -447,9 +447,44 @@ def test_benchmark_harness_smoke(tmp_path: Path) -> None:
 
     assert codecs["tokzip"]["compressed_bytes"] < codecs["raw_u16"]["compressed_bytes"]
     assert codecs["tokzip"]["compressed_bytes"] < codecs["zstd_block_4k"]["compressed_bytes"]
+    assert codecs["tokzip"]["decode_mt_mb_s"] > 0
+    assert codecs["tokzip"]["decode_read_all_mb_s"] > 0
+    assert codecs["zstd_block_4k"]["decode_mt_mb_s"] > 0
     assert codecs["tokzip"]["seek_p50_ms"] is not None
     assert codecs["zstd_block_4k"]["seek_p50_ms"] is not None
     assert codecs["raw_u16"]["seek_p50_ms"] is not None
     for non_seekable in ("lz4", "snappy", "zstd_whole_l3", "zstd_whole_l19"):
         assert codecs[non_seekable]["seek_p50_ms"] is None
         assert codecs[non_seekable]["seek_p99_ms"] is None
+
+
+def test_benchmark_harness_cli_download_fineweb_flag() -> None:
+    import importlib.util
+
+    repo_root = Path(__file__).resolve().parents[2]
+    script = repo_root / "benchmarks" / "bench_layer1.py"
+
+    help_proc = subprocess.run(
+        [sys.executable, str(script), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_proc.returncode == 0, help_proc.stderr
+    assert "--download-fineweb-mb" in help_proc.stdout
+
+    spec = importlib.util.spec_from_file_location("bench_layer1", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["bench_layer1"] = mod
+    try:
+        spec.loader.exec_module(mod)
+        args = mod._parse_args(["--download-fineweb-mb", "4"])
+        assert args.download_fineweb_mb == 4.0
+        assert args.synthetic_mb is None
+        assert args.input is None
+
+        with pytest.raises(SystemExit):
+            mod._parse_args(["--download-fineweb-mb", "4", "--synthetic-mb", "2"])
+    finally:
+        sys.modules.pop("bench_layer1", None)
