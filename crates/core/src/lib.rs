@@ -1,0 +1,39 @@
+pub mod format;
+
+pub use format::{
+    BlockIndex, CodecId, Dtype, Header, FORMAT_VERSION, HEADER_SIZE, MAGIC, MAX_PROB_BITS,
+    MIN_PROB_BITS,
+};
+
+use thiserror::Error;
+
+/// Errors returned by `tokzip-core` container parsing, encoding, and decoding.
+#[derive(Debug, Error)]
+pub enum TokzipError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("invalid magic bytes (expected TZP1)")]
+    InvalidMagic,
+
+    #[error("unsupported format version: {0}")]
+    UnsupportedVersion(u16),
+
+    #[error("corrupt header: {0}")]
+    CorruptHeader(String),
+
+    #[error("corrupt block index: {0}")]
+    CorruptIndex(String),
+
+    #[error("corrupt compressed block {0}")]
+    CorruptBlock(usize),
+
+    #[error("requested range/index {requested} exceeds total {total}")]
+    OutOfBounds { requested: u64, total: u64 },
+
+    #[error("SHA-256 checksum mismatch")]
+    ChecksumMismatch,
+
+    #[error("invalid frequency model: {0}")]
+    InvalidModel(String),
+}

@@ -1,0 +1,10 @@
+[package]
+name = "tokzip-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+memmap2 = "0.9"
+rayon = "1.11"
+sha2 = "0.10"
+thiserror = "2.0"

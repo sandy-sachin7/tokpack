@@ -1,0 +1,411 @@
+use std::io::{Read, Write};
+
+use crate::TokzipError;
+
+/// Magic bytes identifying a `.tzp` v1 container.
+pub const MAGIC: &[u8; 4] = b"TZP1";
+
+/// Current `.tzp` container format version.
+pub const FORMAT_VERSION: u16 = 1;
+
+/// Fixed serialized byte size of [`Header`] in little-endian layout.
+pub const HEADER_SIZE: usize = 65;
+
+/// Minimum supported frequency quantization precision in bits.
+pub const MIN_PROB_BITS: u8 = 8;
+
+/// Maximum supported frequency quantization precision in bits (Ruling 1: keeps `cum2sym` in L2 cache and prevents `u16`/rANS overflow).
+pub const MAX_PROB_BITS: u8 = 14;
+
+/// Token integer width stored in a `.tzp` shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Dtype {
+    U16 = 1,
+    U32 = 2,
+}
+
+impl TryFrom<u8> for Dtype {
+    type Error = TokzipError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::U16),
+            2 => Ok(Self::U32),
+            other => Err(TokzipError::CorruptHeader(format!(
+                "unknown dtype id: {other}"
+            ))),
+        }
+    }
+}
+
+/// Entropy codec identifier stored in a `.tzp` shard header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CodecId {
+    RansOrder0 = 1,
+}
+
+impl TryFrom<u8> for CodecId {
+    type Error = TokzipError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::RansOrder0),
+            other => Err(TokzipError::CorruptHeader(format!(
+                "unknown codec id: {other}"
+            ))),
+        }
+    }
+}
+
+/// Fixed-size binary header at the start of every `.tzp` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    pub version: u16,
+    pub dtype: Dtype,
+    pub codec: CodecId,
+    pub prob_bits: u8,
+    pub vocab_size: u32,
+    pub block_tokens: u32,
+    pub total_tokens: u64,
+    pub num_blocks: u64,
+    pub sha256: [u8; 32],
+}
+
+impl Header {
+    /// Validates all header invariants.
+    pub fn validate(&self) -> Result<(), TokzipError> {
+        if self.version != FORMAT_VERSION {
+            return Err(TokzipError::UnsupportedVersion(self.version));
+        }
+        if !(MIN_PROB_BITS..=MAX_PROB_BITS).contains(&self.prob_bits) {
+            return Err(TokzipError::CorruptHeader(format!(
+                "prob_bits {} out of supported range {MIN_PROB_BITS}..={MAX_PROB_BITS}",
+                self.prob_bits
+            )));
+        }
+        if self.block_tokens == 0 {
+            return Err(TokzipError::CorruptHeader(
+                "block_tokens must be > 0".to_string(),
+            ));
+        }
+        let expected_blocks = self.total_tokens.div_ceil(u64::from(self.block_tokens));
+        if self.num_blocks != expected_blocks {
+            return Err(TokzipError::CorruptHeader(format!(
+                "num_blocks {} does not match expected {expected_blocks} for total_tokens={} and block_tokens={}",
+                self.num_blocks, self.total_tokens, self.block_tokens
+            )));
+        }
+        Ok(())
+    }
+
+    /// Serializes this header in fixed-size little-endian format with magic `b"TZP1"`.
+    pub fn write_to(&self, w: &mut impl Write) -> Result<(), TokzipError> {
+        self.validate()?;
+
+        let mut buf = [0u8; HEADER_SIZE];
+        buf[0..4].copy_from_slice(MAGIC);
+        buf[4..6].copy_from_slice(&self.version.to_le_bytes());
+        buf[6] = self.dtype as u8;
+        buf[7] = self.codec as u8;
+        buf[8] = self.prob_bits;
+        buf[9..13].copy_from_slice(&self.vocab_size.to_le_bytes());
+        buf[13..17].copy_from_slice(&self.block_tokens.to_le_bytes());
+        buf[17..25].copy_from_slice(&self.total_tokens.to_le_bytes());
+        buf[25..33].copy_from_slice(&self.num_blocks.to_le_bytes());
+        buf[33..65].copy_from_slice(&self.sha256);
+
+        w.write_all(&buf)?;
+        Ok(())
+    }
+
+    /// Reads and validates a `.tzp` header from `r`.
+    pub fn read_from(r: &mut impl Read) -> Result<Self, TokzipError> {
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)?;
+        if &magic != MAGIC {
+            return Err(TokzipError::InvalidMagic);
+        }
+
+        let mut ver_bytes = [0u8; 2];
+        r.read_exact(&mut ver_bytes)?;
+        let version = u16::from_le_bytes(ver_bytes);
+        if version != FORMAT_VERSION {
+            return Err(TokzipError::UnsupportedVersion(version));
+        }
+
+        let mut rest = [0u8; HEADER_SIZE - 6];
+        r.read_exact(&mut rest)?;
+
+        let dtype = Dtype::try_from(rest[0])?;
+        let codec = CodecId::try_from(rest[1])?;
+        let prob_bits = rest[2];
+        let vocab_size = u32::from_le_bytes(rest[3..7].try_into().unwrap());
+        let block_tokens = u32::from_le_bytes(rest[7..11].try_into().unwrap());
+        let total_tokens = u64::from_le_bytes(rest[11..19].try_into().unwrap());
+        let num_blocks = u64::from_le_bytes(rest[19..27].try_into().unwrap());
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(&rest[27..59]);
+
+        let header = Self {
+            version,
+            dtype,
+            codec,
+            prob_bits,
+            vocab_size,
+            block_tokens,
+            total_tokens,
+            num_blocks,
+            sha256,
+        };
+        header.validate()?;
+        Ok(header)
+    }
+}
+
+/// Monotonic block payload byte offsets (length `num_blocks + 1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockIndex {
+    pub offsets: Vec<u64>,
+}
+
+impl BlockIndex {
+    /// Writes `offsets` as a sequence of little-endian `u64` values.
+    pub fn write_to(&self, w: &mut impl Write) -> Result<(), TokzipError> {
+        for offset in &self.offsets {
+            w.write_all(&offset.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Parses and validates a `BlockIndex` from a raw byte slice of length `(num_blocks + 1) * 8`.
+    pub fn read_from_slice(
+        buf: &[u8],
+        num_blocks: u64,
+        payload_len: u64,
+    ) -> Result<Self, TokzipError> {
+        let expected_count = num_blocks
+            .checked_add(1)
+            .ok_or_else(|| TokzipError::CorruptIndex("num_blocks overflow".to_string()))?;
+        let expected_count_usize = usize::try_from(expected_count)
+            .map_err(|_| TokzipError::CorruptIndex("num_blocks exceeds usize".to_string()))?;
+        let expected_bytes = expected_count_usize
+            .checked_mul(8)
+            .ok_or_else(|| TokzipError::CorruptIndex("index byte size overflow".to_string()))?;
+
+        if buf.len() != expected_bytes {
+            return Err(TokzipError::CorruptIndex(format!(
+                "expected {expected_bytes} index bytes for {num_blocks} blocks, got {}",
+                buf.len()
+            )));
+        }
+
+        let mut offsets = Vec::with_capacity(expected_count_usize);
+        let (chunks, remainder) = buf.as_chunks::<8>();
+        debug_assert!(remainder.is_empty());
+        for chunk in chunks {
+            offsets.push(u64::from_le_bytes(*chunk));
+        }
+
+        for pair in offsets.windows(2) {
+            if pair[0] > pair[1] {
+                return Err(TokzipError::CorruptIndex(format!(
+                    "non-monotonic block offsets: {} > {}",
+                    pair[0], pair[1]
+                )));
+            }
+        }
+
+        if let Some(&last) = offsets.last() {
+            if last > payload_len {
+                return Err(TokzipError::CorruptIndex(format!(
+                    "final offset {last} exceeds payload_len {payload_len}"
+                )));
+            }
+        }
+
+        Ok(Self { offsets })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn sample_header() -> Header {
+        let mut sha256 = [0u8; 32];
+        for (i, b) in sha256.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(1);
+        }
+        Header {
+            version: 1,
+            dtype: Dtype::U16,
+            codec: CodecId::RansOrder0,
+            prob_bits: 12,
+            vocab_size: 50257,
+            block_tokens: 4096,
+            total_tokens: 10000,
+            num_blocks: 3,
+            sha256,
+        }
+    }
+
+    #[test]
+    fn test_header_roundtrip() {
+        let original = sample_header();
+        let mut buf = Vec::new();
+        original
+            .write_to(&mut buf)
+            .expect("write_to should succeed");
+        assert_eq!(buf.len(), HEADER_SIZE);
+        assert_eq!(&buf[0..4], MAGIC);
+
+        let mut cursor = Cursor::new(&buf);
+        let decoded = Header::read_from(&mut cursor).expect("read_from should succeed");
+        assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn test_header_rejects_bad_magic_and_version() {
+        let original = sample_header();
+        let mut buf = Vec::new();
+        original
+            .write_to(&mut buf)
+            .expect("write_to should succeed");
+
+        let mut bad_magic = buf.clone();
+        bad_magic[0..4].copy_from_slice(b"NOPE");
+        let err = Header::read_from(&mut Cursor::new(&bad_magic)).unwrap_err();
+        assert!(matches!(err, TokzipError::InvalidMagic), "got {err:?}");
+
+        let mut bad_version = buf;
+        bad_version[4..6].copy_from_slice(&99u16.to_le_bytes());
+        let err = Header::read_from(&mut Cursor::new(&bad_version)).unwrap_err();
+        assert!(
+            matches!(err, TokzipError::UnsupportedVersion(99)),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_header_validates_prob_bits_and_block_tokens() {
+        for bad_bits in [7u8, 15, 16] {
+            let mut h = sample_header();
+            h.prob_bits = bad_bits;
+            let mut buf = Vec::new();
+            assert!(
+                matches!(h.write_to(&mut buf), Err(TokzipError::CorruptHeader(_))),
+                "prob_bits={bad_bits} should be rejected on write"
+            );
+
+            // Also verify read_from rejects tampered prob_bits in raw bytes.
+            let mut raw = Vec::new();
+            sample_header().write_to(&mut raw).unwrap();
+            raw[8] = bad_bits;
+            assert!(
+                matches!(
+                    Header::read_from(&mut Cursor::new(&raw)),
+                    Err(TokzipError::CorruptHeader(_))
+                ),
+                "prob_bits={bad_bits} should be rejected on read"
+            );
+        }
+
+        for good_bits in [8u8, 14] {
+            let mut h = sample_header();
+            h.prob_bits = good_bits;
+            let mut buf = Vec::new();
+            h.write_to(&mut buf).expect("valid prob_bits should write");
+            let decoded =
+                Header::read_from(&mut Cursor::new(&buf)).expect("valid prob_bits should read");
+            assert_eq!(decoded.prob_bits, good_bits);
+        }
+
+        let mut zero_block = sample_header();
+        zero_block.block_tokens = 0;
+        let mut buf = Vec::new();
+        assert!(matches!(
+            zero_block.write_to(&mut buf),
+            Err(TokzipError::CorruptHeader(_))
+        ));
+    }
+
+    #[test]
+    fn test_block_index_validates_monotonic_and_bounds() {
+        let valid = BlockIndex {
+            offsets: vec![0, 120, 350, 500],
+        };
+        let mut valid_bytes = Vec::new();
+        valid.write_to(&mut valid_bytes).unwrap();
+        let parsed = BlockIndex::read_from_slice(&valid_bytes, 3, 500).unwrap();
+        assert_eq!(parsed, valid);
+
+        // Non-monotonic offsets: 350 -> 200
+        let non_monotonic = BlockIndex {
+            offsets: vec![0, 350, 200, 500],
+        };
+        let mut bad_bytes = Vec::new();
+        non_monotonic.write_to(&mut bad_bytes).unwrap();
+        let err = BlockIndex::read_from_slice(&bad_bytes, 3, 500).unwrap_err();
+        assert!(matches!(err, TokzipError::CorruptIndex(_)), "got {err:?}");
+
+        // Exceeds payload_len: 501 > 500
+        let out_of_bounds = BlockIndex {
+            offsets: vec![0, 120, 350, 501],
+        };
+        let mut oob_bytes = Vec::new();
+        out_of_bounds.write_to(&mut oob_bytes).unwrap();
+        let err = BlockIndex::read_from_slice(&oob_bytes, 3, 500).unwrap_err();
+        assert!(matches!(err, TokzipError::CorruptIndex(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn test_block_index_empty_and_wrong_slice_len() {
+        let empty = BlockIndex { offsets: vec![0] };
+        let mut empty_bytes = Vec::new();
+        empty.write_to(&mut empty_bytes).unwrap();
+        assert_eq!(
+            BlockIndex::read_from_slice(&empty_bytes, 0, 0).unwrap(),
+            empty
+        );
+
+        let err = BlockIndex::read_from_slice(&empty_bytes, 1, 0).unwrap_err();
+        assert!(matches!(err, TokzipError::CorruptIndex(_)), "got {err:?}");
+
+        let err = BlockIndex::read_from_slice(&[0u8; 7], 0, 0).unwrap_err();
+        assert!(matches!(err, TokzipError::CorruptIndex(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn test_header_rejects_corrupt_fields_and_u32_dtype() {
+        let mut h32 = sample_header();
+        h32.dtype = Dtype::U32;
+        h32.vocab_size = 128_256;
+        let mut buf = Vec::new();
+        h32.write_to(&mut buf).unwrap();
+        assert_eq!(Header::read_from(&mut Cursor::new(&buf)).unwrap(), h32);
+
+        let mut bad_dtype = buf.clone();
+        bad_dtype[6] = 99;
+        assert!(matches!(
+            Header::read_from(&mut Cursor::new(&bad_dtype)),
+            Err(TokzipError::CorruptHeader(_))
+        ));
+
+        let mut bad_codec = buf;
+        bad_codec[7] = 99;
+        assert!(matches!(
+            Header::read_from(&mut Cursor::new(&bad_codec)),
+            Err(TokzipError::CorruptHeader(_))
+        ));
+
+        let mut bad_blocks = sample_header();
+        bad_blocks.num_blocks = 2;
+        assert!(matches!(
+            bad_blocks.write_to(&mut Vec::new()),
+            Err(TokzipError::CorruptHeader(_))
+        ));
+    }
+}
