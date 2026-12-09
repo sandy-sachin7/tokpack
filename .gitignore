@@ -26,3 +26,7 @@ data/
 .DS_Store
 .vscode/
 .idea/
+
+# Worktrees & SDD scratch
+.worktrees/
+.superpowers/
