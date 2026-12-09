@@ -1,0 +1,809 @@
+use std::fs::File;
+use std::io::Cursor;
+use std::path::Path;
+
+use memmap2::Mmap;
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+
+use crate::writer::update_sha256_le;
+use crate::{
+    decode_block_u16, decode_block_u32, BlockIndex, Dtype, FreqModel, Header, TokzipError,
+    HEADER_SIZE,
+};
+
+mod private {
+    pub trait Sealed {}
+    impl Sealed for u16 {}
+    impl Sealed for u32 {}
+}
+
+trait ReaderToken: Copy + Default + Send + Sync + private::Sealed {
+    const DTYPE: Dtype;
+    fn decode_block(
+        data: &[u8],
+        num_tokens: usize,
+        model: &FreqModel,
+        out: &mut [Self],
+    ) -> Result<(), TokzipError>;
+    fn update_sha256(hasher: &mut Sha256, tokens: &[Self]);
+}
+
+impl ReaderToken for u16 {
+    const DTYPE: Dtype = Dtype::U16;
+
+    fn decode_block(
+        data: &[u8],
+        num_tokens: usize,
+        model: &FreqModel,
+        out: &mut [Self],
+    ) -> Result<(), TokzipError> {
+        decode_block_u16(data, num_tokens, model, out)
+    }
+
+    fn update_sha256(hasher: &mut Sha256, tokens: &[Self]) {
+        update_sha256_le(hasher, tokens, u16::to_le_bytes);
+    }
+}
+
+impl ReaderToken for u32 {
+    const DTYPE: Dtype = Dtype::U32;
+
+    fn decode_block(
+        data: &[u8],
+        num_tokens: usize,
+        model: &FreqModel,
+        out: &mut [Self],
+    ) -> Result<(), TokzipError> {
+        decode_block_u32(data, num_tokens, model, out)
+    }
+
+    fn update_sha256(hasher: &mut Sha256, tokens: &[Self]) {
+        update_sha256_le(hasher, tokens, u32::to_le_bytes);
+    }
+}
+
+/// Memory-mapped random-access reader for `.tzp` v1 container files.
+pub struct TzpReader {
+    mmap: Mmap,
+    header: Header,
+    model: FreqModel,
+    index: BlockIndex,
+    payload_start: usize,
+}
+
+impl TzpReader {
+    /// Opens and validates the `.tzp` container header, frequency model, and block index via `mmap`.
+    pub fn open(path: &Path) -> Result<Self, TokzipError> {
+        let file = File::open(path)?;
+        let meta_len = file.metadata()?.len();
+        if meta_len < (HEADER_SIZE + 8) as u64 {
+            return Err(TokzipError::CorruptHeader(format!(
+                "file too short ({meta_len} bytes, minimum {})",
+                HEADER_SIZE + 8
+            )));
+        }
+
+        // SAFETY: `file` is open for reading and `TzpReader` only exposes immutable `&[u8]`
+        // slices derived from `mmap`, assuming the underlying file is not truncated or mutated
+        // concurrently while mapped.
+        let mmap = unsafe { Mmap::map(&file)? };
+        let file_len = mmap.len();
+        if file_len < HEADER_SIZE + 8 {
+            return Err(TokzipError::CorruptHeader(format!(
+                "mapped file too short ({file_len} bytes, minimum {})",
+                HEADER_SIZE + 8
+            )));
+        }
+
+        let footer_offset_u64 =
+            u64::from_le_bytes(mmap[file_len - 8..file_len].try_into().unwrap());
+        let max_footer_offset = (file_len - 8) as u64;
+        if footer_offset_u64 < HEADER_SIZE as u64 || footer_offset_u64 > max_footer_offset {
+            return Err(TokzipError::CorruptIndex(format!(
+                "footer_offset {footer_offset_u64} out of valid range {HEADER_SIZE}..={max_footer_offset}"
+            )));
+        }
+        let footer_offset = footer_offset_u64 as usize;
+
+        let mut header_cursor = Cursor::new(&mmap[..HEADER_SIZE]);
+        let header = Header::read_from(&mut header_cursor)?;
+
+        let mut model_cursor = Cursor::new(&mmap[HEADER_SIZE..footer_offset]);
+        let model = FreqModel::read_from(&mut model_cursor, header.vocab_size, header.prob_bits)?;
+        let model_end = HEADER_SIZE + model_cursor.position() as usize;
+        if model_end > footer_offset {
+            return Err(TokzipError::CorruptIndex(format!(
+                "model_end {model_end} exceeds footer_offset {footer_offset}"
+            )));
+        }
+
+        let payload_start = model_end;
+        let payload_len = (footer_offset - payload_start) as u64;
+        let index = BlockIndex::read_from_slice(
+            &mmap[footer_offset..file_len - 8],
+            header.num_blocks,
+            payload_len,
+        )?;
+
+        let first_offset = index.offsets.first().copied();
+        let last_offset = index.offsets.last().copied();
+        if first_offset != Some(0) || last_offset != Some(payload_len) {
+            return Err(TokzipError::CorruptIndex(format!(
+                "block index must span 0..={payload_len}, got {first_offset:?}..={last_offset:?}"
+            )));
+        }
+
+        Ok(Self {
+            mmap,
+            header,
+            model,
+            index,
+            payload_start,
+        })
+    }
+
+    /// Returns the parsed `.tzp` container header.
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// Decodes a single `u16` block at `block_idx` into `out`.
+    pub fn read_block_u16(&self, block_idx: u64, out: &mut Vec<u16>) -> Result<(), TokzipError> {
+        self.read_block_inner(block_idx, out)
+    }
+
+    /// Decodes a single `u32` block at `block_idx` into `out`.
+    pub fn read_block_u32(&self, block_idx: u64, out: &mut Vec<u32>) -> Result<(), TokzipError> {
+        self.read_block_inner(block_idx, out)
+    }
+
+    /// Decodes `len` `u16` tokens starting at `start` into `out`.
+    pub fn read_range_u16(
+        &self,
+        start: u64,
+        len: usize,
+        out: &mut Vec<u16>,
+    ) -> Result<(), TokzipError> {
+        self.read_range_inner(start, len, out)
+    }
+
+    /// Decodes `len` `u32` tokens starting at `start` into `out`.
+    pub fn read_range_u32(
+        &self,
+        start: u64,
+        len: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), TokzipError> {
+        self.read_range_inner(start, len, out)
+    }
+
+    /// Decodes all `u16` tokens in the shard in parallel.
+    pub fn read_all_u16(&self) -> Result<Vec<u16>, TokzipError> {
+        self.read_all_inner()
+    }
+
+    /// Decodes all `u32` tokens in the shard in parallel.
+    pub fn read_all_u32(&self) -> Result<Vec<u32>, TokzipError> {
+        self.read_all_inner()
+    }
+
+    /// Decodes all blocks in parallel and verifies their raw little-endian bytes against `header.sha256`.
+    pub fn verify_sha256(&self) -> Result<(), TokzipError> {
+        match self.header.dtype {
+            Dtype::U16 => self.verify_sha256_inner::<u16>(),
+            Dtype::U32 => self.verify_sha256_inner::<u32>(),
+        }
+    }
+
+    fn check_dtype(&self, expected: Dtype) -> Result<(), TokzipError> {
+        if self.header.dtype != expected {
+            return Err(TokzipError::CorruptHeader(format!(
+                "dtype mismatch: shard has {:?}, requested {:?}",
+                self.header.dtype, expected
+            )));
+        }
+        Ok(())
+    }
+
+    fn block_token_count(&self, block_idx: u64) -> Result<usize, TokzipError> {
+        let block_start = block_idx * u64::from(self.header.block_tokens);
+        let remaining = self.header.total_tokens - block_start;
+        let count_u64 = remaining.min(u64::from(self.header.block_tokens));
+        usize::try_from(count_u64).map_err(|_| TokzipError::OutOfBounds {
+            requested: count_u64,
+            total: usize::MAX as u64,
+        })
+    }
+
+    fn block_payload(&self, block_idx: u64) -> &[u8] {
+        let idx = block_idx as usize;
+        let start = self.payload_start + self.index.offsets[idx] as usize;
+        let end = self.payload_start + self.index.offsets[idx + 1] as usize;
+        &self.mmap[start..end]
+    }
+
+    fn read_block_inner<T: ReaderToken>(
+        &self,
+        block_idx: u64,
+        out: &mut Vec<T>,
+    ) -> Result<(), TokzipError> {
+        self.check_dtype(T::DTYPE)?;
+        if block_idx >= self.header.num_blocks {
+            return Err(TokzipError::OutOfBounds {
+                requested: block_idx,
+                total: self.header.num_blocks,
+            });
+        }
+
+        let count = self.block_token_count(block_idx)?;
+        let payload = self.block_payload(block_idx);
+        out.resize(count, T::default());
+        decode_block_indexed::<T>(payload, count, &self.model, out, block_idx as usize)
+    }
+
+    fn read_range_inner<T: ReaderToken>(
+        &self,
+        start: u64,
+        len: usize,
+        out: &mut Vec<T>,
+    ) -> Result<(), TokzipError> {
+        self.check_dtype(T::DTYPE)?;
+        let end = start
+            .checked_add(len as u64)
+            .ok_or(TokzipError::OutOfBounds {
+                requested: u64::MAX,
+                total: self.header.total_tokens,
+            })?;
+        if end > self.header.total_tokens {
+            return Err(TokzipError::OutOfBounds {
+                requested: end,
+                total: self.header.total_tokens,
+            });
+        }
+
+        out.clear();
+        if len == 0 {
+            return Ok(());
+        }
+
+        let bt = u64::from(self.header.block_tokens);
+        let first_block = start / bt;
+        let last_block = (end - 1) / bt;
+
+        out.reserve(len);
+        let mut block_buf = Vec::new();
+        for block_idx in first_block..=last_block {
+            let count = self.block_token_count(block_idx)?;
+            let payload = self.block_payload(block_idx);
+            block_buf.resize(count, T::default());
+            if let Err(err) = decode_block_indexed::<T>(
+                payload,
+                count,
+                &self.model,
+                &mut block_buf,
+                block_idx as usize,
+            ) {
+                out.clear();
+                return Err(err);
+            }
+
+            let block_start_tok = block_idx * bt;
+            let slice_start = if block_idx == first_block {
+                (start - block_start_tok) as usize
+            } else {
+                0
+            };
+            let slice_end = if block_idx == last_block {
+                (end - block_start_tok) as usize
+            } else {
+                count
+            };
+            out.extend_from_slice(&block_buf[slice_start..slice_end]);
+        }
+
+        Ok(())
+    }
+
+    fn read_all_inner<T: ReaderToken>(&self) -> Result<Vec<T>, TokzipError> {
+        self.check_dtype(T::DTYPE)?;
+        if self.header.total_tokens == 0 {
+            return Ok(Vec::new());
+        }
+
+        let total =
+            usize::try_from(self.header.total_tokens).map_err(|_| TokzipError::OutOfBounds {
+                requested: self.header.total_tokens,
+                total: usize::MAX as u64,
+            })?;
+        let block_tokens =
+            usize::try_from(self.header.block_tokens).map_err(|_| TokzipError::OutOfBounds {
+                requested: u64::from(self.header.block_tokens),
+                total: usize::MAX as u64,
+            })?;
+        let mut out = vec![T::default(); total];
+        out.par_chunks_mut(block_tokens)
+            .enumerate()
+            .try_for_each(|(idx, chunk)| {
+                let payload = self.block_payload(idx as u64);
+                decode_block_indexed::<T>(payload, chunk.len(), &self.model, chunk, idx)
+            })?;
+        Ok(out)
+    }
+
+    fn verify_sha256_inner<T: ReaderToken>(&self) -> Result<(), TokzipError> {
+        let mut hasher = Sha256::new();
+        let num_blocks = self.header.num_blocks;
+        if num_blocks > 0 {
+            // Decode in bounded parallel batches so large shards keep memory bounded (~16 MB) while
+            // saturating Rayon workers and feeding SHA-256 sequentially in block order.
+            let bytes_per_block =
+                u64::from(self.header.block_tokens) * (std::mem::size_of::<T>() as u64);
+            let max_by_mem = ((16 * 1024 * 1024) / bytes_per_block.max(1)).max(1);
+            let batch_blocks = ((rayon::current_num_threads().max(1) * 4) as u64)
+                .min(max_by_mem)
+                .clamp(1, 256);
+            let mut batch_start = 0u64;
+            while batch_start < num_blocks {
+                let batch_end = (batch_start + batch_blocks).min(num_blocks);
+                let decoded_blocks: Vec<Vec<T>> = (batch_start..batch_end)
+                    .into_par_iter()
+                    .map(|block_idx| {
+                        let count = self.block_token_count(block_idx)?;
+                        let payload = self.block_payload(block_idx);
+                        let mut buf = vec![T::default(); count];
+                        decode_block_indexed::<T>(
+                            payload,
+                            count,
+                            &self.model,
+                            &mut buf,
+                            block_idx as usize,
+                        )?;
+                        Ok(buf)
+                    })
+                    .collect::<Result<Vec<_>, TokzipError>>()?;
+                for buf in &decoded_blocks {
+                    T::update_sha256(&mut hasher, buf);
+                }
+                batch_start = batch_end;
+            }
+        }
+
+        let digest: [u8; 32] = hasher.finalize().into();
+        if digest == self.header.sha256 {
+            Ok(())
+        } else {
+            Err(TokzipError::ChecksumMismatch)
+        }
+    }
+}
+
+fn decode_block_indexed<T: ReaderToken>(
+    payload: &[u8],
+    count: usize,
+    model: &FreqModel,
+    out: &mut [T],
+    block_idx: usize,
+) -> Result<(), TokzipError> {
+    T::decode_block(payload, count, model, out).map_err(|err| match err {
+        TokzipError::CorruptBlock(_) => TokzipError::CorruptBlock(block_idx),
+        other => other,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{write_u16_file, write_u32_file, Dtype, HEADER_SIZE};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempFile {
+        path: PathBuf,
+    }
+
+    impl TempFile {
+        fn new(name: &str) -> Self {
+            let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let path = std::env::temp_dir().join(format!("tokzip_test_{pid}_{id}_{name}.tzp"));
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    fn zipfian_u16_tokens(len: usize, vocab_size: usize) -> Vec<u16> {
+        let mut out = Vec::with_capacity(len);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut cdf = Vec::with_capacity(vocab_size);
+        let mut total = 0.0f64;
+        for i in 0..vocab_size {
+            total += 1.0 / (i as f64 + 1.0);
+            cdf.push(total);
+        }
+        for _ in 0..len {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let u =
+                ((state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64) / ((1u64 << 53) as f64);
+            let target = u * total;
+            let sym = cdf.partition_point(|&w| w < target).min(vocab_size - 1);
+            out.push(sym as u16);
+        }
+        out
+    }
+
+    #[test]
+    fn test_roundtrip_partial_final_block_and_cross_block_range() {
+        let tmp = TempFile::new("partial_final_block");
+        let tokens = zipfian_u16_tokens(10_000, 4096);
+        let header =
+            write_u16_file(tmp.path(), &tokens, 4096, 4096).expect("write_u16_file should succeed");
+        assert_eq!(header.dtype, Dtype::U16);
+        assert_eq!(header.total_tokens, 10_000);
+        assert_eq!(header.num_blocks, 3);
+        assert_eq!(header.block_tokens, 4096);
+
+        let reader = TzpReader::open(tmp.path()).expect("open should succeed");
+        assert_eq!(reader.header(), &header);
+        reader
+            .verify_sha256()
+            .expect("verify_sha256 should succeed");
+
+        let mut block2 = Vec::new();
+        reader
+            .read_block_u16(2, &mut block2)
+            .expect("read_block_u16(2) should succeed");
+        assert_eq!(block2.len(), 1808);
+        assert_eq!(block2, tokens[8192..10_000]);
+
+        let mut range1 = Vec::new();
+        reader
+            .read_range_u16(4090, 20, &mut range1)
+            .expect("cross-block range 4090..4110 should succeed");
+        assert_eq!(range1, tokens[4090..4110]);
+
+        let mut range2 = Vec::new();
+        reader
+            .read_range_u16(8190, 1810, &mut range2)
+            .expect("cross-block range 8190..10000 should succeed");
+        assert_eq!(range2, tokens[8190..10_000]);
+
+        let mut empty_range = vec![123u16];
+        reader
+            .read_range_u16(0, 0, &mut empty_range)
+            .expect("read_range_u16(0, 0) should succeed");
+        assert!(empty_range.is_empty());
+
+        reader
+            .read_range_u16(10_000, 0, &mut empty_range)
+            .expect("read_range_u16(10_000, 0) at end should succeed");
+        assert!(empty_range.is_empty());
+
+        let all = reader.read_all_u16().expect("read_all_u16 should succeed");
+        assert_eq!(all, tokens);
+    }
+
+    #[test]
+    fn test_empty_shard_roundtrip() {
+        let tmp = TempFile::new("empty_shard");
+        let header = write_u16_file(tmp.path(), &[], 0, 4096)
+            .expect("writing empty u16 shard should succeed");
+        assert_eq!(header.total_tokens, 0);
+        assert_eq!(header.num_blocks, 0);
+
+        let reader = TzpReader::open(tmp.path()).expect("open empty shard should succeed");
+        reader
+            .verify_sha256()
+            .expect("empty shard verify_sha256 should succeed");
+
+        let mut range = vec![99u16];
+        reader
+            .read_range_u16(0, 0, &mut range)
+            .expect("read_range_u16(0, 0) on empty shard should succeed");
+        assert!(range.is_empty());
+
+        let mut blk = Vec::new();
+        let err = reader.read_block_u16(0, &mut blk).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TokzipError::OutOfBounds {
+                    requested: 0,
+                    total: 0
+                }
+            ),
+            "got {err:?}"
+        );
+
+        assert!(reader.read_all_u16().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_u32_shard_roundtrip() {
+        let tmp = TempFile::new("u32_shard");
+        let vocab_size = 128_256u32;
+        let mut tokens = Vec::with_capacity(9_000);
+        for i in 0..9_000u32 {
+            let tok = match i % 10 {
+                0..=3 => i % 16,
+                4..=6 => 100 + (i % 500),
+                7..=8 => 50_000 + (i % 2000),
+                _ => 120_000 + (i % 8_001),
+            };
+            tokens.push(tok);
+        }
+
+        let header = write_u32_file(tmp.path(), &tokens, vocab_size, 4096)
+            .expect("write_u32_file should succeed");
+        assert_eq!(header.dtype, Dtype::U32);
+        assert_eq!(header.total_tokens, 9_000);
+        assert_eq!(header.num_blocks, 3);
+
+        let reader = TzpReader::open(tmp.path()).expect("open u32 shard should succeed");
+        reader
+            .verify_sha256()
+            .expect("u32 verify_sha256 should succeed");
+
+        let mut block = Vec::new();
+        reader.read_block_u32(2, &mut block).unwrap();
+        assert_eq!(block, tokens[8192..9000]);
+
+        let mut range = Vec::new();
+        reader.read_range_u32(4000, 300, &mut range).unwrap();
+        assert_eq!(range, tokens[4000..4300]);
+
+        let all = reader.read_all_u32().unwrap();
+        assert_eq!(all, tokens);
+    }
+
+    #[test]
+    fn test_tampered_payload_fails_verify() {
+        let tmp = TempFile::new("tampered_payload");
+        let tokens = zipfian_u16_tokens(5000, 1024);
+        write_u16_file(tmp.path(), &tokens, 1024, 4096).unwrap();
+
+        let mut bytes = fs::read(tmp.path()).unwrap();
+        let len = bytes.len();
+        let footer_offset = u64::from_le_bytes(bytes[len - 8..len].try_into().unwrap()) as usize;
+        // Flip the last byte of compressed block payload right before BlockIndex.
+        bytes[footer_offset - 1] ^= 0xFF;
+        fs::write(tmp.path(), &bytes).unwrap();
+
+        let reader = TzpReader::open(tmp.path()).unwrap();
+        let mut blk0 = Vec::new();
+        reader
+            .read_block_u16(0, &mut blk0)
+            .expect("untampered block 0 should still decode");
+        assert_eq!(blk0, tokens[..4096]);
+
+        let err = reader.verify_sha256().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TokzipError::ChecksumMismatch | TokzipError::CorruptBlock(1)
+            ),
+            "expected ChecksumMismatch or CorruptBlock(1), got {err:?}"
+        );
+
+        // Also test explicit ChecksumMismatch by restoring payload and flipping header.sha256.
+        let mut bytes2 = fs::read(tmp.path()).unwrap();
+        bytes2[footer_offset - 1] ^= 0xFF;
+        bytes2[33] ^= 0x01;
+        fs::write(tmp.path(), &bytes2).unwrap();
+
+        let reader2 = TzpReader::open(tmp.path()).unwrap();
+        let err2 = reader2.verify_sha256().unwrap_err();
+        assert!(
+            matches!(err2, TokzipError::ChecksumMismatch),
+            "expected ChecksumMismatch, got {err2:?}"
+        );
+    }
+
+    #[test]
+    fn test_out_of_bounds_range_returns_error() {
+        let tmp = TempFile::new("oob_range");
+        let tokens = zipfian_u16_tokens(10_000, 512);
+        write_u16_file(tmp.path(), &tokens, 512, 4096).unwrap();
+
+        let reader = TzpReader::open(tmp.path()).unwrap();
+        let mut out = Vec::new();
+
+        let err = reader.read_range_u16(9995, 10, &mut out).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TokzipError::OutOfBounds {
+                    requested: 10_005,
+                    total: 10_000
+                }
+            ),
+            "got {err:?}"
+        );
+
+        let err_overflow = reader.read_range_u16(u64::MAX, 1, &mut out).unwrap_err();
+        assert!(
+            matches!(err_overflow, TokzipError::OutOfBounds { .. }),
+            "got {err_overflow:?}"
+        );
+
+        let err_zero_len_oob = reader.read_range_u16(10_001, 0, &mut out).unwrap_err();
+        assert!(
+            matches!(
+                err_zero_len_oob,
+                TokzipError::OutOfBounds {
+                    requested: 10_001,
+                    total: 10_000
+                }
+            ),
+            "got {err_zero_len_oob:?}"
+        );
+
+        let err_blk = reader.read_block_u16(3, &mut out).unwrap_err();
+        assert!(
+            matches!(
+                err_blk,
+                TokzipError::OutOfBounds {
+                    requested: 3,
+                    total: 3
+                }
+            ),
+            "got {err_blk:?}"
+        );
+    }
+
+    #[test]
+    fn test_dtype_mismatch_returns_corrupt_header() {
+        let tmp16 = TempFile::new("dtype_u16");
+        write_u16_file(tmp16.path(), &[1, 2, 3, 4], 16, 4).unwrap();
+        let r16 = TzpReader::open(tmp16.path()).unwrap();
+
+        let mut out32 = Vec::new();
+        assert!(matches!(
+            r16.read_block_u32(0, &mut out32).unwrap_err(),
+            TokzipError::CorruptHeader(_)
+        ));
+        assert!(matches!(
+            r16.read_range_u32(0, 2, &mut out32).unwrap_err(),
+            TokzipError::CorruptHeader(_)
+        ));
+        assert!(matches!(
+            r16.read_range_u32(0, 0, &mut out32).unwrap_err(),
+            TokzipError::CorruptHeader(_)
+        ));
+        assert!(matches!(
+            r16.read_all_u32().unwrap_err(),
+            TokzipError::CorruptHeader(_)
+        ));
+
+        let tmp32 = TempFile::new("dtype_u32");
+        write_u32_file(tmp32.path(), &[1, 2, 3, 4], 70_000, 4).unwrap();
+        let r32 = TzpReader::open(tmp32.path()).unwrap();
+
+        let mut out16 = Vec::new();
+        assert!(matches!(
+            r32.read_block_u16(0, &mut out16).unwrap_err(),
+            TokzipError::CorruptHeader(_)
+        ));
+        assert!(matches!(
+            r32.read_range_u16(0, 2, &mut out16).unwrap_err(),
+            TokzipError::CorruptHeader(_)
+        ));
+        assert!(matches!(
+            r32.read_range_u16(0, 0, &mut out16).unwrap_err(),
+            TokzipError::CorruptHeader(_)
+        ));
+        assert!(matches!(
+            r32.read_all_u16().unwrap_err(),
+            TokzipError::CorruptHeader(_)
+        ));
+    }
+
+    #[test]
+    fn test_truncated_and_corrupt_footer_or_index_rejected() {
+        let tmp = TempFile::new("corrupt_container");
+        let tokens = zipfian_u16_tokens(500, 128);
+        write_u16_file(tmp.path(), &tokens, 128, 256).unwrap();
+        let orig = fs::read(tmp.path()).unwrap();
+
+        // 1. Truncated below HEADER_SIZE + 8
+        for trunc_len in [0usize, 10, HEADER_SIZE, HEADER_SIZE + 7] {
+            fs::write(tmp.path(), &orig[..trunc_len]).unwrap();
+            let err = TzpReader::open(tmp.path()).err().unwrap();
+            assert!(
+                matches!(err, TokzipError::CorruptHeader(_)),
+                "trunc_len={trunc_len} expected CorruptHeader, got {err:?}"
+            );
+        }
+
+        // 2. footer_offset < HEADER_SIZE or > file_len - 8
+        let mut bad_footer_low = orig.clone();
+        let len = bad_footer_low.len();
+        bad_footer_low[len - 8..len].copy_from_slice(&((HEADER_SIZE - 1) as u64).to_le_bytes());
+        fs::write(tmp.path(), &bad_footer_low).unwrap();
+        assert!(matches!(
+            TzpReader::open(tmp.path()).err().unwrap(),
+            TokzipError::CorruptIndex(_)
+        ));
+
+        let mut bad_footer_high = orig.clone();
+        bad_footer_high[len - 8..len].copy_from_slice(&((len - 7) as u64).to_le_bytes());
+        fs::write(tmp.path(), &bad_footer_high).unwrap();
+        assert!(matches!(
+            TzpReader::open(tmp.path()).err().unwrap(),
+            TokzipError::CorruptIndex(_)
+        ));
+
+        // 3. Truncated mid-payload (footer_offset points past file_len - 8)
+        fs::write(tmp.path(), &orig[..orig.len() - 10]).unwrap();
+        assert!(matches!(
+            TzpReader::open(tmp.path()).err().unwrap(),
+            TokzipError::CorruptIndex(_) | TokzipError::InvalidModel(_) | TokzipError::Io(_)
+        ));
+
+        // 4. offsets[0] != 0 and offsets[last] != payload_len
+        let footer_offset = u64::from_le_bytes(orig[len - 8..len].try_into().unwrap()) as usize;
+        let mut nonzero_first_offset = orig.clone();
+        nonzero_first_offset[footer_offset..footer_offset + 8].copy_from_slice(&1u64.to_le_bytes());
+        fs::write(tmp.path(), &nonzero_first_offset).unwrap();
+        assert!(matches!(
+            TzpReader::open(tmp.path()).err().unwrap(),
+            TokzipError::CorruptIndex(_)
+        ));
+
+        let mut short_last_offset = orig;
+        let last_off_pos = len - 16;
+        let orig_last = u64::from_le_bytes(
+            short_last_offset[last_off_pos..last_off_pos + 8]
+                .try_into()
+                .unwrap(),
+        );
+        short_last_offset[last_off_pos..last_off_pos + 8]
+            .copy_from_slice(&(orig_last - 1).to_le_bytes());
+        fs::write(tmp.path(), &short_last_offset).unwrap();
+        assert!(matches!(
+            TzpReader::open(tmp.path()).err().unwrap(),
+            TokzipError::CorruptIndex(_)
+        ));
+    }
+
+    #[test]
+    fn test_writer_validates_inputs_upfront() {
+        let tmp = TempFile::new("writer_validation");
+
+        assert!(matches!(
+            write_u16_file(tmp.path(), &[1, 2], 10, 0).unwrap_err(),
+            TokzipError::CorruptHeader(_)
+        ));
+        assert!(matches!(
+            write_u32_file(tmp.path(), &[1, 2], 10, 0).unwrap_err(),
+            TokzipError::CorruptHeader(_)
+        ));
+        assert!(matches!(
+            write_u16_file(tmp.path(), &[1, 2], 65_537, 16).unwrap_err(),
+            TokzipError::CorruptHeader(_)
+        ));
+        assert!(matches!(
+            write_u16_file(tmp.path(), &[1, 2], 0, 16).unwrap_err(),
+            TokzipError::CorruptHeader(_)
+        ));
+        assert!(matches!(
+            write_u16_file(tmp.path(), &[10], 10, 16).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+        assert!(!tmp.path().exists(), "failed writes should not create file");
+    }
+}

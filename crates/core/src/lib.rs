@@ -1,6 +1,8 @@
 pub mod format;
 pub mod model;
 pub mod rans;
+pub mod reader;
+pub mod writer;
 
 pub use format::{
     BlockIndex, CodecId, Dtype, Header, FORMAT_VERSION, HEADER_SIZE, MAGIC, MAX_PROB_BITS,
@@ -8,6 +10,8 @@ pub use format::{
 };
 pub use model::FreqModel;
 pub use rans::{decode_block_u16, decode_block_u32, encode_block_u16, encode_block_u32};
+pub use reader::TzpReader;
+pub use writer::{write_u16_file, write_u32_file, DEFAULT_PROB_BITS};
 
 use thiserror::Error;
 
