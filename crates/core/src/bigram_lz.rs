@@ -4,7 +4,7 @@ use crate::bigram_model::{
     BigramLzModel, BigramTable, BitReader, BitWriter, BASE_BKT, BASE_LIT, BASE_LZ,
     EVENT_VOCAB_SIZE, K_DIRECT, MAX_LZ_LEN, MIN_LZ_LEN,
 };
-use crate::rans::{decode_block_u16_fast, encode_block_u16};
+use crate::rans::{decode_block_u16_fast, encode_block_u16, DecodeTable};
 use crate::{Dtype, FreqModel, TokzipError, MAX_VOCAB_SIZE};
 
 const HT3_BITS: usize = 13;
@@ -16,6 +16,7 @@ const HT2_SIZE: usize = 1 << HT2_BITS;
 const HT2_MASK: usize = HT2_SIZE - 1;
 
 const MAX_LZ_DIST: usize = (1usize << 25) - 1;
+const MAX_RETAINED_DECODE_SCRATCH: usize = 65_536;
 
 /// Intermediate Stage 1 representation of an analyzed block prior to rANS entropy coding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,12 +34,14 @@ mod private {
 
 trait V2Token: Copy + PartialEq + private::Sealed {
     const DTYPE: Dtype;
+    const MAX_VOCAB: u32;
     fn to_u32(self) -> u32;
-    fn from_u32(val: u32) -> Result<Self, TokzipError>;
+    fn from_sym(val: u32) -> Self;
 }
 
 impl V2Token for u16 {
     const DTYPE: Dtype = Dtype::U16;
+    const MAX_VOCAB: u32 = 65_536;
 
     #[inline(always)]
     fn to_u32(self) -> u32 {
@@ -46,13 +49,15 @@ impl V2Token for u16 {
     }
 
     #[inline(always)]
-    fn from_u32(val: u32) -> Result<Self, TokzipError> {
-        u16::try_from(val).map_err(|_| corrupt_block())
+    fn from_sym(val: u32) -> Self {
+        debug_assert!(val < Self::MAX_VOCAB);
+        val as u16
     }
 }
 
 impl V2Token for u32 {
     const DTYPE: Dtype = Dtype::U32;
+    const MAX_VOCAB: u32 = MAX_VOCAB_SIZE;
 
     #[inline(always)]
     fn to_u32(self) -> u32 {
@@ -60,8 +65,8 @@ impl V2Token for u32 {
     }
 
     #[inline(always)]
-    fn from_u32(val: u32) -> Result<Self, TokzipError> {
-        Ok(val)
+    fn from_sym(val: u32) -> Self {
+        val
     }
 }
 
@@ -420,6 +425,51 @@ pub fn decode_block_v2_u32(
     decode_block_v2_impl(data, num_tokens, model, out)
 }
 
+fn resize_scratch_exact(buf: &mut Vec<u16>, len: usize) {
+    if buf.capacity() < len {
+        buf.clear();
+        buf.reserve_exact(len);
+    }
+    buf.resize(len, 0);
+}
+
+#[inline(always)]
+fn write_checked_tok<T: V2Token>(
+    tok: u32,
+    vocab_size: u32,
+    out: &mut [T],
+    pos: &mut usize,
+) -> Result<(), TokzipError> {
+    if tok >= vocab_size || *pos >= out.len() {
+        return Err(corrupt_block());
+    }
+    out[*pos] = T::from_sym(tok);
+    *pos += 1;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_with_buffers<T: V2Token>(
+    ev_bytes: &[u8],
+    dist_bytes: &[u8],
+    extra_bytes: &[u8],
+    num_events: usize,
+    num_lz: usize,
+    num_tokens: usize,
+    ev_table: &DecodeTable,
+    dist_table: Option<&DecodeTable>,
+    model: &BigramLzModel,
+    events: &mut [u16],
+    dist_codes: &mut [u16],
+    out: &mut [T],
+) -> Result<(), TokzipError> {
+    decode_block_u16_fast(ev_bytes, num_events, ev_table, events)?;
+    if let Some(dt) = dist_table {
+        decode_block_u16_fast(dist_bytes, num_lz, dt, dist_codes)?;
+    }
+    decode_stage2(events, dist_codes, extra_bytes, num_tokens, model, out)
+}
+
 fn decode_block_v2_impl<T: V2Token>(
     data: &[u8],
     num_tokens: usize,
@@ -434,6 +484,13 @@ fn decode_block_v2_impl<T: V2Token>(
             "model dtype {:?} does not match expected {:?}",
             model.dtype,
             T::DTYPE
+        )));
+    }
+    if model.vocab_size > T::MAX_VOCAB {
+        return Err(TokzipError::InvalidModel(format!(
+            "vocab_size {} exceeds maximum {}",
+            model.vocab_size,
+            T::MAX_VOCAB
         )));
     }
     if num_tokens == 0 {
@@ -473,23 +530,43 @@ fn decode_block_v2_impl<T: V2Token>(
         None
     };
 
+    if num_events > MAX_RETAINED_DECODE_SCRATCH {
+        let mut events = vec![0u16; num_events];
+        let mut dist_codes = vec![0u16; num_lz];
+        return decode_with_buffers(
+            &data[16..ev_end],
+            &data[ev_end..dist_end],
+            &data[dist_end..],
+            num_events,
+            num_lz,
+            num_tokens,
+            ev_table,
+            dist_table,
+            model,
+            &mut events,
+            &mut dist_codes,
+            out,
+        );
+    }
+
     DECODE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let (events, dist_codes) = &mut *scratch;
-        events.resize(num_events, 0);
-        dist_codes.resize(num_lz, 0);
+        resize_scratch_exact(events, num_events);
+        resize_scratch_exact(dist_codes, num_lz);
 
-        decode_block_u16_fast(&data[16..ev_end], num_events, ev_table, events)?;
-        if let Some(dt) = dist_table {
-            decode_block_u16_fast(&data[ev_end..dist_end], num_lz, dt, dist_codes)?;
-        }
-
-        decode_stage2(
-            &events[..num_events],
-            &dist_codes[..num_lz],
+        decode_with_buffers(
+            &data[16..ev_end],
+            &data[ev_end..dist_end],
             &data[dist_end..],
+            num_events,
+            num_lz,
             num_tokens,
+            ev_table,
+            dist_table,
             model,
+            events,
+            dist_codes,
             out,
         )
     })
@@ -505,6 +582,7 @@ fn decode_stage2<T: V2Token>(
 ) -> Result<(), TokzipError> {
     assert_eq!(out.len(), num_tokens);
 
+    let vocab_size = model.vocab_size;
     let rank_to_tok = &model.rank_to_tok;
     let entries = &model.bigram.entries;
     let row_start = &model.bigram.row_start;
@@ -527,8 +605,7 @@ fn decode_stage2<T: V2Token>(
             }
             let start = *row_start.get(prev).ok_or_else(corrupt_block)? as usize;
             let &tok = entries.get(start + r).ok_or_else(corrupt_block)?;
-            out[pos] = T::from_u32(tok)?;
-            pos += 1;
+            write_checked_tok(tok, vocab_size, out, &mut pos)?;
         } else if ev < BASE_LIT {
             let ml = (ev - BASE_LZ) as usize + MIN_LZ_LEN;
             let &code = dist_codes.get(lz_idx).ok_or_else(corrupt_block)?;
@@ -554,11 +631,7 @@ fn decode_stage2<T: V2Token>(
         } else if ev < BASE_BKT {
             let rk = (ev - BASE_LIT) as usize;
             let &tok = rank_to_tok.get(rk).ok_or_else(corrupt_block)?;
-            if pos >= num_tokens {
-                return Err(corrupt_block());
-            }
-            out[pos] = T::from_u32(tok)?;
-            pos += 1;
+            write_checked_tok(tok, vocab_size, out, &mut pos)?;
         } else if ev < EVENT_VOCAB_SIZE as u16 {
             let idx = u32::from(ev - BASE_BKT);
             let bl = 10 + (idx >> 2);
@@ -567,11 +640,7 @@ fn decode_stage2<T: V2Token>(
             let extra = br.read_bits(eb as u8)?;
             let rk = (((4 | sub) << eb) | extra) as usize;
             let &tok = rank_to_tok.get(rk).ok_or_else(corrupt_block)?;
-            if pos >= num_tokens {
-                return Err(corrupt_block());
-            }
-            out[pos] = T::from_u32(tok)?;
-            pos += 1;
+            write_checked_tok(tok, vocab_size, out, &mut pos)?;
         } else {
             return Err(corrupt_block());
         }
@@ -1214,5 +1283,201 @@ mod tests {
             extra_bits: Vec::new(),
         };
         assert!(encode_analyzed_block(&bad_lz_mismatch, &ev_model, &dist_model).is_err());
+    }
+
+    #[test]
+    fn test_v2_decode_scratch_cap_retained_memory() {
+        let vocab_size = 512u32;
+        let rank_to_tok: Vec<u32> = (0..vocab_size).collect();
+        let tok_to_rank: Vec<u32> = (0..vocab_size).collect();
+        let bigram = build_manual_bigram(vocab_size, &[]);
+
+        // Run a 40k then 45k block (<= MAX_RETAINED_DECODE_SCRATCH) to ensure resize_scratch_exact
+        // does not double 40k -> 80k, then run a 70k block (> MAX_RETAINED_DECODE_SCRATCH).
+        for &len in &[40_000usize, 45_000, 70_000] {
+            let tokens: Vec<u16> = (0..len)
+                .map(|i| {
+                    // Mix unique triples with short repeats so both events and dist_codes grow.
+                    if i % 50 < 4 {
+                        (i % 4) as u16
+                    } else {
+                        ((i * 17 + i / 512) % vocab_size as usize) as u16
+                    }
+                })
+                .collect();
+            let analyzed = analyze_block_u16(&tokens, &tok_to_rank, &bigram).unwrap();
+            let model = build_model_from_analyzed(
+                Dtype::U16,
+                vocab_size,
+                rank_to_tok.clone(),
+                bigram.clone(),
+                &analyzed,
+            );
+            let encoded =
+                encode_analyzed_block(&analyzed, &model.ev_model, &model.dist_model).unwrap();
+            let mut decoded = vec![0u16; len];
+            decode_block_v2_u16(&encoded, len, &model, &mut decoded).unwrap();
+            assert_eq!(decoded, tokens, "mismatch at len={len}");
+
+            DECODE_SCRATCH.with(|cell| {
+                let scratch = cell.borrow();
+                assert!(
+                    scratch.0.capacity() <= MAX_RETAINED_DECODE_SCRATCH,
+                    "events TLS capacity {} exceeded cap {MAX_RETAINED_DECODE_SCRATCH}",
+                    scratch.0.capacity()
+                );
+                assert!(
+                    scratch.1.capacity() <= MAX_RETAINED_DECODE_SCRATCH,
+                    "dist_codes TLS capacity {} exceeded cap {MAX_RETAINED_DECODE_SCRATCH}",
+                    scratch.1.capacity()
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn test_v2_rejects_out_of_vocab_mutated_model_tokens() {
+        // 1. Upfront vocab_size > T::MAX_VOCAB check on U16 (both empty and non-empty blocks)
+        let ev_model =
+            FreqModel::from_tokens_u16(&[BASE_LIT], EVENT_VOCAB_SIZE, V2_EV_PROB_BITS).unwrap();
+        let dist_model =
+            FreqModel::from_counts(&[0u64; DIST_VOCAB_SIZE as usize], V2_DIST_PROB_BITS).unwrap();
+        let mut bad_u16_vocab_model = BigramLzModel::new(
+            Dtype::U16,
+            100,
+            (0..100u32).collect(),
+            build_manual_bigram(100, &[]),
+            ev_model.clone(),
+            dist_model.clone(),
+        )
+        .unwrap();
+        bad_u16_vocab_model.vocab_size = 65_537;
+        assert!(matches!(
+            decode_block_v2_u16(&[], 0, &bad_u16_vocab_model, &mut []),
+            Err(TokzipError::InvalidModel(_))
+        ));
+
+        let mut bad_u32_vocab_model = BigramLzModel::new(
+            Dtype::U32,
+            100,
+            (0..100u32).collect(),
+            build_manual_bigram(100, &[]),
+            ev_model,
+            dist_model.clone(),
+        )
+        .unwrap();
+        bad_u32_vocab_model.vocab_size = MAX_VOCAB_SIZE + 1;
+        assert!(matches!(
+            decode_block_v2_u32(&[], 0, &bad_u32_vocab_model, &mut []),
+            Err(TokzipError::InvalidModel(_))
+        ));
+
+        // 2. Mutated rank_to_tok and bigram.entries with tok >= model.vocab_size (U16)
+        let vocab_u16 = 100u32;
+        let bigram_u16 = build_manual_bigram(vocab_u16, &[(5, &[6])]);
+
+        let mut ev_counts = vec![1u64; EVENT_VOCAB_SIZE as usize];
+        ev_counts[0] = 100;
+        ev_counts[BASE_LIT as usize] = 100;
+        ev_counts[BASE_BKT as usize] = 100;
+        let ev_m = FreqModel::from_counts(&ev_counts, V2_EV_PROB_BITS).unwrap();
+
+        let valid_u16_model = BigramLzModel {
+            dtype: Dtype::U16,
+            vocab_size: vocab_u16,
+            rank_to_tok: (0..vocab_u16).collect(),
+            bigram: bigram_u16,
+            ev_model: ev_m.clone(),
+            dist_model: dist_model.clone(),
+            ev_table: Some(DecodeTable::from_model(&ev_m).unwrap()),
+            dist_table: None,
+        };
+
+        let encode_ev_block = |events: &[u16], extra: &[u8]| -> Vec<u8> {
+            let ev_rans = encode_block_u16(events, &ev_m).unwrap();
+            let mut out = Vec::new();
+            out.extend_from_slice(&(events.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(ev_rans.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&ev_rans);
+            out.extend_from_slice(extra);
+            out
+        };
+
+        // 2a. U16 direct literal tok >= vocab_size (100 and 70_000)
+        for bad_tok in [vocab_u16, 70_000] {
+            let mut m = valid_u16_model.clone();
+            m.rank_to_tok[0] = bad_tok;
+            let block = encode_ev_block(&[BASE_LIT], &[]);
+            let mut out = [0u16; 1];
+            assert!(
+                matches!(
+                    decode_block_v2_u16(&block, 1, &m, &mut out),
+                    Err(TokzipError::CorruptBlock(_))
+                ),
+                "U16 direct literal bad_tok={bad_tok} should fail"
+            );
+        }
+
+        // 2b. U16 bucketed literal tok >= vocab_size (rk = 1024)
+        let mut m_bkt = valid_u16_model.clone();
+        m_bkt.rank_to_tok = vec![0u32; 1025];
+        m_bkt.rank_to_tok[1024] = vocab_u16;
+        let mut bw = BitWriter::new();
+        bw.write_bits(0, 8);
+        let bkt_block = encode_ev_block(&[BASE_BKT], &bw.finish());
+        let mut out1 = [0u16; 1];
+        assert!(matches!(
+            decode_block_v2_u16(&bkt_block, 1, &m_bkt, &mut out1),
+            Err(TokzipError::CorruptBlock(_))
+        ));
+
+        // 2c. U16 bigram entry tok >= vocab_size
+        let mut m_bg = valid_u16_model;
+        m_bg.bigram.entries[0] = vocab_u16;
+        let bg_block = encode_ev_block(&[BASE_LIT + 5, 0], &[]);
+        let mut out2 = [0u16; 2];
+        assert!(matches!(
+            decode_block_v2_u16(&bg_block, 2, &m_bg, &mut out2),
+            Err(TokzipError::CorruptBlock(_))
+        ));
+
+        // 3. Mutated rank_to_tok and bigram.entries with tok >= model.vocab_size (U32)
+        let vocab_u32 = 128_256u32;
+        let valid_u32_model = BigramLzModel {
+            dtype: Dtype::U32,
+            vocab_size: vocab_u32,
+            rank_to_tok: (0..1025u32).collect(),
+            bigram: build_manual_bigram(vocab_u32, &[(5, &[6])]),
+            ev_model: ev_m.clone(),
+            dist_model,
+            ev_table: Some(DecodeTable::from_model(&ev_m).unwrap()),
+            dist_table: None,
+        };
+
+        let mut m32_lit = valid_u32_model.clone();
+        m32_lit.rank_to_tok[0] = vocab_u32;
+        let lit_block = encode_ev_block(&[BASE_LIT], &[]);
+        let mut out32_1 = [0u32; 1];
+        assert!(matches!(
+            decode_block_v2_u32(&lit_block, 1, &m32_lit, &mut out32_1),
+            Err(TokzipError::CorruptBlock(_))
+        ));
+
+        let mut m32_bkt = valid_u32_model.clone();
+        m32_bkt.rank_to_tok[1024] = vocab_u32 + 5;
+        assert!(matches!(
+            decode_block_v2_u32(&bkt_block, 1, &m32_bkt, &mut out32_1),
+            Err(TokzipError::CorruptBlock(_))
+        ));
+
+        let mut m32_bg = valid_u32_model;
+        m32_bg.bigram.entries[0] = vocab_u32;
+        let mut out32_2 = [0u32; 2];
+        assert!(matches!(
+            decode_block_v2_u32(&bg_block, 2, &m32_bg, &mut out32_2),
+            Err(TokzipError::CorruptBlock(_))
+        ));
     }
 }
