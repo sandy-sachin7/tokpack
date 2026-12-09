@@ -1,0 +1,487 @@
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::Read as _;
+use std::path::Path;
+
+use pyo3::buffer::{PyBuffer, ReadOnlyCell};
+use pyo3::exceptions::{PyIndexError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyByteArray, PyDict};
+use tokzip_core::{write_u16_file, write_u32_file, Dtype, Header, TokzipError, TzpReader};
+
+trait TokenElem: Copy + Default + Sized {
+    const BYTES: usize;
+    fn from_le_slice(bytes: &[u8]) -> Self;
+    fn write_le_bytes(self, dst: &mut [u8]);
+    fn write_file(
+        path: &Path,
+        tokens: &[Self],
+        vocab_size: u32,
+        block_tokens: u32,
+    ) -> Result<Header, TokzipError>;
+    fn read_block(reader: &TzpReader, idx: u64, out: &mut Vec<Self>) -> Result<(), TokzipError>;
+    fn read_range(
+        reader: &TzpReader,
+        start: u64,
+        len: usize,
+        out: &mut Vec<Self>,
+    ) -> Result<(), TokzipError>;
+    fn read_all(reader: &TzpReader) -> Result<Vec<Self>, TokzipError>;
+}
+
+impl TokenElem for u16 {
+    const BYTES: usize = 2;
+
+    fn from_le_slice(bytes: &[u8]) -> Self {
+        u16::from_le_bytes([bytes[0], bytes[1]])
+    }
+
+    fn write_le_bytes(self, dst: &mut [u8]) {
+        dst.copy_from_slice(&self.to_le_bytes());
+    }
+
+    fn write_file(
+        path: &Path,
+        tokens: &[Self],
+        vocab_size: u32,
+        block_tokens: u32,
+    ) -> Result<Header, TokzipError> {
+        write_u16_file(path, tokens, vocab_size, block_tokens)
+    }
+
+    fn read_block(reader: &TzpReader, idx: u64, out: &mut Vec<Self>) -> Result<(), TokzipError> {
+        reader.read_block_u16(idx, out)
+    }
+
+    fn read_range(
+        reader: &TzpReader,
+        start: u64,
+        len: usize,
+        out: &mut Vec<Self>,
+    ) -> Result<(), TokzipError> {
+        reader.read_range_u16(start, len, out)
+    }
+
+    fn read_all(reader: &TzpReader) -> Result<Vec<Self>, TokzipError> {
+        reader.read_all_u16()
+    }
+}
+
+impl TokenElem for u32 {
+    const BYTES: usize = 4;
+
+    fn from_le_slice(bytes: &[u8]) -> Self {
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    fn write_le_bytes(self, dst: &mut [u8]) {
+        dst.copy_from_slice(&self.to_le_bytes());
+    }
+
+    fn write_file(
+        path: &Path,
+        tokens: &[Self],
+        vocab_size: u32,
+        block_tokens: u32,
+    ) -> Result<Header, TokzipError> {
+        write_u32_file(path, tokens, vocab_size, block_tokens)
+    }
+
+    fn read_block(reader: &TzpReader, idx: u64, out: &mut Vec<Self>) -> Result<(), TokzipError> {
+        reader.read_block_u32(idx, out)
+    }
+
+    fn read_range(
+        reader: &TzpReader,
+        start: u64,
+        len: usize,
+        out: &mut Vec<Self>,
+    ) -> Result<(), TokzipError> {
+        reader.read_range_u32(start, len, out)
+    }
+
+    fn read_all(reader: &TzpReader) -> Result<Vec<Self>, TokzipError> {
+        reader.read_all_u32()
+    }
+}
+
+enum DecodedTokens {
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+impl DecodedTokens {
+    fn into_py_bytearray(self, py: Python<'_>) -> PyResult<Bound<'_, PyByteArray>> {
+        match self {
+            Self::U16(tokens) => tokens_to_py_bytearray(py, &tokens),
+            Self::U32(tokens) => tokens_to_py_bytearray(py, &tokens),
+        }
+    }
+}
+
+fn tokens_to_py_bytearray<'py, T: TokenElem>(
+    py: Python<'py>,
+    tokens: &[T],
+) -> PyResult<Bound<'py, PyByteArray>> {
+    let byte_len = tokens
+        .len()
+        .checked_mul(T::BYTES)
+        .ok_or_else(|| PyValueError::new_err("decoded byte length overflows usize"))?;
+    PyByteArray::new_with(py, byte_len, |dst| {
+        for (chunk, &tok) in dst.chunks_exact_mut(T::BYTES).zip(tokens.iter()) {
+            tok.write_le_bytes(chunk);
+        }
+        Ok(())
+    })
+}
+
+fn map_tokzip_err(err: TokzipError) -> PyErr {
+    match err {
+        TokzipError::OutOfBounds { .. } => PyIndexError::new_err(err.to_string()),
+        TokzipError::Io(io_err) => PyErr::from(io_err),
+        other => PyValueError::new_err(other.to_string()),
+    }
+}
+
+fn parse_dtype(dtype: &str) -> PyResult<Dtype> {
+    match dtype {
+        "uint16" => Ok(Dtype::U16),
+        "uint32" => Ok(Dtype::U32),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported dtype {other:?}; expected 'uint16' or 'uint32'"
+        ))),
+    }
+}
+
+fn dtype_str(dtype: Dtype) -> &'static str {
+    match dtype {
+        Dtype::U16 => "uint16",
+        Dtype::U32 => "uint32",
+    }
+}
+
+fn hex_sha256(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn header_to_pydict(
+    py: Python<'_>,
+    path: &str,
+    header: &Header,
+    compressed_bytes: u64,
+) -> PyResult<Py<PyDict>> {
+    let elem_bytes: u64 = match header.dtype {
+        Dtype::U16 => 2,
+        Dtype::U32 => 4,
+    };
+    let raw_bytes = header.total_tokens.saturating_mul(elem_bytes);
+    let ratio = if compressed_bytes == 0 {
+        0.0
+    } else {
+        raw_bytes as f64 / compressed_bytes as f64
+    };
+
+    let dict = PyDict::new(py);
+    dict.set_item("path", path)?;
+    dict.set_item("dtype", dtype_str(header.dtype))?;
+    dict.set_item("vocab_size", header.vocab_size)?;
+    dict.set_item("block_tokens", header.block_tokens)?;
+    dict.set_item("total_tokens", header.total_tokens)?;
+    dict.set_item("num_blocks", header.num_blocks)?;
+    dict.set_item("prob_bits", header.prob_bits)?;
+    dict.set_item("sha256", hex_sha256(&header.sha256))?;
+    dict.set_item("raw_bytes", raw_bytes)?;
+    dict.set_item("compressed_bytes", compressed_bytes)?;
+    dict.set_item("ratio", ratio)?;
+    Ok(dict.unbind())
+}
+
+fn read_bin_tokens<T: TokenElem>(src: &Path) -> Result<Vec<T>, TokzipError> {
+    let mut file = File::open(src)?;
+    let file_len = file.metadata()?.len();
+    if !file_len.is_multiple_of(T::BYTES as u64) {
+        return Err(TokzipError::CorruptHeader(format!(
+            "input file byte length {file_len} is not divisible by {}",
+            T::BYTES
+        )));
+    }
+    let num_tokens =
+        usize::try_from(file_len / (T::BYTES as u64)).map_err(|_| TokzipError::OutOfBounds {
+            requested: file_len,
+            total: usize::MAX as u64,
+        })?;
+    let mut tokens = Vec::with_capacity(num_tokens);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut carry = 0usize;
+    loop {
+        let n = file.read(&mut buf[carry..])?;
+        if n == 0 {
+            if carry != 0 {
+                return Err(TokzipError::CorruptHeader(
+                    "unexpected trailing bytes in input file".to_string(),
+                ));
+            }
+            break;
+        }
+        let total = carry + n;
+        let aligned = (total / T::BYTES) * T::BYTES;
+        for chunk in buf[..aligned].chunks_exact(T::BYTES) {
+            tokens.push(T::from_le_slice(chunk));
+        }
+        carry = total - aligned;
+        if carry > 0 {
+            buf.copy_within(aligned..total, 0);
+        }
+    }
+    Ok(tokens)
+}
+
+fn encode_bin_typed<T: TokenElem>(
+    src_bin: &Path,
+    dst_tzp: &Path,
+    vocab_size: u32,
+    block_tokens: u32,
+) -> Result<(Header, u64), TokzipError> {
+    let tokens = read_bin_tokens::<T>(src_bin)?;
+    let header = T::write_file(dst_tzp, &tokens, vocab_size, block_tokens)?;
+    let compressed_bytes = std::fs::metadata(dst_tzp)?.len();
+    Ok((header, compressed_bytes))
+}
+
+fn cells_to_tokens<T: TokenElem>(cells: &[ReadOnlyCell<u8>]) -> PyResult<Vec<T>> {
+    if !cells.len().is_multiple_of(T::BYTES) {
+        return Err(PyValueError::new_err(format!(
+            "byte length {} is not divisible by {}",
+            cells.len(),
+            T::BYTES
+        )));
+    }
+    let mut out = Vec::with_capacity(cells.len() / T::BYTES);
+    let mut tmp = [0u8; 4];
+    for chunk in cells.chunks_exact(T::BYTES) {
+        for (i, cell) in chunk.iter().enumerate() {
+            tmp[i] = cell.get();
+        }
+        out.push(T::from_le_slice(&tmp[..T::BYTES]));
+    }
+    Ok(out)
+}
+
+fn read_buffer_tokens<T: TokenElem>(py: Python<'_>, buf: &PyBuffer<u8>) -> PyResult<Vec<T>> {
+    if buf.len_bytes() == 0 {
+        return Ok(Vec::new());
+    }
+    let cells = buf
+        .as_slice(py)
+        .ok_or_else(|| PyValueError::new_err("input buffer must be C-contiguous"))?;
+    cells_to_tokens::<T>(cells)
+}
+
+#[pyfunction]
+#[pyo3(signature = (src_bin, dst_tzp, dtype, vocab_size, block_tokens=4096))]
+fn encode_bin(
+    py: Python<'_>,
+    src_bin: &str,
+    dst_tzp: &str,
+    dtype: &str,
+    vocab_size: u32,
+    block_tokens: u32,
+) -> PyResult<Py<PyDict>> {
+    let parsed_dtype = parse_dtype(dtype)?;
+    let (header, compressed_bytes) = py
+        .allow_threads(|| {
+            let src = Path::new(src_bin);
+            let dst = Path::new(dst_tzp);
+            match parsed_dtype {
+                Dtype::U16 => encode_bin_typed::<u16>(src, dst, vocab_size, block_tokens),
+                Dtype::U32 => encode_bin_typed::<u32>(src, dst, vocab_size, block_tokens),
+            }
+        })
+        .map_err(map_tokzip_err)?;
+    header_to_pydict(py, dst_tzp, &header, compressed_bytes)
+}
+
+#[pyfunction]
+#[pyo3(signature = (data, dst_tzp, dtype, vocab_size, block_tokens=4096))]
+fn encode_bytes(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    dst_tzp: &str,
+    dtype: &str,
+    vocab_size: u32,
+    block_tokens: u32,
+) -> PyResult<Py<PyDict>> {
+    let parsed_dtype = parse_dtype(dtype)?;
+    let buf = PyBuffer::<u8>::get(data)?;
+    if !buf.is_c_contiguous() {
+        return Err(PyValueError::new_err("input buffer must be C-contiguous"));
+    }
+
+    let (header, compressed_bytes) = match parsed_dtype {
+        Dtype::U16 => {
+            let tokens = read_buffer_tokens::<u16>(py, &buf)?;
+            drop(buf);
+            py.allow_threads(|| {
+                let dst = Path::new(dst_tzp);
+                let header = u16::write_file(dst, &tokens, vocab_size, block_tokens)?;
+                let compressed_bytes = std::fs::metadata(dst)?.len();
+                Ok::<_, TokzipError>((header, compressed_bytes))
+            })
+            .map_err(map_tokzip_err)?
+        }
+        Dtype::U32 => {
+            let tokens = read_buffer_tokens::<u32>(py, &buf)?;
+            drop(buf);
+            py.allow_threads(|| {
+                let dst = Path::new(dst_tzp);
+                let header = u32::write_file(dst, &tokens, vocab_size, block_tokens)?;
+                let compressed_bytes = std::fs::metadata(dst)?.len();
+                Ok::<_, TokzipError>((header, compressed_bytes))
+            })
+            .map_err(map_tokzip_err)?
+        }
+    };
+
+    header_to_pydict(py, dst_tzp, &header, compressed_bytes)
+}
+
+#[pyclass(frozen, name = "_TzpReader")]
+struct PyTzpReader {
+    inner: TzpReader,
+}
+
+impl PyTzpReader {
+    fn decode_block(&self, idx: u64) -> Result<DecodedTokens, TokzipError> {
+        match self.inner.header().dtype {
+            Dtype::U16 => {
+                let mut out = Vec::new();
+                u16::read_block(&self.inner, idx, &mut out)?;
+                Ok(DecodedTokens::U16(out))
+            }
+            Dtype::U32 => {
+                let mut out = Vec::new();
+                u32::read_block(&self.inner, idx, &mut out)?;
+                Ok(DecodedTokens::U32(out))
+            }
+        }
+    }
+
+    fn decode_range(&self, start: u64, length: usize) -> Result<DecodedTokens, TokzipError> {
+        match self.inner.header().dtype {
+            Dtype::U16 => {
+                let mut out = Vec::new();
+                u16::read_range(&self.inner, start, length, &mut out)?;
+                Ok(DecodedTokens::U16(out))
+            }
+            Dtype::U32 => {
+                let mut out = Vec::new();
+                u32::read_range(&self.inner, start, length, &mut out)?;
+                Ok(DecodedTokens::U32(out))
+            }
+        }
+    }
+
+    fn decode_all(&self) -> Result<DecodedTokens, TokzipError> {
+        match self.inner.header().dtype {
+            Dtype::U16 => Ok(DecodedTokens::U16(u16::read_all(&self.inner)?)),
+            Dtype::U32 => Ok(DecodedTokens::U32(u32::read_all(&self.inner)?)),
+        }
+    }
+}
+
+#[pymethods]
+impl PyTzpReader {
+    #[new]
+    fn open(py: Python<'_>, path: &str) -> PyResult<Self> {
+        let reader = py
+            .allow_threads(|| TzpReader::open(Path::new(path)))
+            .map_err(map_tokzip_err)?;
+        Ok(Self { inner: reader })
+    }
+
+    #[getter]
+    fn total_tokens(&self) -> u64 {
+        self.inner.header().total_tokens
+    }
+
+    #[getter]
+    fn num_blocks(&self) -> u64 {
+        self.inner.header().num_blocks
+    }
+
+    #[getter]
+    fn block_tokens(&self) -> u32 {
+        self.inner.header().block_tokens
+    }
+
+    #[getter]
+    fn dtype(&self) -> &'static str {
+        dtype_str(self.inner.header().dtype)
+    }
+
+    #[getter]
+    fn vocab_size(&self) -> u32 {
+        self.inner.header().vocab_size
+    }
+
+    #[getter]
+    fn prob_bits(&self) -> u8 {
+        self.inner.header().prob_bits
+    }
+
+    #[getter]
+    fn sha256(&self) -> String {
+        hex_sha256(&self.inner.header().sha256)
+    }
+
+    fn read_block_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        idx: u64,
+    ) -> PyResult<Bound<'py, PyByteArray>> {
+        let decoded = py
+            .allow_threads(|| self.decode_block(idx))
+            .map_err(map_tokzip_err)?;
+        decoded.into_py_bytearray(py)
+    }
+
+    fn read_range_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        start: u64,
+        length: usize,
+    ) -> PyResult<Bound<'py, PyByteArray>> {
+        let decoded = py
+            .allow_threads(|| self.decode_range(start, length))
+            .map_err(map_tokzip_err)?;
+        decoded.into_py_bytearray(py)
+    }
+
+    fn read_all_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyByteArray>> {
+        let decoded = py
+            .allow_threads(|| self.decode_all())
+            .map_err(map_tokzip_err)?;
+        decoded.into_py_bytearray(py)
+    }
+
+    fn verify(&self, py: Python<'_>) -> PyResult<bool> {
+        let res = py.allow_threads(|| self.inner.verify_sha256());
+        match res {
+            Ok(()) => Ok(true),
+            Err(TokzipError::ChecksumMismatch | TokzipError::CorruptBlock(_)) => Ok(false),
+            Err(err) => Err(map_tokzip_err(err)),
+        }
+    }
+}
+
+#[pymodule]
+fn _tokzip(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(encode_bin, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_bytes, m)?)?;
+    m.add_class::<PyTzpReader>()?;
+    Ok(())
+}

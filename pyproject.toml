@@ -1,0 +1,27 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "tokzip"
+version = "0.1.0"
+description = "Block-indexed token-native lossless compression and PyTorch DataLoader"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+torch = ["torch>=2.0"]
+bench = ["zstandard", "lz4", "cramjam", "tiktoken"]
+dev = ["pytest"]
+
+[project.scripts]
+tokzip = "tokzip.cli:main"
+
+[tool.maturin]
+module-name = "tokzip._tokzip"
+python-source = "python"
+manifest-path = "crates/py/Cargo.toml"
+features = ["extension-module"]

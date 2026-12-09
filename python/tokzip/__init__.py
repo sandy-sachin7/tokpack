@@ -1,0 +1,151 @@
+"""Block-indexed token-native lossless compression bindings."""
+
+from __future__ import annotations
+
+import os
+from typing import Any, Literal
+
+import numpy as np
+
+from . import _tokzip
+
+DtypeName = Literal["uint16", "uint32"]
+
+
+def encode_bin(
+    src_bin: str | os.PathLike[str],
+    dst_tzp: str | os.PathLike[str],
+    dtype: DtypeName,
+    vocab_size: int,
+    block_tokens: int = 4096,
+) -> dict[str, Any]:
+    """Encode a raw little-endian token ``.bin`` file into a ``.tzp`` shard."""
+    if vocab_size < 0:
+        raise ValueError(f"vocab_size must be >= 0, got {vocab_size}")
+    if block_tokens <= 0:
+        raise ValueError(f"block_tokens must be > 0, got {block_tokens}")
+    return _tokzip.encode_bin(
+        os.fspath(src_bin),
+        os.fspath(dst_tzp),
+        dtype,
+        vocab_size,
+        block_tokens,
+    )
+
+
+def encode_array(
+    arr: np.ndarray,
+    dst_tzp: str | os.PathLike[str],
+    vocab_size: int,
+    block_tokens: int = 4096,
+) -> dict[str, Any]:
+    """Encode a 1-D ``uint16`` or ``uint32`` NumPy array into a ``.tzp`` shard."""
+    if not isinstance(arr, np.ndarray):
+        raise ValueError(f"expected numpy.ndarray, got {type(arr).__name__}")
+    if arr.ndim != 1:
+        raise ValueError(f"expected 1-D array, got {arr.ndim}-D")
+    if vocab_size < 0:
+        raise ValueError(f"vocab_size must be >= 0, got {vocab_size}")
+    if block_tokens <= 0:
+        raise ValueError(f"block_tokens must be > 0, got {block_tokens}")
+
+    if arr.dtype.kind == "u" and arr.dtype.itemsize == 2:
+        dtype_name: DtypeName = "uint16"
+        le_dtype = np.dtype("<u2")
+    elif arr.dtype.kind == "u" and arr.dtype.itemsize == 4:
+        dtype_name = "uint32"
+        le_dtype = np.dtype("<u4")
+    else:
+        raise ValueError(f"expected uint16 or uint32 dtype, got {arr.dtype}")
+
+    arr_le = np.ascontiguousarray(arr, dtype=le_dtype)
+    mv = memoryview(arr_le).cast("B")
+    return _tokzip.encode_bytes(
+        mv,
+        os.fspath(dst_tzp),
+        dtype_name,
+        vocab_size,
+        block_tokens,
+    )
+
+
+class TzpShard:
+    """Memory-mapped random-access reader for a ``.tzp`` shard."""
+
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        self._path = os.fspath(path)
+        self._reader = _tokzip._TzpReader(self._path)
+        self._np_dtype = (
+            np.dtype("<u2") if self._reader.dtype == "uint16" else np.dtype("<u4")
+        )
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    @property
+    def total_tokens(self) -> int:
+        return self._reader.total_tokens
+
+    @property
+    def num_blocks(self) -> int:
+        return self._reader.num_blocks
+
+    @property
+    def block_tokens(self) -> int:
+        return self._reader.block_tokens
+
+    @property
+    def dtype(self) -> str:
+        return self._reader.dtype
+
+    @property
+    def vocab_size(self) -> int:
+        return self._reader.vocab_size
+
+    @property
+    def prob_bits(self) -> int:
+        return self._reader.prob_bits
+
+    @property
+    def sha256(self) -> str:
+        return self._reader.sha256
+
+    def read_block(self, idx: int) -> np.ndarray:
+        """Decode and return block ``idx`` as a writable 1-D NumPy array."""
+        if idx < 0 or idx >= (1 << 64):
+            raise IndexError(f"block index {idx} out of range")
+        buf = self._reader.read_block_bytes(idx)
+        return np.frombuffer(buf, dtype=self._np_dtype)
+
+    def read_range(self, start: int, length: int) -> np.ndarray:
+        """Decode and return ``length`` tokens starting at ``start``."""
+        if start < 0 or length < 0 or start >= (1 << 64) or length >= (1 << 64):
+            raise IndexError(f"range ({start}, {length}) out of bounds")
+        buf = self._reader.read_range_bytes(start, length)
+        return np.frombuffer(buf, dtype=self._np_dtype)
+
+    def read_all(self) -> np.ndarray:
+        """Decode and return all tokens in the shard."""
+        buf = self._reader.read_all_bytes()
+        return np.frombuffer(buf, dtype=self._np_dtype)
+
+    def verify(self) -> bool:
+        """Verify all compressed blocks and the full-stream SHA-256 digest."""
+        return self._reader.verify()
+
+    def __repr__(self) -> str:
+        return (
+            f"TzpShard(path={self._path!r}, dtype={self.dtype!r}, "
+            f"total_tokens={self.total_tokens}, num_blocks={self.num_blocks})"
+        )
+
+
+__all__ = ["encode_bin", "encode_array", "TzpShard"]
+
+try:
+    from .dataset import TzpDataset
+except ImportError:
+    pass
+else:
+    __all__.append("TzpDataset")
