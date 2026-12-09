@@ -968,22 +968,44 @@ mod tests {
         ));
 
         // 6. cdfs[sym] > slot (on decode; and cdf > scale - freq on encode)
+        // Keep cdfs[0] == 0 so validate_model passes and encode_block / decode_lanes checks fire.
+        let one_tok_1 = [1u16];
+        let one_enc_1 = encode_block_u16(&one_tok_1, &base_model).unwrap();
+
         let mut bad_cdf_high = base_model.clone();
-        bad_cdf_high.cdfs[0] = 250;
-        bad_cdf_high.cdfs[1] = 250;
-        assert!(matches!(
-            encode_block_u16(&base_tokens, &bad_cdf_high).unwrap_err(),
-            TokzipError::InvalidModel(_)
-        ));
-        assert!(matches!(
-            decode_block_u16(&valid_enc, base_tokens.len(), &bad_cdf_high, &mut out_u16)
-                .unwrap_err(),
-            TokzipError::InvalidModel(_)
-        ));
-        assert!(matches!(
-            decode_block_u16(&one_enc, 1, &bad_cdf_high, &mut one_out).unwrap_err(),
-            TokzipError::InvalidModel(_)
-        ));
+        bad_cdf_high.cdfs[1] = 250; // > scale - freqs[1] (154) and > slot1
+        let err = encode_block_u16(&base_tokens, &bad_cdf_high).unwrap_err();
+        assert!(
+            matches!(err, TokzipError::InvalidModel(ref msg) if msg.contains("invalid freq=")),
+            "expected encode cdf check error, got {err:?}"
+        );
+        let err = decode_block_u16(&valid_enc, base_tokens.len(), &bad_cdf_high, &mut out_u16)
+            .unwrap_err();
+        assert!(
+            matches!(err, TokzipError::InvalidModel(ref msg) if msg.contains("cum2sym/freqs/cdfs")),
+            "expected decode_lanes slot check error, got {err:?}"
+        );
+        let err = decode_block_u16(&one_enc_1, 1, &bad_cdf_high, &mut one_out).unwrap_err();
+        assert!(
+            matches!(err, TokzipError::InvalidModel(ref msg) if msg.contains("cum2sym/freqs/cdfs")),
+            "expected remainder decode_lanes slot check error, got {err:?}"
+        );
+
+        // Specifically exercise `c > slot` alone when wrapping `slot.wrapping_sub(c) < freq`
+        let mut bad_cdf_wrap = base_model.clone();
+        bad_cdf_wrap.freqs[1] = 256;
+        bad_cdf_wrap.cdfs[1] = u32::MAX;
+        let err = decode_block_u16(&valid_enc, base_tokens.len(), &bad_cdf_wrap, &mut out_u16)
+            .unwrap_err();
+        assert!(
+            matches!(err, TokzipError::InvalidModel(ref msg) if msg.contains("cum2sym/freqs/cdfs")),
+            "expected c > slot check error on chunk path, got {err:?}"
+        );
+        let err = decode_block_u16(&one_enc_1, 1, &bad_cdf_wrap, &mut one_out).unwrap_err();
+        assert!(
+            matches!(err, TokzipError::InvalidModel(ref msg) if msg.contains("cum2sym/freqs/cdfs")),
+            "expected c > slot check error on remainder path, got {err:?}"
+        );
 
         // 7. slot >= cdfs[sym] + freqs[sym] (cum2sym points to sym=0 beyond freqs[0])
         let mut out_of_interval = base_model.clone();
@@ -1092,5 +1114,25 @@ mod tests {
         overflow_payload[0..4].copy_from_slice(&4u32.to_le_bytes());
         let err = decode_block_u32(&overflow_payload, 4, &esc_model, &mut out_4).unwrap_err();
         assert!(matches!(err, TokzipError::CorruptBlock(_)), "got {err:?}");
+
+        // 4. Short escape count: header num_escapes is valid for header_end, so T::read_le runs
+        // out of escape bytes mid-decode (tested in both 4-way chunk loop and remainder loop).
+        let mut short_chunk = Vec::with_capacity(enc_300.len() - 4);
+        short_chunk.extend_from_slice(&299u32.to_le_bytes());
+        short_chunk.extend_from_slice(&enc_300[8..]);
+        let mut dec_short_chunk = vec![0u32; 300];
+        let err =
+            decode_block_u32(&short_chunk, 300, &all_esc_u32, &mut dec_short_chunk).unwrap_err();
+        assert!(matches!(err, TokzipError::CorruptBlock(0)), "got {err:?}");
+
+        let tail_esc_toks = [1u32, 1, 1, 70_005, 99_999];
+        let tail_enc = encode_block_u32(&tail_esc_toks, &esc_model).unwrap();
+        assert_eq!(u32::from_le_bytes(tail_enc[0..4].try_into().unwrap()), 2);
+        let mut short_tail = Vec::with_capacity(tail_enc.len() - 4);
+        short_tail.extend_from_slice(&1u32.to_le_bytes());
+        short_tail.extend_from_slice(&tail_enc[8..]);
+        let mut dec_short_tail = [0u32; 5];
+        let err = decode_block_u32(&short_tail, 5, &esc_model, &mut dec_short_tail).unwrap_err();
+        assert!(matches!(err, TokzipError::CorruptBlock(0)), "got {err:?}");
     }
 }
