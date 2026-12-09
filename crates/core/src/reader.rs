@@ -96,6 +96,9 @@ impl TzpReader {
             )));
         }
 
+        let mut header_cursor = Cursor::new(&mmap[..HEADER_SIZE]);
+        let header = Header::read_from(&mut header_cursor)?;
+
         let footer_offset_u64 =
             u64::from_le_bytes(mmap[file_len - 8..file_len].try_into().unwrap());
         let max_footer_offset = (file_len - 8) as u64;
@@ -106,11 +109,13 @@ impl TzpReader {
         }
         let footer_offset = footer_offset_u64 as usize;
 
-        let mut header_cursor = Cursor::new(&mmap[..HEADER_SIZE]);
-        let header = Header::read_from(&mut header_cursor)?;
-
         let mut model_cursor = Cursor::new(&mmap[HEADER_SIZE..footer_offset]);
         let model = FreqModel::read_from(&mut model_cursor, header.vocab_size, header.prob_bits)?;
+        if header.total_tokens > 0 && model.cdfs.last().copied() != Some(model.scale()) {
+            return Err(TokzipError::InvalidModel(
+                "non-empty shard cannot use empty frequency model".to_string(),
+            ));
+        }
         let model_end = HEADER_SIZE + model_cursor.position() as usize;
         if model_end > footer_offset {
             return Err(TokzipError::CorruptIndex(format!(
@@ -805,5 +810,62 @@ mod tests {
             TokzipError::InvalidModel(_)
         ));
         assert!(!tmp.path().exists(), "failed writes should not create file");
+    }
+
+    #[test]
+    fn test_open_validates_header_before_footer_offset() {
+        let tmp = TempFile::new("header_before_footer");
+
+        // 128 non-zero bytes with bad trailing footer_offset must fail with InvalidMagic, not CorruptIndex.
+        let mut non_tzp = vec![0xAAu8; 128];
+        non_tzp[120..128].copy_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(tmp.path(), &non_tzp).unwrap();
+        let err = TzpReader::open(tmp.path()).err().unwrap();
+        assert!(matches!(err, TokzipError::InvalidMagic), "got {err:?}");
+
+        // Future version (>= 73 bytes) with bad trailing footer_offset must fail with UnsupportedVersion.
+        let mut future_ver = vec![0u8; 128];
+        future_ver[0..4].copy_from_slice(crate::MAGIC);
+        future_ver[4..6].copy_from_slice(&99u16.to_le_bytes());
+        future_ver[120..128].copy_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(tmp.path(), &future_ver).unwrap();
+        let err = TzpReader::open(tmp.path()).err().unwrap();
+        assert!(
+            matches!(err, TokzipError::UnsupportedVersion(99)),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_open_rejects_empty_model_for_non_empty_shard() {
+        let tmp = TempFile::new("empty_model_nonempty_shard");
+        let header = Header {
+            version: crate::FORMAT_VERSION,
+            dtype: Dtype::U16,
+            codec: crate::CodecId::RansOrder0,
+            prob_bits: crate::DEFAULT_PROB_BITS,
+            vocab_size: 16,
+            block_tokens: 4,
+            total_tokens: 4,
+            num_blocks: 1,
+            sha256: [0u8; 32],
+        };
+
+        let mut buf = Vec::new();
+        header.write_to(&mut buf).unwrap();
+        // Serialized empty FreqModel (num_active = 0)
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let footer_offset = buf.len() as u64;
+        // BlockIndex for 1 empty block [0, 0]
+        BlockIndex {
+            offsets: vec![0, 0],
+        }
+        .write_to(&mut buf)
+        .unwrap();
+        buf.extend_from_slice(&footer_offset.to_le_bytes());
+
+        fs::write(tmp.path(), &buf).unwrap();
+        let err = TzpReader::open(tmp.path()).err().unwrap();
+        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
     }
 }
