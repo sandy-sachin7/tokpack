@@ -6,11 +6,9 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
+use crate::rans::{decode_block_u16_fast, decode_block_u32_fast, DecodeTable};
 use crate::writer::update_sha256_le;
-use crate::{
-    decode_block_u16, decode_block_u32, BlockIndex, Dtype, FreqModel, Header, TokzipError,
-    HEADER_SIZE,
-};
+use crate::{BlockIndex, Dtype, FreqModel, Header, TokzipError, HEADER_SIZE};
 
 mod private {
     pub trait Sealed {}
@@ -23,7 +21,7 @@ trait ReaderToken: Copy + Default + Send + Sync + private::Sealed {
     fn decode_block(
         data: &[u8],
         num_tokens: usize,
-        model: &FreqModel,
+        table: &DecodeTable,
         out: &mut [Self],
     ) -> Result<(), TokzipError>;
     fn update_sha256(hasher: &mut Sha256, tokens: &[Self]);
@@ -35,10 +33,10 @@ impl ReaderToken for u16 {
     fn decode_block(
         data: &[u8],
         num_tokens: usize,
-        model: &FreqModel,
+        table: &DecodeTable,
         out: &mut [Self],
     ) -> Result<(), TokzipError> {
-        decode_block_u16(data, num_tokens, model, out)
+        decode_block_u16_fast(data, num_tokens, table, out)
     }
 
     fn update_sha256(hasher: &mut Sha256, tokens: &[Self]) {
@@ -52,10 +50,10 @@ impl ReaderToken for u32 {
     fn decode_block(
         data: &[u8],
         num_tokens: usize,
-        model: &FreqModel,
+        table: &DecodeTable,
         out: &mut [Self],
     ) -> Result<(), TokzipError> {
-        decode_block_u32(data, num_tokens, model, out)
+        decode_block_u32_fast(data, num_tokens, table, out)
     }
 
     fn update_sha256(hasher: &mut Sha256, tokens: &[Self]) {
@@ -67,7 +65,7 @@ impl ReaderToken for u32 {
 pub struct TzpReader {
     mmap: Mmap,
     header: Header,
-    model: FreqModel,
+    decode_table: Option<DecodeTable>,
     index: BlockIndex,
     payload_start: usize,
 }
@@ -116,6 +114,11 @@ impl TzpReader {
                 "non-empty shard cannot use empty frequency model".to_string(),
             ));
         }
+        let decode_table = if header.total_tokens > 0 {
+            Some(DecodeTable::from_model(&model)?)
+        } else {
+            None
+        };
         let model_end = HEADER_SIZE + model_cursor.position() as usize;
         if model_end > footer_offset {
             return Err(TokzipError::CorruptIndex(format!(
@@ -142,7 +145,7 @@ impl TzpReader {
         Ok(Self {
             mmap,
             header,
-            model,
+            decode_table,
             index,
             payload_start,
         })
@@ -228,6 +231,12 @@ impl TzpReader {
         &self.mmap[start..end]
     }
 
+    fn decode_table(&self) -> Result<&DecodeTable, TokzipError> {
+        self.decode_table.as_ref().ok_or_else(|| {
+            TokzipError::InvalidModel("missing decode table for non-empty shard".to_string())
+        })
+    }
+
     fn read_block_inner<T: ReaderToken>(
         &self,
         block_idx: u64,
@@ -241,10 +250,11 @@ impl TzpReader {
             });
         }
 
+        let table = self.decode_table()?;
         let count = self.block_token_count(block_idx)?;
         let payload = self.block_payload(block_idx);
         out.resize(count, T::default());
-        decode_block_indexed::<T>(payload, count, &self.model, out, block_idx as usize)
+        decode_block_indexed::<T>(payload, count, table, out, block_idx as usize)
     }
 
     fn read_range_inner<T: ReaderToken>(
@@ -272,6 +282,7 @@ impl TzpReader {
             return Ok(());
         }
 
+        let table = self.decode_table()?;
         let bt = u64::from(self.header.block_tokens);
         let first_block = start / bt;
         let last_block = (end - 1) / bt;
@@ -282,13 +293,9 @@ impl TzpReader {
             let count = self.block_token_count(block_idx)?;
             let payload = self.block_payload(block_idx);
             block_buf.resize(count, T::default());
-            if let Err(err) = decode_block_indexed::<T>(
-                payload,
-                count,
-                &self.model,
-                &mut block_buf,
-                block_idx as usize,
-            ) {
+            if let Err(err) =
+                decode_block_indexed::<T>(payload, count, table, &mut block_buf, block_idx as usize)
+            {
                 out.clear();
                 return Err(err);
             }
@@ -316,6 +323,7 @@ impl TzpReader {
             return Ok(Vec::new());
         }
 
+        let table = self.decode_table()?;
         let total =
             usize::try_from(self.header.total_tokens).map_err(|_| TokzipError::OutOfBounds {
                 requested: self.header.total_tokens,
@@ -331,7 +339,7 @@ impl TzpReader {
             .enumerate()
             .try_for_each(|(idx, chunk)| {
                 let payload = self.block_payload(idx as u64);
-                decode_block_indexed::<T>(payload, chunk.len(), &self.model, chunk, idx)
+                decode_block_indexed::<T>(payload, chunk.len(), table, chunk, idx)
             })?;
         Ok(out)
     }
@@ -340,6 +348,7 @@ impl TzpReader {
         let mut hasher = Sha256::new();
         let num_blocks = self.header.num_blocks;
         if num_blocks > 0 {
+            let table = self.decode_table()?;
             // Decode in bounded parallel batches so large shards keep memory bounded (~16 MB) while
             // saturating Rayon workers and feeding SHA-256 sequentially in block order.
             let bytes_per_block =
@@ -360,7 +369,7 @@ impl TzpReader {
                         decode_block_indexed::<T>(
                             payload,
                             count,
-                            &self.model,
+                            table,
                             &mut buf,
                             block_idx as usize,
                         )?;
@@ -386,11 +395,11 @@ impl TzpReader {
 fn decode_block_indexed<T: ReaderToken>(
     payload: &[u8],
     count: usize,
-    model: &FreqModel,
+    table: &DecodeTable,
     out: &mut [T],
     block_idx: usize,
 ) -> Result<(), TokzipError> {
-    T::decode_block(payload, count, model, out).map_err(|err| match err {
+    T::decode_block(payload, count, table, out).map_err(|err| match err {
         TokzipError::CorruptBlock(_) => TokzipError::CorruptBlock(block_idx),
         other => other,
     })

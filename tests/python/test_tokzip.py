@@ -488,3 +488,74 @@ def test_benchmark_harness_cli_download_fineweb_flag() -> None:
             mod._parse_args(["--download-fineweb-mb", "4", "--synthetic-mb", "2"])
     finally:
         sys.modules.pop("bench_layer1", None)
+
+
+def test_import_tokzip_does_not_import_torch() -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, tokzip; "
+                "from tokzip import TzpShard; "
+                "assert 'torch' not in sys.modules, 'torch was imported eagerly'"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+
+    # Lazy access via `tokzip.TzpDataset` and `from tokzip import TzpDataset` still works.
+    lazy_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, tokzip; "
+                "assert 'torch' not in sys.modules; "
+                "ds_cls = tokzip.TzpDataset; "
+                "from tokzip import TzpDataset; "
+                "assert ds_cls is TzpDataset; "
+                "assert 'torch' in sys.modules"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert lazy_proc.returncode == 0, lazy_proc.stderr + lazy_proc.stdout
+
+    with pytest.raises(AttributeError):
+        _ = getattr(tokzip, "nonexistent_attribute_for_pep562")
+
+
+def test_pytorch_dataset_fork_pid_guard(tmp_path: Path) -> None:
+    import multiprocessing as mp
+
+    if "fork" not in mp.get_all_start_methods():
+        pytest.skip("fork start method not available on this platform")
+
+    arr = _sample_u16(1024, vocab_size=4096, seed=31)  # 8 samples of 128
+    shard_path = tmp_path / "fork_shard.tzp"
+    tokzip.encode_array(arr, str(shard_path), vocab_size=4096, block_tokens=256)
+
+    ds = TzpDataset([str(shard_path)], seq_len=128)
+    # Force parent process to open the shard mmap before forking.
+    parent_sample0 = ds[0]
+    assert ds._shards[0] is not None
+    np.testing.assert_array_equal(parent_sample0.numpy(), arr[:128].astype(np.int64))
+
+    mp_loader = DataLoader(
+        ds,
+        batch_size=4,
+        shuffle=False,
+        num_workers=2,
+        multiprocessing_context="fork",
+    )
+    batches = list(mp_loader)
+    assert len(batches) == 2
+    stacked = torch.cat(batches, dim=0).numpy()
+    expected = arr.astype(np.int64).reshape(8, 128)
+    np.testing.assert_array_equal(stacked, expected)

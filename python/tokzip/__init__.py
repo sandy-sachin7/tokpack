@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 from . import _tokzip
+
+if TYPE_CHECKING:
+    from .dataset import TzpDataset as TzpDataset
 
 DtypeName = Literal["uint16", "uint32"]
 _U32_LIMIT = 1 << 32
@@ -149,10 +153,18 @@ class TzpShard:
 
 
 __all__ = ["encode_bin", "encode_array", "TzpShard"]
-
-try:
-    from .dataset import TzpDataset
-except ImportError:
-    pass
-else:
+if importlib.util.find_spec("torch") is not None:
     __all__.append("TzpDataset")
+
+
+def __getattr__(name: str) -> Any:
+    if name == "TzpDataset":
+        from .dataset import TzpDataset
+
+        globals()["TzpDataset"] = TzpDataset
+        return TzpDataset
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

@@ -40,6 +40,7 @@ class TzpDataset(Dataset[torch.Tensor]):
 
         self._total_samples = total
         self._shards: list[TzpShard | None] = [None] * len(self._shard_paths)
+        self._pid = os.getpid()
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
@@ -51,6 +52,10 @@ class TzpDataset(Dataset[torch.Tensor]):
         return self._total_samples
 
     def _get_shard(self, shard_idx: int) -> TzpShard:
+        pid = os.getpid()
+        if pid != self._pid:
+            self._shards = [None] * len(self._shard_paths)
+            self._pid = pid
         shard = self._shards[shard_idx]
         if shard is None:
             shard = TzpShard(self._shard_paths[shard_idx])
