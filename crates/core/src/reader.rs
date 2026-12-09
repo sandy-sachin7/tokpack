@@ -254,7 +254,12 @@ impl TzpReader {
         let count = self.block_token_count(block_idx)?;
         let payload = self.block_payload(block_idx);
         out.resize(count, T::default());
-        decode_block_indexed::<T>(payload, count, table, out, block_idx as usize)
+        if let Err(err) = decode_block_indexed::<T>(payload, count, table, out, block_idx as usize)
+        {
+            out.clear();
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn read_range_inner<T: ReaderToken>(

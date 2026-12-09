@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -71,6 +72,7 @@ def _cmd_decode(args: argparse.Namespace) -> int:
     dst_path = os.fspath(args.dst_bin)
     dst_dir = os.path.dirname(os.path.abspath(dst_path)) or "."
     tmp_path: str | None = None
+    digest = hashlib.sha256()
     try:
         with tempfile.NamedTemporaryFile(
             mode="wb",
@@ -82,7 +84,11 @@ def _cmd_decode(args: argparse.Namespace) -> int:
             tmp_path = f.name
             for block_idx in range(shard.num_blocks):
                 block = shard.read_block(block_idx)
-                f.write(memoryview(block).cast("B"))
+                with memoryview(block).cast("B") as raw_bytes:
+                    digest.update(raw_bytes)
+                    f.write(raw_bytes)
+        if digest.hexdigest() != shard.sha256:
+            raise ValueError("SHA-256 checksum mismatch")
         os.replace(tmp_path, dst_path)
         tmp_path = None
     finally:

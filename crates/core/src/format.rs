@@ -20,6 +20,9 @@ pub const MAX_PROB_BITS: u8 = 14;
 /// Maximum allowed `vocab_size` to prevent untrusted headers from triggering OOM allocations (16M).
 pub const MAX_VOCAB_SIZE: u32 = 1 << 24;
 
+/// Maximum allowed `block_tokens` to prevent untrusted headers from triggering OOM allocations (16M).
+pub const MAX_BLOCK_TOKENS: u32 = 1 << 24;
+
 /// Token integer width stored in a `.tzp` shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -92,6 +95,12 @@ impl Header {
             return Err(TokzipError::CorruptHeader(
                 "block_tokens must be > 0".to_string(),
             ));
+        }
+        if self.block_tokens > MAX_BLOCK_TOKENS {
+            return Err(TokzipError::CorruptHeader(format!(
+                "block_tokens {} exceeds maximum {MAX_BLOCK_TOKENS}",
+                self.block_tokens
+            )));
         }
         if matches!(self.dtype, Dtype::U16) && self.vocab_size > 65_536 {
             return Err(TokzipError::CorruptHeader(format!(
@@ -222,10 +231,10 @@ impl BlockIndex {
         }
 
         let mut offsets = Vec::with_capacity(expected_count_usize);
-        let (chunks, remainder) = buf.as_chunks::<8>();
-        debug_assert!(remainder.is_empty());
+        let chunks = buf.chunks_exact(8);
+        debug_assert!(chunks.remainder().is_empty());
         for chunk in chunks {
-            offsets.push(u64::from_le_bytes(*chunk));
+            offsets.push(u64::from_le_bytes(chunk.try_into().unwrap()));
         }
 
         for pair in offsets.windows(2) {
@@ -350,6 +359,39 @@ mod tests {
             zero_block.write_to(&mut buf),
             Err(TokzipError::CorruptHeader(_))
         ));
+
+        let mut max_block = sample_header();
+        max_block.block_tokens = MAX_BLOCK_TOKENS;
+        max_block.num_blocks = max_block.total_tokens.div_ceil(u64::from(MAX_BLOCK_TOKENS));
+        let mut ok_block_buf = Vec::new();
+        max_block.write_to(&mut ok_block_buf).unwrap();
+        assert_eq!(
+            Header::read_from(&mut Cursor::new(&ok_block_buf)).unwrap(),
+            max_block
+        );
+
+        for bad_block in [MAX_BLOCK_TOKENS + 1, u32::MAX] {
+            let mut h = sample_header();
+            h.block_tokens = bad_block;
+            h.num_blocks = h.total_tokens.div_ceil(u64::from(bad_block));
+            assert!(
+                matches!(
+                    h.write_to(&mut Vec::new()),
+                    Err(TokzipError::CorruptHeader(_))
+                ),
+                "block_tokens={bad_block} should be rejected on write"
+            );
+
+            let mut raw = ok_block_buf.clone();
+            raw[13..17].copy_from_slice(&bad_block.to_le_bytes());
+            assert!(
+                matches!(
+                    Header::read_from(&mut Cursor::new(&raw)),
+                    Err(TokzipError::CorruptHeader(_))
+                ),
+                "block_tokens={bad_block} should be rejected on read"
+            );
+        }
     }
 
     #[test]

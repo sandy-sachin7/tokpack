@@ -10,6 +10,7 @@ import mmap
 import os
 import resource
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     import numpy as np
+    import requests
     import tokzip
     import zstandard as zstd
 
@@ -119,95 +121,164 @@ def _generate_synthetic_zipf(
     return total_tokens, total_tokens * elem_bytes, h.hexdigest()
 
 
+FINEWEB_SHARD_URL = (
+    "https://huggingface.co/datasets/kjj0/fineweb10B-gpt2/resolve/main/"
+    "fineweb_train_{idx:06d}.bin"
+)
+FINEWEB_MAGIC = 20240520
+FINEWEB_HEADER_BYTES = 1024
+
+
+def _retry_delay(resp: requests.Response | None, attempt: int) -> float:
+    base = float(1 << attempt)
+    if resp is not None:
+        raw = resp.headers.get("Retry-After")
+        if raw is not None:
+            try:
+                return min(60.0, max(float(raw), base))
+            except ValueError:
+                pass
+    return min(60.0, base)
+
+
+def _fetch_http_range(
+    session: requests.Session,
+    url: str,
+    start: int,
+    length: int,
+    *,
+    max_retries: int = 3,
+    timeout: float = 60.0,
+) -> bytes:
+    import requests
+
+    end = start + length - 1
+    headers = {"Range": f"bytes={start}-{end}"}
+
+    for attempt in range(max_retries + 1):
+        resp: requests.Response | None = None
+        try:
+            resp = session.get(url, headers=headers, stream=True, timeout=timeout)
+            status = resp.status_code
+            if status == 429 or 500 <= status < 600:
+                delay = _retry_delay(resp, attempt)
+                resp.close()
+                if attempt < max_retries:
+                    time.sleep(delay)
+                    continue
+                raise RuntimeError(
+                    f"HTTP {status} fetching range {start}-{end} from {url} after {max_retries + 1} attempts"
+                )
+            if status not in (200, 206):
+                resp.close()
+                raise RuntimeError(f"HTTP {status} fetching {url}")
+
+            buf = bytearray()
+            skip = start if status == 200 else 0
+            try:
+                for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    if not chunk:
+                        continue
+                    if skip > 0:
+                        if len(chunk) <= skip:
+                            skip -= len(chunk)
+                            continue
+                        chunk = chunk[skip:]
+                        skip = 0
+                    need = length - len(buf)
+                    if need <= 0:
+                        break
+                    buf.extend(chunk[:need])
+                    if len(buf) >= length:
+                        break
+            finally:
+                resp.close()
+
+            if len(buf) != length:
+                raise RuntimeError(
+                    f"truncated HTTP response from {url}: expected {length} bytes, got {len(buf)}"
+                )
+            return bytes(buf)
+        except (
+            requests.ConnectionError,
+            requests.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+        ) as exc:
+            if resp is not None:
+                resp.close()
+            if attempt < max_retries:
+                time.sleep(_retry_delay(None, attempt))
+                continue
+            raise RuntimeError(
+                f"failed to download {url} after {max_retries + 1} attempts: {exc}"
+            ) from exc
+        except requests.RequestException as exc:
+            if resp is not None:
+                resp.close()
+            raise RuntimeError(f"HTTP request failed for {url}: {exc}") from exc
+
+    raise RuntimeError(f"unreachable retry exhaustion for {url}")
+
+
 def _download_fineweb_tokens(
     dst_path: Path,
     target_mb: float,
     dtype_name: str,
     vocab_size: int,
-) -> tuple[int, int, int, str]:
-    """Stream FineWeb sample-10BT rows via HF datasets-server and tokenize with gpt2."""
-    import numpy as np
+) -> tuple[int, int, int | None, str]:
+    """Download pre-tokenized FineWeb GPT-2 uint16 shard bytes via HTTP Range requests."""
     import requests
-    import tiktoken
 
     if target_mb <= 0:
         raise ValueError("--download-fineweb-mb must be > 0")
-
-    enc = tiktoken.get_encoding("gpt2")
-    if vocab_size < enc.n_vocab:
+    if dtype_name != "uint16":
         raise ValueError(
-            f"gpt2 encoding requires --vocab-size >= {enc.n_vocab}, got {vocab_size}"
+            "--download-fineweb-mb only supports --dtype uint16 (pre-tokenized GPT-2 FineWeb shards)"
         )
-    if dtype_name == "uint16" and vocab_size > 65536:
+    if vocab_size < 50257:
+        raise ValueError(
+            f"--download-fineweb-mb requires --vocab-size >= 50257, got {vocab_size}"
+        )
+    if vocab_size > 65536:
         raise ValueError("vocab_size > 65536 requires --dtype uint32")
 
-    np_dtype, elem_bytes, _ = _dtype_info(dtype_name)
+    _, elem_bytes, _ = _dtype_info(dtype_name)
     target_bytes = max(elem_bytes, int(round(target_mb * 1024 * 1024)))
     target_tokens = max(1, target_bytes // elem_bytes)
+    target_bytes = target_tokens * elem_bytes
 
-    url = "https://datasets-server.huggingface.co/rows"
-    eot = enc.eot_token
-    offset = 0
-    page_size = 100
-    total_tokens = 0
-    raw_utf8_bytes = 0
+    remaining_bytes = target_bytes
+    shard_idx = 1
     h = hashlib.sha256()
 
     session = requests.Session()
     try:
         with dst_path.open("wb") as f:
-            while total_tokens < target_tokens:
-                try:
-                    resp = session.get(
-                        url,
-                        params={
-                            "dataset": "HuggingFaceFW/fineweb",
-                            "config": "sample-10BT",
-                            "split": "train",
-                            "offset": offset,
-                            "length": page_size,
-                        },
-                        timeout=30,
-                    )
-                    resp.raise_for_status()
-                    payload = resp.json()
-                except (requests.RequestException, ValueError) as exc:
+            while remaining_bytes > 0:
+                url = FINEWEB_SHARD_URL.format(idx=shard_idx)
+                hdr = _fetch_http_range(session, url, 0, FINEWEB_HEADER_BYTES)
+                magic, ver, ntok = struct.unpack("<3i", hdr[:12])
+                if magic != FINEWEB_MAGIC or ver != 1 or ntok <= 0:
                     raise RuntimeError(
-                        f"failed to download FineWeb rows from Hugging Face (check network access): {exc}"
-                    ) from exc
-
-                rows = payload.get("rows") or []
-                if not rows:
-                    break
-
-                batch_tokens: list[int] = []
-                for item in rows:
-                    text = item.get("row", {}).get("text", "")
-                    if not text:
-                        continue
-                    doc_utf8 = len(text.encode("utf-8"))
-                    toks = enc.encode_ordinary(text)
-                    toks.append(eot)
-                    raw_utf8_bytes += doc_utf8
-                    batch_tokens.extend(toks)
-                    if total_tokens + len(batch_tokens) >= target_tokens:
-                        break
-
-                if batch_tokens:
-                    arr = np.asarray(batch_tokens, dtype=np_dtype)
-                    raw = arr.tobytes()
-                    f.write(raw)
-                    h.update(raw)
-                    total_tokens += len(batch_tokens)
-
-                offset += len(rows)
+                        f"unexpected FineWeb shard header at {url}: magic={magic}, ver={ver}, ntok={ntok}"
+                    )
+                avail_bytes = ntok * elem_bytes
+                take_bytes = min(remaining_bytes, avail_bytes)
+                payload = _fetch_http_range(session, url, FINEWEB_HEADER_BYTES, take_bytes)
+                f.write(payload)
+                h.update(payload)
+                remaining_bytes -= take_bytes
+                shard_idx += 1
     finally:
         session.close()
 
-    if total_tokens == 0:
-        raise RuntimeError("FineWeb download returned 0 tokens")
+    actual_bytes = dst_path.stat().st_size
+    if actual_bytes != target_bytes:
+        raise RuntimeError(
+            f"FineWeb download size mismatch: expected {target_bytes} bytes, got {actual_bytes}"
+        )
 
-    return total_tokens, total_tokens * elem_bytes, raw_utf8_bytes, h.hexdigest()
+    return target_tokens, target_bytes, None, h.hexdigest()
 
 
 def _load_zstd_block_index(mm: mmap.mmap) -> tuple[np.ndarray, int]:
@@ -443,18 +514,23 @@ def _measure_seeks(
     else:
         starts = rng.integers(0, max_start + 1, size=seek_iters, dtype=np.int64)
 
-    # Sanity-check exactness on up to 16 seek offsets before timing
-    for s in starts[: min(16, len(starts))]:
+    # Sanity-check exactness and warm up caches on disjoint offsets before timing
+    rng_warmup = np.random.default_rng(seed + 1)
+    warmup_count = min(32, max(16, seek_iters))
+    if max_start == 0:
+        warmup_starts = np.zeros(warmup_count, dtype=np.int64)
+    else:
+        warmup_starts = rng_warmup.integers(0, max_start + 1, size=warmup_count, dtype=np.int64)
+
+    for idx_w, s in enumerate(warmup_starts):
         start_i = int(s)
         got = seek_fn(start_i, window)
-        b0 = start_i * elem_bytes
-        b1 = b0 + window * elem_bytes
-        expected = np.frombuffer(raw_mm[b0:b1], dtype=np_dtype)
-        if not np.array_equal(got, expected):
-            raise AssertionError(f"seek mismatch at start={start_i}, window={window}")
-
-    for s in starts[: min(32, len(starts))]:
-        _ = seek_fn(int(s), window)
+        if idx_w < 16:
+            b0 = start_i * elem_bytes
+            b1 = b0 + window * elem_bytes
+            expected = np.frombuffer(raw_mm[b0:b1], dtype=np_dtype)
+            if not np.array_equal(got, expected):
+                raise AssertionError(f"seek mismatch at start={start_i}, window={window}")
 
     latencies_ms = np.empty(seek_iters, dtype=np.float64)
     for idx, s in enumerate(starts):
@@ -480,14 +556,14 @@ def _read_proc_mem_mb() -> tuple[float, float] | None:
             vm_hwm_kb = int(line.split()[1])
     if vm_rss_kb is None or vm_hwm_kb is None:
         return None
-    return vm_rss_kb / 1024.0, vm_hwm_kb / 1024.0
+    return (vm_rss_kb * 1024.0) / 1e6, (vm_hwm_kb * 1024.0) / 1e6
 
 
 def _rss_mb_from_rusage() -> float:
     maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     if sys.platform == "darwin":
-        return maxrss / (1024.0 * 1024.0)
-    return maxrss / 1024.0
+        return maxrss / 1e6
+    return (maxrss * 1024.0) / 1e6
 
 
 def _reset_proc_hwm() -> bool:
@@ -583,7 +659,7 @@ def _run_rss_worker(
         peak_rss_mb = _rss_mb_from_rusage()
         rss_delta_mb = peak_rss_mb
     payload = {
-        "peak_alloc_mb": round(peak_alloc / (1024.0 * 1024.0), 3),
+        "peak_alloc_mb": round(peak_alloc / 1e6, 3),
         "peak_rss_mb": round(peak_rss_mb, 3),
         "rss_delta_mb": round(rss_delta_mb, 3),
     }
@@ -738,6 +814,17 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
     import tokzip
 
+    if args.block_tokens <= 0:
+        raise ValueError("--block-tokens must be > 0")
+    if args.seek_iters <= 0:
+        raise ValueError("--seek-iters must be > 0")
+    if args.vocab_size <= 0:
+        raise ValueError("--vocab-size must be > 0")
+    if args.raw_utf8_bytes is not None and args.raw_utf8_bytes <= 0:
+        raise ValueError("--raw-utf8-bytes must be > 0")
+    if args.dtype == "uint16" and args.vocab_size > 65536:
+        raise ValueError("vocab_size > 65536 requires --dtype uint32")
+
     np_dtype, elem_bytes, raw_name = _dtype_info(args.dtype)
     cpu_count = os.cpu_count() or 1
     codec_names = [c.format(raw_name=raw_name) for c in CODEC_ORDER_TEMPLATE]
@@ -752,6 +839,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             if not raw_path.exists():
                 raise FileNotFoundError(f"input file not found: {raw_path}")
             raw_bytes = raw_path.stat().st_size
+            if raw_bytes == 0:
+                raise ValueError(f"input file must not be empty: {raw_path}")
             if raw_bytes % elem_bytes != 0:
                 raise ValueError(
                     f"input size {raw_bytes} is not divisible by {elem_bytes} for {args.dtype}"
@@ -769,7 +858,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             )
             if raw_utf8_bytes is None:
                 raw_utf8_bytes = dl_utf8_bytes
-            source_desc = f"fineweb_sample10BT_{args.download_fineweb_mb:g}MiB"
+            source_desc = f"fineweb10B_gpt2_{args.download_fineweb_mb:g}MiB"
         else:
             raw_path = work_dir / f"synthetic_{args.dtype}.bin"
             total_tokens, raw_bytes, raw_sha256 = _generate_synthetic_zipf(
@@ -1008,7 +1097,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     )
     print(
         f"Layer 1 Benchmark — source={source_desc}, dtype={args.dtype}, "
-        f"tokens={total_tokens:,}, raw={raw_bytes / 1e6:.2f} MB, "
+        f"tokens={total_tokens:,}, raw={raw_bytes / 1e6:.2f} MB (1 MB = 10^6 B), "
         f"block_tokens={args.block_tokens}, seeks={args.seek_iters}, cpus={cpu_count}\n"
     )
     print(table)
@@ -1036,7 +1125,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     src.add_argument(
         "--download-fineweb-mb",
         type=float,
-        help="Download and GPT-2-tokenize FineWeb sample-10BT rows to this size in MiB",
+        help="Download pre-tokenized FineWeb GPT-2 uint16 shard bytes from Hugging Face to this size in MiB",
     )
     src.add_argument(
         "--synthetic-mb",
@@ -1103,6 +1192,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         return args
     if args.input is None and args.download_fineweb_mb is None and args.synthetic_mb is None:
         parser.error("one of --input, --download-fineweb-mb, or --synthetic-mb is required")
+    if args.block_tokens <= 0:
+        parser.error("--block-tokens must be > 0")
+    if args.seek_iters <= 0:
+        parser.error("--seek-iters must be > 0")
+    if args.vocab_size <= 0:
+        parser.error("--vocab-size must be > 0")
+    if args.raw_utf8_bytes is not None and args.raw_utf8_bytes <= 0:
+        parser.error("--raw-utf8-bytes must be > 0")
+    if args.synthetic_mb is not None and args.synthetic_mb <= 0:
+        parser.error("--synthetic-mb must be > 0")
+    if args.download_fineweb_mb is not None and args.download_fineweb_mb <= 0:
+        parser.error("--download-fineweb-mb must be > 0")
     return args
 
 

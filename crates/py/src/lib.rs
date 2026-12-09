@@ -200,20 +200,21 @@ fn header_to_pydict(
     Ok(dict.unbind())
 }
 
-fn read_bin_tokens<T: TokenElem>(src: &Path) -> Result<Vec<T>, TokzipError> {
+fn read_bin_tokens<T: TokenElem>(src: &Path) -> PyResult<Vec<T>> {
     let mut file = File::open(src)?;
     let file_len = file.metadata()?.len();
-    if !file_len.is_multiple_of(T::BYTES as u64) {
-        return Err(TokzipError::CorruptHeader(format!(
+    if file_len % (T::BYTES as u64) != 0 {
+        return Err(PyValueError::new_err(format!(
             "input file byte length {file_len} is not divisible by {}",
             T::BYTES
         )));
     }
-    let num_tokens =
-        usize::try_from(file_len / (T::BYTES as u64)).map_err(|_| TokzipError::OutOfBounds {
+    let num_tokens = usize::try_from(file_len / (T::BYTES as u64)).map_err(|_| {
+        map_tokzip_err(TokzipError::OutOfBounds {
             requested: file_len,
             total: usize::MAX as u64,
-        })?;
+        })
+    })?;
     let mut tokens = Vec::with_capacity(num_tokens);
     let mut buf = vec![0u8; 64 * 1024];
     let mut carry = 0usize;
@@ -221,8 +222,8 @@ fn read_bin_tokens<T: TokenElem>(src: &Path) -> Result<Vec<T>, TokzipError> {
         let n = file.read(&mut buf[carry..])?;
         if n == 0 {
             if carry != 0 {
-                return Err(TokzipError::CorruptHeader(
-                    "unexpected trailing bytes in input file".to_string(),
+                return Err(PyValueError::new_err(
+                    "unexpected trailing bytes in input file",
                 ));
             }
             break;
@@ -245,15 +246,16 @@ fn encode_bin_typed<T: TokenElem>(
     dst_tzp: &Path,
     vocab_size: u32,
     block_tokens: u32,
-) -> Result<(Header, u64), TokzipError> {
+) -> PyResult<(Header, u64)> {
     let tokens = read_bin_tokens::<T>(src_bin)?;
-    let header = T::write_file(dst_tzp, &tokens, vocab_size, block_tokens)?;
+    let header =
+        T::write_file(dst_tzp, &tokens, vocab_size, block_tokens).map_err(map_tokzip_err)?;
     let compressed_bytes = std::fs::metadata(dst_tzp)?.len();
     Ok((header, compressed_bytes))
 }
 
 fn cells_to_tokens<T: TokenElem>(cells: &[ReadOnlyCell<u8>]) -> PyResult<Vec<T>> {
-    if !cells.len().is_multiple_of(T::BYTES) {
+    if cells.len() % T::BYTES != 0 {
         return Err(PyValueError::new_err(format!(
             "byte length {} is not divisible by {}",
             cells.len(),
@@ -292,16 +294,14 @@ fn encode_bin(
     block_tokens: u32,
 ) -> PyResult<Py<PyDict>> {
     let parsed_dtype = parse_dtype(dtype)?;
-    let (header, compressed_bytes) = py
-        .allow_threads(|| {
-            let src = Path::new(src_bin);
-            let dst = Path::new(dst_tzp);
-            match parsed_dtype {
-                Dtype::U16 => encode_bin_typed::<u16>(src, dst, vocab_size, block_tokens),
-                Dtype::U32 => encode_bin_typed::<u32>(src, dst, vocab_size, block_tokens),
-            }
-        })
-        .map_err(map_tokzip_err)?;
+    let (header, compressed_bytes) = py.allow_threads(|| {
+        let src = Path::new(src_bin);
+        let dst = Path::new(dst_tzp);
+        match parsed_dtype {
+            Dtype::U16 => encode_bin_typed::<u16>(src, dst, vocab_size, block_tokens),
+            Dtype::U32 => encode_bin_typed::<u32>(src, dst, vocab_size, block_tokens),
+        }
+    })?;
     header_to_pydict(py, dst_tzp, &header, compressed_bytes)
 }
 

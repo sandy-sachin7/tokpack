@@ -264,13 +264,15 @@ def test_encode_bin_and_validation(tmp_path: Path) -> None:
 def test_unaligned_bin_and_param_overflow_raise_value_error(tmp_path: Path) -> None:
     bin5 = tmp_path / "odd5.bin"
     bin5.write_bytes(b"\x01\x02\x03\x04\x05")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as exc5:
         tokzip.encode_bin(str(bin5), str(tmp_path / "odd5.tzp"), "uint16", vocab_size=65536)
+    assert "corrupt header" not in str(exc5.value).lower()
 
     bin6 = tmp_path / "odd6.bin"
     bin6.write_bytes(b"\x01\x02\x03\x04\x05\x06")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as exc6:
         tokzip.encode_bin(str(bin6), str(tmp_path / "odd6.tzp"), "uint32", vocab_size=131072)
+    assert "corrupt header" not in str(exc6.value).lower()
 
     arr = np.arange(16, dtype=np.uint16)
     for bad_val in (-1, 1 << 32, True):
@@ -403,6 +405,34 @@ def test_cli_inspect_json_overflow_and_corrupt_decode(tmp_path: Path) -> None:
     assert list(out_dir.iterdir()) == []
 
 
+def test_cli_decode_rejects_sha256_mismatch(tmp_path: Path) -> None:
+    arr = _sample_u16(8_500, vocab_size=50257, seed=29)
+    tzp_path = tmp_path / "valid.tzp"
+    tokzip.encode_array(arr, str(tzp_path), vocab_size=50257, block_tokens=4096)
+
+    # Flip a byte inside the stored header SHA-256 (bytes 33..65) so block decoding
+    # succeeds and the streaming SHA-256 check in `tokzip decode` is isolated.
+    raw = bytearray(tzp_path.read_bytes())
+    raw[33] ^= 0xFF
+    bad_sha_tzp = tmp_path / "bad_sha.tzp"
+    bad_sha_tzp.write_bytes(raw)
+
+    out_dir = tmp_path / "decode_sha_out"
+    out_dir.mkdir()
+    out_bin = out_dir / "decoded.bin"
+    proc = subprocess.run(
+        [sys.executable, "-m", "tokzip.cli", "decode", str(bad_sha_tzp), str(out_bin)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert "checksum mismatch" in proc.stderr.lower()
+    assert "Traceback" not in proc.stderr
+    assert not out_bin.exists()
+    assert list(out_dir.iterdir()) == []
+
+
 def test_benchmark_harness_smoke(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     script = repo_root / "benchmarks" / "bench_layer1.py"
@@ -486,8 +516,126 @@ def test_benchmark_harness_cli_download_fineweb_flag() -> None:
 
         with pytest.raises(SystemExit):
             mod._parse_args(["--download-fineweb-mb", "4", "--synthetic-mb", "2"])
+        for bad_flag in (
+            ["--synthetic-mb", "2", "--block-tokens", "0"],
+            ["--synthetic-mb", "2", "--seek-iters", "0"],
+            ["--synthetic-mb", "2", "--vocab-size", "0"],
+            ["--synthetic-mb", "2", "--raw-utf8-bytes", "0"],
+            ["--synthetic-mb", "0"],
+            ["--download-fineweb-mb", "0"],
+        ):
+            with pytest.raises(SystemExit):
+                mod._parse_args(bad_flag)
     finally:
         sys.modules.pop("bench_layer1", None)
+
+
+def test_benchmark_fineweb_download_validation_and_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+    import struct
+
+    import requests
+
+    repo_root = Path(__file__).resolve().parents[2]
+    script = repo_root / "benchmarks" / "bench_layer1.py"
+    spec = importlib.util.spec_from_file_location("bench_layer1_fw", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["bench_layer1_fw"] = mod
+    try:
+        spec.loader.exec_module(mod)
+
+        # Reject empty --input cleanly
+        empty_bin = tmp_path / "empty.bin"
+        empty_bin.write_bytes(b"")
+        empty_proc = subprocess.run(
+            [sys.executable, str(script), "--input", str(empty_bin)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert empty_proc.returncode == 1
+        assert "empty" in empty_proc.stderr.lower()
+
+        with pytest.raises(ValueError, match="uint16"):
+            mod._download_fineweb_tokens(tmp_path / "u32.bin", 0.01, "uint32", 50257)
+        with pytest.raises(ValueError, match="50257"):
+            mod._download_fineweb_tokens(tmp_path / "small_v.bin", 0.01, "uint16", 32000)
+
+        # Build two tiny synthetic FineWeb-formatted shards (1024-byte header + uint16 payload)
+        shard1_toks = np.arange(100, 100 + 256, dtype="<u2").tobytes()
+        shard2_toks = np.arange(500, 500 + 512, dtype="<u2").tobytes()
+
+        def _make_shard(ntok: int, payload: bytes) -> bytes:
+            hdr = bytearray(1024)
+            hdr[:12] = struct.pack("<3i", 20240520, 1, ntok)
+            return bytes(hdr) + payload
+
+        shards = {
+            "fineweb_train_000001.bin": _make_shard(256, shard1_toks),
+            "fineweb_train_000002.bin": _make_shard(512, shard2_toks),
+        }
+
+        class FakeResp:
+            def __init__(self, status_code: int, body: bytes, headers: dict[str, str] | None = None):
+                self.status_code = status_code
+                self._body = body
+                self.headers = headers or {}
+
+            def iter_content(self, chunk_size: int = 1024):
+                for i in range(0, len(self._body), chunk_size):
+                    yield self._body[i : i + chunk_size]
+
+            def close(self) -> None:
+                pass
+
+        attempts = {"count": 0}
+        sleeps: list[float] = []
+
+        class FakeSession:
+            def get(self, url: str, headers: dict[str, str], stream: bool, timeout: float):
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    return FakeResp(429, b"", {"Retry-After": "0.1"})
+                name = url.rsplit("/", 1)[-1]
+                rng_spec = headers["Range"].removeprefix("bytes=")
+                start_s, end_s = rng_spec.split("-")
+                data = shards[name][int(start_s) : int(end_s) + 1]
+                return FakeResp(206, data)
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(requests, "Session", FakeSession)
+        monkeypatch.setattr(mod.time, "sleep", lambda s: sleeps.append(s))
+
+        # Request 1024 bytes (512 uint16 tokens = 1024/1048576 MiB) -> spans shard 1 (512 B) + shard 2 (512 B)
+        dst = tmp_path / "fw.bin"
+        ntok, nbytes, utf8_b, sha = mod._download_fineweb_tokens(
+            dst, 1024 / (1024 * 1024), "uint16", 50257
+        )
+        assert ntok == 512
+        assert nbytes == 1024
+        assert utf8_b is None
+        assert len(sha) == 64
+        assert sleeps == [1.0]  # max(Retry-After=0.1, backoff=1.0)
+        assert dst.read_bytes() == shard1_toks + shard2_toks[:512]
+
+        # Truncated Range response must fail loudly
+        class TruncatedSession:
+            def get(self, url: str, headers: dict[str, str], stream: bool, timeout: float):
+                return FakeResp(206, b"\x00" * 10)
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(requests, "Session", TruncatedSession)
+        with pytest.raises(RuntimeError, match="truncated"):
+            mod._download_fineweb_tokens(tmp_path / "trunc.bin", 1024 / (1024 * 1024), "uint16", 50257)
+    finally:
+        sys.modules.pop("bench_layer1_fw", None)
 
 
 def test_import_tokzip_does_not_import_torch() -> None:

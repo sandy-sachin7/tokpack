@@ -14,7 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 torch = ["torch>=2.0"]
-bench = ["zstandard", "lz4", "cramjam", "tiktoken"]
+bench = ["zstandard", "lz4", "cramjam", "tiktoken", "requests"]
 dev = ["pytest"]
 
 [project.scripts]

@@ -21,7 +21,7 @@ impl FreqModel {
     }
 
     /// Returns the reserved escape symbol ID (`vocab_size`) used for rare symbols when active
-    /// symbols exceed `scale`.
+    /// symbols exceed `scale / 4`.
     pub fn escape_sym(&self) -> u32 {
         self.vocab_size
     }
@@ -182,7 +182,6 @@ impl FreqModel {
         let mut prev_sym: Option<u32> = None;
         let mut sum: u32 = 0;
 
-        #[allow(clippy::chunks_exact_to_as_chunks)]
         for chunk in raw.chunks_exact(8) {
             let sym = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
             let freq = u32::from_le_bytes(chunk[4..8].try_into().unwrap());

@@ -552,8 +552,11 @@ fn decode_lanes<T: RansToken, const HAS_ESCAPE: bool>(
     let mut word_pos = 0usize;
     let mut esc_pos = 0usize;
 
-    let (chunks, remainder) = out.as_chunks_mut::<4>();
-    for chunk in chunks {
+    let mut chunks = out.chunks_exact_mut(4);
+    for chunk in &mut chunks {
+        let [o0, o1, o2, o3] = chunk else {
+            unreachable!()
+        };
         let slot0 = (s0 & scale_mask) as usize;
         let slot1 = (s1 & scale_mask) as usize;
         let slot2 = (s2 & scale_mask) as usize;
@@ -616,28 +619,28 @@ fn decode_lanes<T: RansToken, const HAS_ESCAPE: bool>(
             s3 = (s3 << 16) | u32::from(read_word(words_bytes, &mut word_pos)?);
         }
 
-        chunk[0] = resolve_token::<T, HAS_ESCAPE>(
+        *o0 = resolve_token::<T, HAS_ESCAPE>(
             sym0,
             escape_sym,
             vocab_size,
             escapes_bytes,
             &mut esc_pos,
         )?;
-        chunk[1] = resolve_token::<T, HAS_ESCAPE>(
+        *o1 = resolve_token::<T, HAS_ESCAPE>(
             sym1,
             escape_sym,
             vocab_size,
             escapes_bytes,
             &mut esc_pos,
         )?;
-        chunk[2] = resolve_token::<T, HAS_ESCAPE>(
+        *o2 = resolve_token::<T, HAS_ESCAPE>(
             sym2,
             escape_sym,
             vocab_size,
             escapes_bytes,
             &mut esc_pos,
         )?;
-        chunk[3] = resolve_token::<T, HAS_ESCAPE>(
+        *o3 = resolve_token::<T, HAS_ESCAPE>(
             sym3,
             escape_sym,
             vocab_size,
@@ -647,7 +650,7 @@ fn decode_lanes<T: RansToken, const HAS_ESCAPE: bool>(
     }
 
     let mut tail_states = [s0, s1, s2, s3];
-    for (state, dst) in tail_states.iter_mut().zip(remainder) {
+    for (state, dst) in tail_states.iter_mut().zip(chunks.into_remainder()) {
         let slot = (*state & scale_mask) as usize;
         let sym = cum2sym[slot] as usize;
         if sym >= num_syms {
@@ -700,8 +703,11 @@ fn decode_lanes_fast<T: RansToken, const HAS_ESCAPE: bool>(
     let mut word_pos = 0usize;
     let mut esc_pos = 0usize;
 
-    let (chunks, remainder) = out.as_chunks_mut::<4>();
-    for chunk in chunks {
+    let mut chunks = out.chunks_exact_mut(4);
+    for chunk in &mut chunks {
+        let [o0, o1, o2, o3] = chunk else {
+            unreachable!()
+        };
         let d0 = slots[(s0 as usize) & mask];
         let d1 = slots[(s1 as usize) & mask];
         let d2 = slots[(s2 as usize) & mask];
@@ -750,28 +756,28 @@ fn decode_lanes_fast<T: RansToken, const HAS_ESCAPE: bool>(
             }
         }
 
-        chunk[0] = resolve_token::<T, HAS_ESCAPE>(
+        *o0 = resolve_token::<T, HAS_ESCAPE>(
             d0.sym as usize,
             escape_sym,
             vocab_size,
             escapes_bytes,
             &mut esc_pos,
         )?;
-        chunk[1] = resolve_token::<T, HAS_ESCAPE>(
+        *o1 = resolve_token::<T, HAS_ESCAPE>(
             d1.sym as usize,
             escape_sym,
             vocab_size,
             escapes_bytes,
             &mut esc_pos,
         )?;
-        chunk[2] = resolve_token::<T, HAS_ESCAPE>(
+        *o2 = resolve_token::<T, HAS_ESCAPE>(
             d2.sym as usize,
             escape_sym,
             vocab_size,
             escapes_bytes,
             &mut esc_pos,
         )?;
-        chunk[3] = resolve_token::<T, HAS_ESCAPE>(
+        *o3 = resolve_token::<T, HAS_ESCAPE>(
             d3.sym as usize,
             escape_sym,
             vocab_size,
@@ -781,7 +787,7 @@ fn decode_lanes_fast<T: RansToken, const HAS_ESCAPE: bool>(
     }
 
     let mut tail_states = [s0, s1, s2, s3];
-    for (state, dst) in tail_states.iter_mut().zip(remainder) {
+    for (state, dst) in tail_states.iter_mut().zip(chunks.into_remainder()) {
         let d = slots[(*state as usize) & mask];
         *state = u32::from(d.freq) * (*state >> prob_bits) + u32::from(d.off);
         if *state < RANS_L {
