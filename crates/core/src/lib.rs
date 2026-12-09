@@ -1,11 +1,13 @@
 pub mod format;
 pub mod model;
+pub mod rans;
 
 pub use format::{
     BlockIndex, CodecId, Dtype, Header, FORMAT_VERSION, HEADER_SIZE, MAGIC, MAX_PROB_BITS,
     MAX_VOCAB_SIZE, MIN_PROB_BITS,
 };
 pub use model::FreqModel;
+pub use rans::{decode_block_u16, decode_block_u32, encode_block_u16, encode_block_u32};
 
 use thiserror::Error;
 
