@@ -1,3 +1,4 @@
+pub mod bigram_lz;
 pub mod bigram_model;
 pub mod format;
 pub mod model;
@@ -5,6 +6,10 @@ pub mod rans;
 pub mod reader;
 pub mod writer;
 
+pub use bigram_lz::{
+    analyze_block_u16, analyze_block_u32, decode_block_v2_u16, decode_block_v2_u32,
+    encode_analyzed_block, AnalyzedBlock,
+};
 pub use bigram_model::{BigramLzModel, BigramTable, BitReader, BitWriter};
 pub use format::{
     BlockIndex, CodecId, Dtype, Header, FORMAT_VERSION, HEADER_SIZE, MAGIC, MAX_BLOCK_TOKENS,
