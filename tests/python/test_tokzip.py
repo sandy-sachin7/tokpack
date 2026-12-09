@@ -401,3 +401,55 @@ def test_cli_inspect_json_overflow_and_corrupt_decode(tmp_path: Path) -> None:
     assert "Traceback" not in dec_bad.stderr
     assert not out_bin.exists()
     assert list(out_dir.iterdir()) == []
+
+
+def test_benchmark_harness_smoke(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    script = repo_root / "benchmarks" / "bench_layer1.py"
+    json_out = tmp_path / "bench_smoke.json"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--synthetic-mb",
+            "2",
+            "--seek-iters",
+            "100",
+            "--json-out",
+            str(json_out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json_out.exists()
+
+    report = json.loads(json_out.read_text(encoding="utf-8"))
+    codecs = report["codecs"]
+    expected_codecs = [
+        "raw_u16",
+        "lz4",
+        "snappy",
+        "zstd_block_4k",
+        "zstd_whole_l3",
+        "zstd_whole_l19",
+        "tokzip",
+    ]
+    assert list(codecs.keys()) == expected_codecs
+
+    for name in expected_codecs:
+        entry = codecs[name]
+        assert entry["sha256_ok"] is True, f"{name} failed SHA-256"
+        assert entry["compressed_bytes"] > 0
+        assert entry["decode_1t_mb_s"] > 0
+
+    assert codecs["tokzip"]["compressed_bytes"] < codecs["raw_u16"]["compressed_bytes"]
+    assert codecs["tokzip"]["compressed_bytes"] < codecs["zstd_block_4k"]["compressed_bytes"]
+    assert codecs["tokzip"]["seek_p50_ms"] is not None
+    assert codecs["zstd_block_4k"]["seek_p50_ms"] is not None
+    assert codecs["raw_u16"]["seek_p50_ms"] is not None
+    for non_seekable in ("lz4", "snappy", "zstd_whole_l3", "zstd_whole_l19"):
+        assert codecs[non_seekable]["seek_p50_ms"] is None
+        assert codecs[non_seekable]["seek_p99_ms"] is None
