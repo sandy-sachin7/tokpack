@@ -11,14 +11,16 @@ mod private {
 
 trait RansToken: Copy + private::Sealed {
     const BYTE_SIZE: usize;
+    const MAX_VOCAB: u32;
     fn to_u32(self) -> u32;
-    fn from_u32(val: u32) -> Result<Self, TokzipError>;
+    fn from_sym(val: u32) -> Self;
     fn push_le(val: u32, out: &mut Vec<u8>);
     fn read_le(bytes: &[u8], pos: &mut usize) -> Result<Self, TokzipError>;
 }
 
 impl RansToken for u16 {
     const BYTE_SIZE: usize = 2;
+    const MAX_VOCAB: u32 = 65_536;
 
     #[inline(always)]
     fn to_u32(self) -> u32 {
@@ -26,10 +28,9 @@ impl RansToken for u16 {
     }
 
     #[inline(always)]
-    fn from_u32(val: u32) -> Result<Self, TokzipError> {
-        u16::try_from(val).map_err(|_| {
-            TokzipError::InvalidModel(format!("decoded symbol {val} exceeds u16::MAX"))
-        })
+    fn from_sym(val: u32) -> Self {
+        debug_assert!(val < Self::MAX_VOCAB);
+        val as u16
     }
 
     #[inline(always)]
@@ -41,7 +42,7 @@ impl RansToken for u16 {
     fn read_le(bytes: &[u8], pos: &mut usize) -> Result<Self, TokzipError> {
         let p = *pos;
         if p + 2 > bytes.len() {
-            return Err(TokzipError::CorruptBlock(0));
+            return Err(corrupt_block());
         }
         let val = u16::from_le_bytes([bytes[p], bytes[p + 1]]);
         *pos = p + 2;
@@ -51,6 +52,7 @@ impl RansToken for u16 {
 
 impl RansToken for u32 {
     const BYTE_SIZE: usize = 4;
+    const MAX_VOCAB: u32 = MAX_VOCAB_SIZE;
 
     #[inline(always)]
     fn to_u32(self) -> u32 {
@@ -58,8 +60,8 @@ impl RansToken for u32 {
     }
 
     #[inline(always)]
-    fn from_u32(val: u32) -> Result<Self, TokzipError> {
-        Ok(val)
+    fn from_sym(val: u32) -> Self {
+        val
     }
 
     #[inline(always)]
@@ -71,7 +73,7 @@ impl RansToken for u32 {
     fn read_le(bytes: &[u8], pos: &mut usize) -> Result<Self, TokzipError> {
         let p = *pos;
         if p + 4 > bytes.len() {
-            return Err(TokzipError::CorruptBlock(0));
+            return Err(corrupt_block());
         }
         let val = u32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]);
         *pos = p + 4;
@@ -109,28 +111,50 @@ pub fn decode_block_u32(
     decode_block(data, num_tokens, model, out)
 }
 
-fn validate_model(model: &FreqModel, require_nonempty: bool) -> Result<(), TokzipError> {
+#[cold]
+#[inline(never)]
+fn corrupt_block() -> TokzipError {
+    TokzipError::CorruptBlock(0)
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_model(msg: impl Into<String>) -> TokzipError {
+    TokzipError::InvalidModel(msg.into())
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_model_slot() -> TokzipError {
+    TokzipError::InvalidModel("invalid cum2sym/freqs/cdfs entry in frequency model".to_string())
+}
+
+fn validate_model<T: RansToken>(
+    model: &FreqModel,
+    require_nonempty: bool,
+) -> Result<(), TokzipError> {
     if !(MIN_PROB_BITS..=MAX_PROB_BITS).contains(&model.prob_bits) {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(invalid_model(format!(
             "prob_bits {} out of supported range {MIN_PROB_BITS}..={MAX_PROB_BITS}",
             model.prob_bits
         )));
     }
-    if model.vocab_size > MAX_VOCAB_SIZE {
-        return Err(TokzipError::InvalidModel(format!(
-            "vocab_size {} exceeds maximum {MAX_VOCAB_SIZE}",
-            model.vocab_size
+    if model.vocab_size > T::MAX_VOCAB {
+        return Err(invalid_model(format!(
+            "vocab_size {} exceeds maximum {}",
+            model.vocab_size,
+            T::MAX_VOCAB
         )));
     }
     let freqs_len = model.vocab_size as usize + 1;
     if model.freqs.len() != freqs_len {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(invalid_model(format!(
             "freqs length {} does not match vocab_size + 1 ({freqs_len})",
             model.freqs.len()
         )));
     }
     if model.cdfs.len() != freqs_len + 1 {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(invalid_model(format!(
             "cdfs length {} does not match vocab_size + 2 ({})",
             model.cdfs.len(),
             freqs_len + 1
@@ -138,19 +162,19 @@ fn validate_model(model: &FreqModel, require_nonempty: bool) -> Result<(), Tokzi
     }
     let scale = 1u32 << model.prob_bits;
     if model.cum2sym.len() != scale as usize {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(invalid_model(format!(
             "cum2sym length {} does not match scale {scale}",
             model.cum2sym.len()
         )));
     }
     if model.cdfs[0] != 0 {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(invalid_model(format!(
             "cdfs[0] must be 0, got {}",
             model.cdfs[0]
         )));
     }
     if require_nonempty && model.cdfs[freqs_len] != scale {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(invalid_model(format!(
             "frequency total {} does not match scale {scale}",
             model.cdfs[freqs_len]
         )));
@@ -159,12 +183,13 @@ fn validate_model(model: &FreqModel, require_nonempty: bool) -> Result<(), Tokzi
 }
 
 fn encode_block<T: RansToken>(tokens: &[T], model: &FreqModel) -> Result<Vec<u8>, TokzipError> {
-    validate_model(model, !tokens.is_empty())?;
+    validate_model::<T>(model, !tokens.is_empty())?;
     if tokens.is_empty() {
         return Ok(Vec::new());
     }
 
     let prob_bits = model.prob_bits;
+    let scale = 1u32 << prob_bits;
     let vocab_size = model.vocab_size;
     let escape_sym = model.escape_sym() as usize;
     let escape_freq = model.freqs[escape_sym];
@@ -177,7 +202,7 @@ fn encode_block<T: RansToken>(tokens: &[T], model: &FreqModel) -> Result<Vec<u8>
     for (i, &raw_tok) in tokens.iter().enumerate().rev() {
         let tok = raw_tok.to_u32();
         if tok >= vocab_size {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(invalid_model(format!(
                 "token {tok} out of bounds for vocab_size {vocab_size}"
             )));
         }
@@ -186,7 +211,7 @@ fn encode_block<T: RansToken>(tokens: &[T], model: &FreqModel) -> Result<Vec<u8>
             tok_idx
         } else {
             if escape_freq == 0 {
-                return Err(TokzipError::InvalidModel(format!(
+                return Err(invalid_model(format!(
                     "token {tok} has zero frequency and model has no escape symbol"
                 )));
             }
@@ -196,6 +221,12 @@ fn encode_block<T: RansToken>(tokens: &[T], model: &FreqModel) -> Result<Vec<u8>
 
         let freq = model.freqs[sym];
         let cdf = model.cdfs[sym];
+        if freq > scale || cdf > scale - freq {
+            return Err(invalid_model(format!(
+                "symbol {sym} has invalid freq={freq}, cdf={cdf} for scale={scale}"
+            )));
+        }
+
         let lane = i & 3;
         let mut x = states[lane];
         let x_max = renorm_base * u64::from(freq);
@@ -207,7 +238,7 @@ fn encode_block<T: RansToken>(tokens: &[T], model: &FreqModel) -> Result<Vec<u8>
     }
 
     let num_escapes = u32::try_from(escapes_rev.len())
-        .map_err(|_| TokzipError::InvalidModel("escape count exceeds u32::MAX".to_string()))?;
+        .map_err(|_| invalid_model("escape count exceeds u32::MAX"))?;
     let total_bytes = 4 + escapes_rev.len() * T::BYTE_SIZE + 16 + words_rev.len() * 2;
     let mut out = Vec::with_capacity(total_bytes);
 
@@ -232,42 +263,38 @@ fn decode_block<T: RansToken>(
     out: &mut [T],
 ) -> Result<(), TokzipError> {
     if out.len() != num_tokens {
-        return Err(TokzipError::CorruptBlock(0));
+        return Err(corrupt_block());
     }
-    validate_model(model, num_tokens > 0)?;
+    validate_model::<T>(model, num_tokens > 0)?;
     if num_tokens == 0 {
         return if data.is_empty() {
             Ok(())
         } else {
-            Err(TokzipError::CorruptBlock(0))
+            Err(corrupt_block())
         };
     }
 
     if data.len() < 4 {
-        return Err(TokzipError::CorruptBlock(0));
+        return Err(corrupt_block());
     }
     let num_escapes = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
     if num_escapes > num_tokens {
-        return Err(TokzipError::CorruptBlock(0));
+        return Err(corrupt_block());
     }
     let escape_bytes = num_escapes
         .checked_mul(T::BYTE_SIZE)
-        .ok_or(TokzipError::CorruptBlock(0))?;
-    let states_start = 4usize
-        .checked_add(escape_bytes)
-        .ok_or(TokzipError::CorruptBlock(0))?;
-    let header_end = states_start
-        .checked_add(16)
-        .ok_or(TokzipError::CorruptBlock(0))?;
+        .ok_or_else(corrupt_block)?;
+    let states_start = 4usize.checked_add(escape_bytes).ok_or_else(corrupt_block)?;
+    let header_end = states_start.checked_add(16).ok_or_else(corrupt_block)?;
     if data.len() < header_end {
-        return Err(TokzipError::CorruptBlock(0));
+        return Err(corrupt_block());
     }
 
     let escapes_bytes = &data[4..states_start];
     let states_bytes = &data[states_start..header_end];
     let words_bytes = &data[header_end..];
     if words_bytes.len() & 1 != 0 {
-        return Err(TokzipError::CorruptBlock(0));
+        return Err(corrupt_block());
     }
 
     let states = [
@@ -297,12 +324,12 @@ fn decode_block<T: RansToken>(
         ]),
     ];
     if states[0] < RANS_L || states[1] < RANS_L || states[2] < RANS_L || states[3] < RANS_L {
-        return Err(TokzipError::CorruptBlock(0));
+        return Err(corrupt_block());
     }
 
     let has_escape = model.freqs[model.escape_sym() as usize] > 0;
     if !has_escape && num_escapes != 0 {
-        return Err(TokzipError::CorruptBlock(0));
+        return Err(corrupt_block());
     }
 
     if has_escape {
@@ -316,16 +343,11 @@ fn decode_block<T: RansToken>(
 fn read_word(words_bytes: &[u8], word_pos: &mut usize) -> Result<u16, TokzipError> {
     let pos = *word_pos;
     if pos + 2 > words_bytes.len() {
-        return Err(TokzipError::CorruptBlock(0));
+        return Err(corrupt_block());
     }
     let w = u16::from_le_bytes([words_bytes[pos], words_bytes[pos + 1]]);
     *word_pos = pos + 2;
     Ok(w)
-}
-
-#[inline(always)]
-fn invalid_sym(sym: usize) -> TokzipError {
-    TokzipError::InvalidModel(format!("cum2sym entry {sym} out of bounds"))
 }
 
 #[inline(always)]
@@ -339,11 +361,11 @@ fn resolve_token<T: RansToken, const HAS_ESCAPE: bool>(
     if HAS_ESCAPE && sym == escape_sym {
         let tok = T::read_le(escapes_bytes, esc_pos)?;
         if tok.to_u32() >= vocab_size {
-            return Err(TokzipError::CorruptBlock(0));
+            return Err(corrupt_block());
         }
         Ok(tok)
     } else {
-        T::from_u32(sym as u32)
+        Ok(T::from_sym(sym as u32))
     }
 }
 
@@ -356,12 +378,14 @@ fn decode_lanes<T: RansToken, const HAS_ESCAPE: bool>(
     out: &mut [T],
 ) -> Result<(), TokzipError> {
     let prob_bits = model.prob_bits;
-    let scale_mask = (1u32 << prob_bits) - 1;
+    let scale = 1u32 << prob_bits;
+    let scale_mask = scale - 1;
     let vocab_size = model.vocab_size;
     let escape_sym = vocab_size as usize;
     let cum2sym = &model.cum2sym;
     let freqs = &model.freqs;
     let cdfs = &model.cdfs;
+    let num_syms = freqs.len();
 
     let [mut s0, mut s1, mut s2, mut s3] = states;
     let mut word_pos = 0usize;
@@ -379,20 +403,44 @@ fn decode_lanes<T: RansToken, const HAS_ESCAPE: bool>(
         let sym2 = cum2sym[slot2] as usize;
         let sym3 = cum2sym[slot3] as usize;
 
-        let f0 = *freqs.get(sym0).ok_or_else(|| invalid_sym(sym0))?;
-        let f1 = *freqs.get(sym1).ok_or_else(|| invalid_sym(sym1))?;
-        let f2 = *freqs.get(sym2).ok_or_else(|| invalid_sym(sym2))?;
-        let f3 = *freqs.get(sym3).ok_or_else(|| invalid_sym(sym3))?;
-        if f0 == 0 || f1 == 0 || f2 == 0 || f3 == 0 {
-            return Err(TokzipError::InvalidModel(
-                "cum2sym references zero-frequency symbol".to_string(),
-            ));
+        if (sym0 >= num_syms) | (sym1 >= num_syms) | (sym2 >= num_syms) | (sym3 >= num_syms) {
+            return Err(invalid_model_slot());
         }
 
-        s0 = f0 * (s0 >> prob_bits) + (slot0 as u32).wrapping_sub(cdfs[sym0]);
-        s1 = f1 * (s1 >> prob_bits) + (slot1 as u32).wrapping_sub(cdfs[sym1]);
-        s2 = f2 * (s2 >> prob_bits) + (slot2 as u32).wrapping_sub(cdfs[sym2]);
-        s3 = f3 * (s3 >> prob_bits) + (slot3 as u32).wrapping_sub(cdfs[sym3]);
+        let f0 = freqs[sym0];
+        let f1 = freqs[sym1];
+        let f2 = freqs[sym2];
+        let f3 = freqs[sym3];
+        let c0 = cdfs[sym0];
+        let c1 = cdfs[sym1];
+        let c2 = cdfs[sym2];
+        let c3 = cdfs[sym3];
+
+        let off0 = (slot0 as u32).wrapping_sub(c0);
+        let off1 = (slot1 as u32).wrapping_sub(c1);
+        let off2 = (slot2 as u32).wrapping_sub(c2);
+        let off3 = (slot3 as u32).wrapping_sub(c3);
+
+        let bad = (c0 > slot0 as u32)
+            | (off0 >= f0)
+            | (f0 > scale)
+            | (c1 > slot1 as u32)
+            | (off1 >= f1)
+            | (f1 > scale)
+            | (c2 > slot2 as u32)
+            | (off2 >= f2)
+            | (f2 > scale)
+            | (c3 > slot3 as u32)
+            | (off3 >= f3)
+            | (f3 > scale);
+        if bad {
+            return Err(invalid_model_slot());
+        }
+
+        s0 = f0 * (s0 >> prob_bits) + off0;
+        s1 = f1 * (s1 >> prob_bits) + off1;
+        s2 = f2 * (s2 >> prob_bits) + off2;
+        s3 = f3 * (s3 >> prob_bits) + off3;
 
         if s0 < RANS_L {
             s0 = (s0 << 16) | u32::from(read_word(words_bytes, &mut word_pos)?);
@@ -441,13 +489,16 @@ fn decode_lanes<T: RansToken, const HAS_ESCAPE: bool>(
     for (state, dst) in tail_states.iter_mut().zip(remainder) {
         let slot = (*state & scale_mask) as usize;
         let sym = cum2sym[slot] as usize;
-        let freq = *freqs.get(sym).ok_or_else(|| invalid_sym(sym))?;
-        if freq == 0 {
-            return Err(TokzipError::InvalidModel(
-                "cum2sym references zero-frequency symbol".to_string(),
-            ));
+        if sym >= num_syms {
+            return Err(invalid_model_slot());
         }
-        *state = freq * (*state >> prob_bits) + (slot as u32).wrapping_sub(cdfs[sym]);
+        let freq = freqs[sym];
+        let cdf = cdfs[sym];
+        let off = (slot as u32).wrapping_sub(cdf);
+        if (cdf > slot as u32) | (off >= freq) | (freq > scale) {
+            return Err(invalid_model_slot());
+        }
+        *state = freq * (*state >> prob_bits) + off;
         if *state < RANS_L {
             *state = (*state << 16) | u32::from(read_word(words_bytes, &mut word_pos)?);
         }
@@ -462,7 +513,7 @@ fn decode_lanes<T: RansToken, const HAS_ESCAPE: bool>(
 
     if word_pos != words_bytes.len() || esc_pos != escapes_bytes.len() || tail_states != [RANS_L; 4]
     {
-        return Err(TokzipError::CorruptBlock(0));
+        return Err(corrupt_block());
     }
 
     Ok(())
@@ -799,5 +850,247 @@ mod tests {
         let mut max_dec = vec![0u16; max_tokens.len()];
         decode_block_u16(&max_enc, max_tokens.len(), &max_model, &mut max_dec).unwrap();
         assert_eq!(max_dec, max_tokens);
+    }
+
+    #[test]
+    fn test_malformed_freq_model_rejected_without_panic() {
+        let base_tokens = [0u16, 1, 0, 1, 0];
+        let base_model = FreqModel::from_tokens_u16(&base_tokens, 2, 8).unwrap();
+        let valid_enc = encode_block_u16(&base_tokens, &base_model).unwrap();
+        let mut out_u16 = vec![0u16; base_tokens.len()];
+
+        // 1. Bad prob_bits (< 8 or > 14)
+        for bad_bits in [7u8, 15] {
+            let mut m = base_model.clone();
+            m.prob_bits = bad_bits;
+            assert!(matches!(
+                encode_block_u16(&base_tokens, &m).unwrap_err(),
+                TokzipError::InvalidModel(_)
+            ));
+            assert!(matches!(
+                decode_block_u16(&valid_enc, base_tokens.len(), &m, &mut out_u16).unwrap_err(),
+                TokzipError::InvalidModel(_)
+            ));
+        }
+
+        // 2. Bad freqs / cdfs / cum2sym lengths and cdfs[0] != 0 / cdfs.last() != scale
+        let mut bad_freqs = base_model.clone();
+        bad_freqs.freqs.pop();
+        assert!(matches!(
+            encode_block_u16(&base_tokens, &bad_freqs).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+        assert!(matches!(
+            decode_block_u16(&valid_enc, base_tokens.len(), &bad_freqs, &mut out_u16).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+
+        let mut bad_cdfs = base_model.clone();
+        bad_cdfs.cdfs.pop();
+        assert!(matches!(
+            decode_block_u16(&valid_enc, base_tokens.len(), &bad_cdfs, &mut out_u16).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+
+        let mut bad_cum2sym = base_model.clone();
+        bad_cum2sym.cum2sym.pop();
+        assert!(matches!(
+            decode_block_u16(&valid_enc, base_tokens.len(), &bad_cum2sym, &mut out_u16)
+                .unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+
+        let mut bad_cdf0 = base_model.clone();
+        bad_cdf0.cdfs[0] = 1;
+        assert!(matches!(
+            decode_block_u16(&valid_enc, base_tokens.len(), &bad_cdf0, &mut out_u16).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+
+        let mut bad_total = base_model.clone();
+        *bad_total.cdfs.last_mut().unwrap() = 255;
+        assert!(matches!(
+            decode_block_u16(&valid_enc, base_tokens.len(), &bad_total, &mut out_u16).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+
+        // 3. OOB cum2sym entry (tested in 4-lane chunk and 1-token remainder)
+        let one_tok = [0u16];
+        let one_enc = encode_block_u16(&one_tok, &base_model).unwrap();
+        let mut one_out = [0u16; 1];
+
+        let mut oob_cum2sym = base_model.clone();
+        oob_cum2sym.cum2sym.fill(base_model.vocab_size + 1);
+        assert!(matches!(
+            decode_block_u16(&valid_enc, base_tokens.len(), &oob_cum2sym, &mut out_u16)
+                .unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+        assert!(matches!(
+            decode_block_u16(&one_enc, 1, &oob_cum2sym, &mut one_out).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+
+        // 4. Zero-freq cum2sym entry (slot points to symbol with freqs[sym] == 0)
+        let mut zero_freq_model = base_model.clone();
+        zero_freq_model.freqs[0] = 0;
+        zero_freq_model.freqs[1] = 256;
+        // cum2sym[0..154] still points to 0, while freqs[0] == 0
+        assert!(matches!(
+            decode_block_u16(
+                &valid_enc,
+                base_tokens.len(),
+                &zero_freq_model,
+                &mut out_u16
+            )
+            .unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+        assert!(matches!(
+            decode_block_u16(&one_enc, 1, &zero_freq_model, &mut one_out).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+
+        // 5. freqs[sym] > scale (both encode and decode, chunk and remainder)
+        let mut over_scale = base_model.clone();
+        over_scale.freqs[0] = 257;
+        assert!(matches!(
+            encode_block_u16(&base_tokens, &over_scale).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+        assert!(matches!(
+            decode_block_u16(&valid_enc, base_tokens.len(), &over_scale, &mut out_u16).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+        assert!(matches!(
+            decode_block_u16(&one_enc, 1, &over_scale, &mut one_out).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+
+        // 6. cdfs[sym] > slot (on decode; and cdf > scale - freq on encode)
+        let mut bad_cdf_high = base_model.clone();
+        bad_cdf_high.cdfs[0] = 250;
+        bad_cdf_high.cdfs[1] = 250;
+        assert!(matches!(
+            encode_block_u16(&base_tokens, &bad_cdf_high).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+        assert!(matches!(
+            decode_block_u16(&valid_enc, base_tokens.len(), &bad_cdf_high, &mut out_u16)
+                .unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+        assert!(matches!(
+            decode_block_u16(&one_enc, 1, &bad_cdf_high, &mut one_out).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+
+        // 7. slot >= cdfs[sym] + freqs[sym] (cum2sym points to sym=0 beyond freqs[0])
+        let mut out_of_interval = base_model.clone();
+        out_of_interval.cum2sym.fill(0);
+        // Set freqs[0] = 1, cdfs[0] = 0 so almost all slots (except 0) have slot >= cdfs[0] + freqs[0]
+        out_of_interval.freqs[0] = 1;
+        // For deterministic hit on slot > 0 in both chunk and remainder, set cdfs[0] = 0, freqs[0] = 1;
+        // state=65536 has slot=0, whereas encoded states have non-zero slots. Also test slot=0 with
+        // cdfs[1]=1, freqs[1]=255 and cum2sym[0]=1 -> cdfs[1] > 0, and slot=255 -> cum2sym[255]=0 >= 1.
+        assert!(matches!(
+            decode_block_u16(
+                &valid_enc,
+                base_tokens.len(),
+                &out_of_interval,
+                &mut out_u16
+            )
+            .unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+        assert!(matches!(
+            decode_block_u16(&one_enc, 1, &out_of_interval, &mut one_out).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+
+        // 8. vocab_size > 65_536 passed to u16 encode/decode
+        let large_model = FreqModel::from_tokens_u32(&[0, 1, 2], 65_537, 8).unwrap();
+        assert!(matches!(
+            encode_block_u16(&[0, 1, 2], &large_model).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+        assert!(matches!(
+            decode_block_u16(&[], 0, &large_model, &mut []).unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+        assert!(matches!(
+            decode_block_u16(&valid_enc, base_tokens.len(), &large_model, &mut out_u16)
+                .unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+    }
+
+    #[test]
+    fn test_u32_escape_edge_cases() {
+        // 1. 100%-escape degenerate model (freqs[escape_sym] == scale)
+        let vocab_size = 100_000u32;
+        let flat_counts = vec![1u64; 300];
+        let all_esc_u32 = FreqModel::from_counts(&flat_counts, 8).unwrap();
+        assert_eq!(all_esc_u32.freqs[all_esc_u32.escape_sym() as usize], 256);
+
+        let raw_300: Vec<u32> = (0..300).map(|i| (i * 7) % 300).collect();
+        let enc_300 = encode_block_u32(&raw_300, &all_esc_u32).unwrap();
+        assert_eq!(u32::from_le_bytes(enc_300[0..4].try_into().unwrap()), 300);
+        let mut dec_300 = vec![0u32; 300];
+        decode_block_u32(&enc_300, 300, &all_esc_u32, &mut dec_300).unwrap();
+        assert_eq!(dec_300, raw_300);
+
+        // Also verify 100%-escape model for u16
+        let enc_300_u16: Vec<u16> = raw_300.iter().map(|&v| v as u16).collect();
+        let enc_u16 = encode_block_u16(&enc_300_u16, &all_esc_u32).unwrap();
+        let mut dec_u16 = vec![0u16; 300];
+        decode_block_u16(&enc_u16, 300, &all_esc_u32, &mut dec_u16).unwrap();
+        assert_eq!(dec_u16, enc_300_u16);
+
+        // 2. Non-multiple-of-4 lengths (1, 2, 3, 5) with escaped u32 tokens (> 65535) in the tail
+        let mut counts = vec![0u64; vocab_size as usize];
+        counts[1] = 50_000;
+        counts[2..302].fill(1);
+        let esc_model = FreqModel::from_counts(&counts, 8).unwrap();
+        assert!(esc_model.freqs[esc_model.escape_sym() as usize] > 0);
+
+        for len in [1usize, 2, 3, 5] {
+            let mut toks = vec![1u32; len];
+            // Put escaped > 65535 tokens in every tail slot
+            *toks.last_mut().unwrap() = 99_999;
+            if len >= 2 {
+                toks[len - 2] = 70_000 + len as u32;
+            }
+            let enc = encode_block_u32(&toks, &esc_model).unwrap();
+            let mut dec = vec![0u32; len];
+            decode_block_u32(&enc, len, &esc_model, &mut dec).unwrap();
+            assert_eq!(dec, toks, "tail escape mismatch for len {len}");
+
+            // Truncated escape stream at every byte offset before header_end + body
+            for trunc_len in 0..enc.len() {
+                let mut trunc_out = vec![0u32; len];
+                let err = decode_block_u32(&enc[..trunc_len], len, &esc_model, &mut trunc_out)
+                    .unwrap_err();
+                assert!(
+                    matches!(err, TokzipError::CorruptBlock(_)),
+                    "len={len} trunc_len={trunc_len} expected CorruptBlock, got {err:?}"
+                );
+            }
+        }
+
+        // 3. decode_block_u32 with num_escapes = u32::MAX (must not overflow or panic)
+        let mut max_esc_payload = vec![0u8; 32];
+        max_esc_payload[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut out_1 = [0u32; 1];
+        let err = decode_block_u32(&max_esc_payload, 1, &esc_model, &mut out_1).unwrap_err();
+        assert!(matches!(err, TokzipError::CorruptBlock(_)), "got {err:?}");
+
+        // Also test when num_tokens == u32::MAX as usize would pass `num_escapes > num_tokens`
+        // if buffer is smaller than header_end (escape_bytes overflows or exceeds data.len())
+        let mut out_4 = [0u32; 4];
+        let mut overflow_payload = vec![0u8; 24];
+        overflow_payload[0..4].copy_from_slice(&4u32.to_le_bytes());
+        let err = decode_block_u32(&overflow_payload, 4, &esc_model, &mut out_4).unwrap_err();
+        assert!(matches!(err, TokzipError::CorruptBlock(_)), "got {err:?}");
     }
 }
