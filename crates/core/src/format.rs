@@ -90,6 +90,17 @@ impl Header {
                 "block_tokens must be > 0".to_string(),
             ));
         }
+        if matches!(self.dtype, Dtype::U16) && self.vocab_size > 65_536 {
+            return Err(TokzipError::CorruptHeader(format!(
+                "vocab_size {} exceeds U16 maximum 65536",
+                self.vocab_size
+            )));
+        }
+        if self.total_tokens > 0 && self.vocab_size == 0 {
+            return Err(TokzipError::CorruptHeader(
+                "vocab_size must be > 0 when total_tokens > 0".to_string(),
+            ));
+        }
         let expected_blocks = self.total_tokens.div_ceil(u64::from(self.block_tokens));
         if self.num_blocks != expected_blocks {
             return Err(TokzipError::CorruptHeader(format!(
@@ -407,5 +418,75 @@ mod tests {
             bad_blocks.write_to(&mut Vec::new()),
             Err(TokzipError::CorruptHeader(_))
         ));
+    }
+
+    #[test]
+    fn test_header_validates_vocab_size_against_dtype_and_total_tokens() {
+        // U16 max valid vocab_size is 65_536
+        let mut u16_max = sample_header();
+        u16_max.vocab_size = 65_536;
+        let mut ok_buf = Vec::new();
+        u16_max.write_to(&mut ok_buf).unwrap();
+        assert_eq!(
+            Header::read_from(&mut Cursor::new(&ok_buf)).unwrap(),
+            u16_max
+        );
+
+        // U16 with vocab_size > 65_536 must fail on both write and read
+        let mut u16_oversized = sample_header();
+        u16_oversized.vocab_size = 65_537;
+        assert!(matches!(
+            u16_oversized.write_to(&mut Vec::new()),
+            Err(TokzipError::CorruptHeader(_))
+        ));
+        let mut tampered_vocab = ok_buf.clone();
+        tampered_vocab[9..13].copy_from_slice(&65_537u32.to_le_bytes());
+        assert!(matches!(
+            Header::read_from(&mut Cursor::new(&tampered_vocab)),
+            Err(TokzipError::CorruptHeader(_))
+        ));
+
+        // total_tokens > 0 with vocab_size == 0 must fail on both write and read
+        let mut zero_vocab = sample_header();
+        zero_vocab.vocab_size = 0;
+        assert!(matches!(
+            zero_vocab.write_to(&mut Vec::new()),
+            Err(TokzipError::CorruptHeader(_))
+        ));
+        let mut tampered_zero_vocab = ok_buf;
+        tampered_zero_vocab[9..13].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            Header::read_from(&mut Cursor::new(&tampered_zero_vocab)),
+            Err(TokzipError::CorruptHeader(_))
+        ));
+
+        // Empty shard (total_tokens == 0, num_blocks == 0) with vocab_size == 0 is allowed
+        let mut empty_shard = sample_header();
+        empty_shard.total_tokens = 0;
+        empty_shard.num_blocks = 0;
+        empty_shard.vocab_size = 0;
+        let mut empty_buf = Vec::new();
+        empty_shard.write_to(&mut empty_buf).unwrap();
+        assert_eq!(
+            Header::read_from(&mut Cursor::new(&empty_buf)).unwrap(),
+            empty_shard
+        );
+    }
+
+    #[test]
+    fn test_header_rejects_truncated_buffers_and_block_index_overflow() {
+        let mut full = Vec::new();
+        sample_header().write_to(&mut full).unwrap();
+
+        for len in [0usize, 3, 5, 64] {
+            let err = Header::read_from(&mut Cursor::new(&full[..len])).unwrap_err();
+            assert!(
+                matches!(err, TokzipError::Io(_)),
+                "len={len} should return Io error, got {err:?}"
+            );
+        }
+
+        let err = BlockIndex::read_from_slice(&[], u64::MAX, 0).unwrap_err();
+        assert!(matches!(err, TokzipError::CorruptIndex(_)), "got {err:?}");
     }
 }
