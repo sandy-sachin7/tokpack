@@ -50,6 +50,7 @@ impl TryFrom<u8> for Dtype {
 #[repr(u8)]
 pub enum CodecId {
     RansOrder0 = 1,
+    BigramLzRans = 2,
 }
 
 impl TryFrom<u8> for CodecId {
@@ -58,6 +59,7 @@ impl TryFrom<u8> for CodecId {
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             1 => Ok(Self::RansOrder0),
+            2 => Ok(Self::BigramLzRans),
             other => Err(TokzipError::CorruptHeader(format!(
                 "unknown codec id: {other}"
             ))),
@@ -574,6 +576,24 @@ mod tests {
                 ),
                 "vocab_size={bad_vocab} should be rejected on read"
             );
+        }
+    }
+
+    #[test]
+    fn test_bigram_lz_rans_header_roundtrip() {
+        for (dtype, vocab_size) in [(Dtype::U16, 50_257u32), (Dtype::U32, 128_256u32)] {
+            let mut h = sample_header();
+            h.dtype = dtype;
+            h.vocab_size = vocab_size;
+            h.codec = CodecId::BigramLzRans;
+
+            let mut buf = Vec::new();
+            h.write_to(&mut buf).expect("write_to should succeed");
+            assert_eq!(buf[7], 2);
+
+            let decoded =
+                Header::read_from(&mut Cursor::new(&buf)).expect("read_from should succeed");
+            assert_eq!(decoded, h);
         }
     }
 }

@@ -1,9 +1,11 @@
+pub mod bigram_model;
 pub mod format;
 pub mod model;
 pub mod rans;
 pub mod reader;
 pub mod writer;
 
+pub use bigram_model::{BigramLzModel, BigramTable, BitReader, BitWriter};
 pub use format::{
     BlockIndex, CodecId, Dtype, Header, FORMAT_VERSION, HEADER_SIZE, MAGIC, MAX_BLOCK_TOKENS,
     MAX_PROB_BITS, MAX_VOCAB_SIZE, MIN_PROB_BITS,
