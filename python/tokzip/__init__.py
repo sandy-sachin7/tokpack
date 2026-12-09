@@ -152,14 +152,36 @@ class TzpShard:
         )
 
 
+def _torch_available() -> bool:
+    try:
+        return importlib.util.find_spec("torch") is not None
+    except ValueError:
+        return False
+
+
 __all__ = ["encode_bin", "encode_array", "TzpShard"]
-if importlib.util.find_spec("torch") is not None:
+if _torch_available():
     __all__.append("TzpDataset")
 
 
 def __getattr__(name: str) -> Any:
     if name == "TzpDataset":
-        from .dataset import TzpDataset
+        try:
+            from .dataset import TzpDataset
+        except ModuleNotFoundError as exc:
+            if exc.name == "torch" or (exc.name is not None and exc.name.startswith("torch.")):
+                raise AttributeError(
+                    f"module {__name__!r} has no attribute {name!r} "
+                    "(requires optional dependency 'torch')"
+                ) from exc
+            raise
+        except ImportError as exc:
+            if not _torch_available():
+                raise AttributeError(
+                    f"module {__name__!r} has no attribute {name!r} "
+                    "(requires optional dependency 'torch')"
+                ) from exc
+            raise
 
         globals()["TzpDataset"] = TzpDataset
         return TzpDataset

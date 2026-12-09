@@ -531,6 +531,64 @@ def test_import_tokzip_does_not_import_torch() -> None:
         _ = getattr(tokzip, "nonexistent_attribute_for_pep562")
 
 
+def test_import_tokzip_when_torch_blocked() -> None:
+    script = """
+import sys
+sys.modules["torch"] = None
+import tokzip
+from tokzip import TzpShard
+assert TzpShard is tokzip.TzpShard
+assert "TzpDataset" not in tokzip.__all__
+assert hasattr(tokzip, "TzpDataset") is False
+assert getattr(tokzip, "TzpDataset", None) is None
+try:
+    from tokzip import TzpDataset
+    raise AssertionError("expected ImportError")
+except ImportError:
+    pass
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+
+
+def test_pytorch_dataset_pid_guard_resets_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    arr1 = _sample_u16(512, vocab_size=4096, seed=31)  # 4 samples of 128
+    arr2 = _sample_u16(512, vocab_size=4096, seed=32)  # 4 samples of 128
+    p1 = tmp_path / "pid_shard1.tzp"
+    p2 = tmp_path / "pid_shard2.tzp"
+    tokzip.encode_array(arr1, str(p1), vocab_size=4096, block_tokens=256)
+    tokzip.encode_array(arr2, str(p2), vocab_size=4096, block_tokens=256)
+
+    ds = TzpDataset([str(p1), str(p2)], seq_len=128)
+    s0 = ds[0]
+    s4 = ds[4]
+    np.testing.assert_array_equal(s0.numpy(), arr1[:128].astype(np.int64))
+    np.testing.assert_array_equal(s4.numpy(), arr2[:128].astype(np.int64))
+
+    old_shard0 = ds._shards[0]
+    old_shard1 = ds._shards[1]
+    assert old_shard0 is not None and old_shard1 is not None
+    orig_pid = ds._pid
+
+    monkeypatch.setattr(os, "getpid", lambda: orig_pid + 1)
+
+    after0 = ds[0]
+    assert ds._pid == orig_pid + 1
+    assert ds._shards[0] is not None
+    assert ds._shards[0] is not old_shard0
+    assert ds._shards[1] is None
+    np.testing.assert_array_equal(after0.numpy(), arr1[:128].astype(np.int64))
+
+
 def test_pytorch_dataset_fork_pid_guard(tmp_path: Path) -> None:
     import multiprocessing as mp
 
@@ -541,21 +599,41 @@ def test_pytorch_dataset_fork_pid_guard(tmp_path: Path) -> None:
     shard_path = tmp_path / "fork_shard.tzp"
     tokzip.encode_array(arr, str(shard_path), vocab_size=4096, block_tokens=256)
 
-    ds = TzpDataset([str(shard_path)], seq_len=128)
-    # Force parent process to open the shard mmap before forking.
-    parent_sample0 = ds[0]
-    assert ds._shards[0] is not None
-    np.testing.assert_array_equal(parent_sample0.numpy(), arr[:128].astype(np.int64))
+    script = """
+import os
+import sys
+import numpy as np
+from tokzip import TzpDataset
 
-    mp_loader = DataLoader(
-        ds,
-        batch_size=4,
-        shuffle=False,
-        num_workers=2,
-        multiprocessing_context="fork",
+ds = TzpDataset([sys.argv[1]], seq_len=128)
+parent_sample = ds[0].numpy().copy()
+parent_pid = os.getpid()
+assert ds._shards[0] is not None
+assert ds._pid == parent_pid
+
+pid = os.fork()
+if pid == 0:
+    try:
+        old_shard = ds._shards[0]
+        assert old_shard is not None
+        child_sample = ds[0].numpy()
+        assert ds._pid == os.getpid() != parent_pid
+        assert ds._shards[0] is not None
+        assert ds._shards[0] is not old_shard
+        np.testing.assert_array_equal(child_sample, parent_sample)
+        os._exit(0)
+    except BaseException as exc:
+        print(repr(exc), file=sys.stderr)
+        os._exit(1)
+else:
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0, f"child failed with status {status}"
+"""
+
+    proc = subprocess.run(
+        [sys.executable, "-W", "error::DeprecationWarning", "-c", script, str(shard_path)],
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    batches = list(mp_loader)
-    assert len(batches) == 2
-    stacked = torch.cat(batches, dim=0).numpy()
-    expected = arr.astype(np.int64).reshape(8, 128)
-    np.testing.assert_array_equal(stacked, expected)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
