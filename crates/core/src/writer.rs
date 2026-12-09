@@ -352,6 +352,7 @@ fn write_file_impl<T: WriterToken>(
                     .par_chunks(block_tokens as usize)
                     .map(|chunk| T::analyze_block(chunk, &tok_to_rank, &bigram))
                     .collect::<Result<Vec<_>, _>>()?;
+                drop(tok_to_rank);
 
                 let mut ev_counts = vec![0u64; EVENT_VOCAB_SIZE as usize];
                 let mut dist_counts = vec![0u64; DIST_VOCAB_SIZE as usize];
@@ -376,8 +377,8 @@ fn write_file_impl<T: WriterToken>(
                 )?;
 
                 let blocks: Vec<Vec<u8>> = analyzed_blocks
-                    .par_iter()
-                    .map(|blk| encode_analyzed_block(blk, &model.ev_model, &model.dist_model))
+                    .into_par_iter()
+                    .map(|blk| encode_analyzed_block(&blk, &model.ev_model, &model.dist_model))
                     .collect::<Result<Vec<_>, _>>()?;
 
                 let mut model_bytes = Vec::new();

@@ -126,21 +126,21 @@ impl<'a> BitReader<'a> {
         }
         let n = u32::from(nbits);
         if self.bits < n {
-            if self.pos + 4 <= self.data.len() {
+            if self.pos + 8 <= self.data.len() {
                 let word =
-                    u32::from_le_bytes(self.data[self.pos..self.pos + 4].try_into().unwrap());
-                self.acc |= u64::from(word) << self.bits;
-                self.bits += 32;
-                self.pos += 4;
+                    u64::from_le_bytes(self.data[self.pos..self.pos + 8].try_into().unwrap());
+                self.acc |= word << self.bits;
+                self.pos += ((63 - self.bits) >> 3) as usize;
+                self.bits |= 56;
             } else {
                 while self.pos < self.data.len() && self.bits <= 56 {
                     self.acc |= u64::from(self.data[self.pos]) << self.bits;
                     self.bits += 8;
                     self.pos += 1;
                 }
-            }
-            if self.bits < n {
-                return Err(TokzipError::CorruptBlock(0));
+                if self.bits < n {
+                    return Err(TokzipError::CorruptBlock(0));
+                }
             }
         }
         let val = (self.acc as u32) & ((1u32 << n) - 1);
@@ -520,6 +520,41 @@ fn build_bigram_table<T: BigramToken>(
     })
 }
 
+/// Pre-validated immutable packed `u16` lookup tables for hot Stage 2 `CodecId::BigramLzRans` decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastV2U16Tables {
+    vocab_size: u32,
+    rank_to_tok_u16: Box<[u16]>,
+    entries_u16: Box<[u16]>,
+    packed_rows: Box<[u32]>,
+}
+
+impl FastV2U16Tables {
+    /// Returns the validated vocabulary size (`<= 65_536`).
+    #[inline(always)]
+    pub fn vocab_size(&self) -> u32 {
+        self.vocab_size
+    }
+
+    /// Returns the pre-validated rank-to-token table (every entry `< vocab_size`).
+    #[inline(always)]
+    pub fn rank_to_tok_u16(&self) -> &[u16] {
+        &self.rank_to_tok_u16
+    }
+
+    /// Returns the pre-validated flattened bigram successor entries (every entry `< vocab_size`).
+    #[inline(always)]
+    pub fn entries_u16(&self) -> &[u16] {
+        &self.entries_u16
+    }
+
+    /// Returns packed row descriptors `(start << 7) | len` indexed by `prev` (`0..vocab_size`).
+    #[inline(always)]
+    pub fn packed_rows(&self) -> &[u32] {
+        &self.packed_rows
+    }
+}
+
 /// Shard-level model metadata and pre-validated decode tables for `CodecId::BigramLzRans`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BigramLzModel {
@@ -534,6 +569,69 @@ pub struct BigramLzModel {
 }
 
 impl BigramLzModel {
+    /// Validates and packs `u16` Stage 2 lookup tables for immutable, bounds-checked-once fast decoding.
+    pub fn build_fast_u16_tables(&self) -> Result<FastV2U16Tables, TokzipError> {
+        if self.dtype != Dtype::U16 {
+            return Err(TokzipError::InvalidModel(format!(
+                "build_fast_u16_tables requires Dtype::U16, got {:?}",
+                self.dtype
+            )));
+        }
+        validate_model_parts(
+            self.dtype,
+            self.vocab_size,
+            &self.rank_to_tok,
+            &self.bigram,
+            &self.ev_model,
+            &self.dist_model,
+        )?;
+        if self.bigram.entries.len() > MAX_BIGRAM_ENTRIES {
+            return Err(TokzipError::InvalidModel(format!(
+                "bigram entries length {} exceeds maximum {MAX_BIGRAM_ENTRIES}",
+                self.bigram.entries.len()
+            )));
+        }
+
+        let mut entries_u16 = Vec::with_capacity(self.bigram.entries.len());
+        for &tok in &self.bigram.entries {
+            if tok >= self.vocab_size {
+                return Err(TokzipError::InvalidModel(format!(
+                    "bigram entry {tok} out of bounds for vocab_size {}",
+                    self.vocab_size
+                )));
+            }
+            entries_u16.push(tok as u16);
+        }
+
+        let rank_to_tok_u16: Vec<u16> = self.rank_to_tok.iter().map(|&t| t as u16).collect();
+
+        let mut packed_rows = Vec::with_capacity(self.vocab_size as usize);
+        for prev_tok in 0..self.vocab_size as usize {
+            let len = self.bigram.row_len[prev_tok] as usize;
+            if len == 0 {
+                packed_rows.push(0);
+            } else {
+                let start = self.bigram.row_start[prev_tok] as usize;
+                let end = start.checked_add(len).ok_or_else(|| {
+                    TokzipError::InvalidModel("bigram row end overflow".to_string())
+                })?;
+                if start >= MAX_BIGRAM_ENTRIES || end > entries_u16.len() {
+                    return Err(TokzipError::InvalidModel(format!(
+                        "bigram row {start}..{end} out of bounds for entries len {}",
+                        entries_u16.len()
+                    )));
+                }
+                packed_rows.push(((start as u32) << 7) | (len as u32));
+            }
+        }
+
+        Ok(FastV2U16Tables {
+            vocab_size: self.vocab_size,
+            rank_to_tok_u16: rank_to_tok_u16.into_boxed_slice(),
+            entries_u16: entries_u16.into_boxed_slice(),
+            packed_rows: packed_rows.into_boxed_slice(),
+        })
+    }
     /// Validates shard models and builds optional pre-validated rANS decode tables.
     pub fn new(
         dtype: Dtype,
@@ -1151,6 +1249,126 @@ mod tests {
         assert!(matches!(
             r_extra.finish(),
             Err(TokzipError::CorruptBlock(0))
+        ));
+    }
+
+    #[test]
+    fn test_bitreader_64bit_refill_boundaries() {
+        // Test exact buffer lengths spanning the 8-byte refill boundary: 7, 8, 9, 15, 16 bytes.
+        for &target_len in &[7usize, 8, 9, 15, 16] {
+            for total_bits in (target_len * 8 - 7)..=(target_len * 8) {
+                // Mix bit widths 1..=24 to hit various `self.bits` offsets (0..=23) at refill.
+                for &pattern_step in &[1u8, 3, 7, 9, 13, 17, 24] {
+                    let mut writer = BitWriter::new();
+                    let mut ops: Vec<(u8, u32)> = Vec::new();
+                    let mut rem = total_bits;
+                    let mut seed: u32 = 0xA5A5_5A5A ^ (total_bits as u32);
+                    while rem > 0 {
+                        let w = pattern_step.min(rem as u8);
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let mask = if w == 32 { u32::MAX } else { (1u32 << w) - 1 };
+                        let val = (seed >> 8) & mask;
+                        writer.write_bits(val, w);
+                        ops.push((w, val));
+                        rem -= w as usize;
+                    }
+                    let bytes = writer.finish();
+                    assert_eq!(bytes.len(), target_len);
+
+                    let mut reader = BitReader::new(&bytes);
+                    for (idx, &(w, exp)) in ops.iter().enumerate() {
+                        let got = reader.read_bits(w).unwrap_or_else(|e| {
+                            panic!("len={target_len} bits={total_bits} step={pattern_step} op={idx}: {e:?}")
+                        });
+                        assert_eq!(
+                            got, exp,
+                            "mismatch len={target_len} bits={total_bits} step={pattern_step} op={idx}"
+                        );
+                    }
+                    reader.finish().unwrap_or_else(|e| {
+                        panic!("finish failed len={target_len} bits={total_bits} step={pattern_step}: {e:?}")
+                    });
+
+                    // Reading past the end of the byte buffer must fail cleanly.
+                    let pad_bits = target_len * 8 - total_bits;
+                    assert!(matches!(
+                        reader.read_bits((pad_bits + 1) as u8),
+                        Err(TokzipError::CorruptBlock(0))
+                    ));
+
+                    // Appending a trailing zero byte must fail finish() even across 8-byte refill.
+                    let mut with_extra = bytes.clone();
+                    with_extra.push(0);
+                    let mut r_extra = BitReader::new(&with_extra);
+                    for &(w, _) in &ops {
+                        r_extra.read_bits(w).unwrap();
+                    }
+                    assert!(
+                        matches!(r_extra.finish(), Err(TokzipError::CorruptBlock(0))),
+                        "trailing byte not rejected len={target_len} bits={total_bits} step={pattern_step}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_fast_u16_tables_validation() {
+        let vocab_size = 128u32;
+        let ev_model =
+            FreqModel::from_tokens_u16(&[BASE_LIT], EVENT_VOCAB_SIZE, V2_EV_PROB_BITS).unwrap();
+        let dist_model =
+            FreqModel::from_counts(&[0u64; DIST_VOCAB_SIZE as usize], V2_DIST_PROB_BITS).unwrap();
+
+        let mut row_start = vec![0u32; vocab_size as usize];
+        let mut row_len = vec![0u8; vocab_size as usize];
+        row_start[5] = 0;
+        row_len[5] = 2;
+        row_start[10] = 2;
+        row_len[10] = 1;
+        let bigram = BigramTable {
+            entries: vec![7, 8, 9],
+            row_start,
+            row_len,
+        };
+        let model = BigramLzModel::new(
+            Dtype::U16,
+            vocab_size,
+            (0..vocab_size).collect(),
+            bigram,
+            ev_model.clone(),
+            dist_model.clone(),
+        )
+        .unwrap();
+        let fast = model.build_fast_u16_tables().unwrap();
+        assert_eq!(fast.vocab_size(), vocab_size);
+        assert_eq!(fast.entries_u16(), &[7u16, 8, 9]);
+        assert_eq!(fast.packed_rows()[5], 2); // (0 << 7) | 2
+        assert_eq!(fast.packed_rows()[10], (2 << 7) | 1);
+        assert_eq!(fast.packed_rows()[0], 0);
+
+        // U32 rejected
+        let mut u32_model = model.clone();
+        u32_model.dtype = Dtype::U32;
+        assert!(matches!(
+            u32_model.build_fast_u16_tables(),
+            Err(TokzipError::InvalidModel(_))
+        ));
+
+        // Mutated OOB entry rejected
+        let mut bad_entry_model = model.clone();
+        bad_entry_model.bigram.entries[0] = vocab_size;
+        assert!(matches!(
+            bad_entry_model.build_fast_u16_tables(),
+            Err(TokzipError::InvalidModel(_))
+        ));
+
+        // Mutated OOB row slice rejected
+        let mut bad_row_model = model;
+        bad_row_model.bigram.row_start[10] = 10;
+        assert!(matches!(
+            bad_row_model.build_fast_u16_tables(),
+            Err(TokzipError::InvalidModel(_))
         ));
     }
 

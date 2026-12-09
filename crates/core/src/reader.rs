@@ -10,8 +10,8 @@ use crate::bigram_model::V2_EV_PROB_BITS;
 use crate::rans::{decode_block_u16_fast, decode_block_u32_fast, DecodeTable};
 use crate::writer::update_sha256_le;
 use crate::{
-    decode_block_v2_u16, decode_block_v2_u32, BigramLzModel, BlockIndex, CodecId, Dtype, FreqModel,
-    Header, TokzipError, HEADER_SIZE,
+    decode_block_v2_u16_fast, decode_block_v2_u32, BigramLzModel, BlockIndex, CodecId, Dtype,
+    FastV2U16Tables, FreqModel, Header, TokzipError, HEADER_SIZE,
 };
 
 mod private {
@@ -28,7 +28,13 @@ trait ReaderToken: Copy + Default + Send + Sync + private::Sealed {
         table: &DecodeTable,
         out: &mut [Self],
     ) -> Result<(), TokzipError>;
-    fn decode_block_v2(
+    fn decode_block_v2_u16(
+        data: &[u8],
+        num_tokens: usize,
+        reader: &FastV2U16Reader,
+        out: &mut [Self],
+    ) -> Result<(), TokzipError>;
+    fn decode_block_v2_u32(
         data: &[u8],
         num_tokens: usize,
         model: &BigramLzModel,
@@ -49,13 +55,31 @@ impl ReaderToken for u16 {
         decode_block_u16_fast(data, num_tokens, table, out)
     }
 
-    fn decode_block_v2(
+    fn decode_block_v2_u16(
         data: &[u8],
         num_tokens: usize,
-        model: &BigramLzModel,
+        reader: &FastV2U16Reader,
         out: &mut [Self],
     ) -> Result<(), TokzipError> {
-        decode_block_v2_u16(data, num_tokens, model, out)
+        decode_block_v2_u16_fast(
+            data,
+            num_tokens,
+            &reader.ev_table,
+            reader.dist_table.as_ref(),
+            &reader.tables,
+            out,
+        )
+    }
+
+    fn decode_block_v2_u32(
+        _data: &[u8],
+        _num_tokens: usize,
+        _model: &BigramLzModel,
+        _out: &mut [Self],
+    ) -> Result<(), TokzipError> {
+        Err(TokzipError::InvalidModel(
+            "U32 BigramLz model cannot decode U16 shard".to_string(),
+        ))
     }
 
     fn update_sha256(hasher: &mut Sha256, tokens: &[Self]) {
@@ -75,7 +99,18 @@ impl ReaderToken for u32 {
         decode_block_u32_fast(data, num_tokens, table, out)
     }
 
-    fn decode_block_v2(
+    fn decode_block_v2_u16(
+        _data: &[u8],
+        _num_tokens: usize,
+        _reader: &FastV2U16Reader,
+        _out: &mut [Self],
+    ) -> Result<(), TokzipError> {
+        Err(TokzipError::InvalidModel(
+            "U16 BigramLz model cannot decode U32 shard".to_string(),
+        ))
+    }
+
+    fn decode_block_v2_u32(
         data: &[u8],
         num_tokens: usize,
         model: &BigramLzModel,
@@ -89,10 +124,17 @@ impl ReaderToken for u32 {
     }
 }
 
+struct FastV2U16Reader {
+    ev_table: DecodeTable,
+    dist_table: Option<DecodeTable>,
+    tables: FastV2U16Tables,
+}
+
 enum ReaderModel {
     Empty,
     RansOrder0(DecodeTable),
-    BigramLz(Box<BigramLzModel>),
+    BigramLzU16(Box<FastV2U16Reader>),
+    BigramLzU32(Box<BigramLzModel>),
 }
 
 /// Memory-mapped random-access reader for `.tzp` container files.
@@ -174,7 +216,22 @@ impl TzpReader {
                     ));
                 }
                 if header.total_tokens > 0 {
-                    ReaderModel::BigramLz(Box::new(v2_model))
+                    match header.dtype {
+                        Dtype::U16 => {
+                            let tables = v2_model.build_fast_u16_tables()?;
+                            let ev_table = v2_model.ev_table.ok_or_else(|| {
+                                TokzipError::InvalidModel(
+                                    "non-empty shard cannot use empty event model".to_string(),
+                                )
+                            })?;
+                            ReaderModel::BigramLzU16(Box::new(FastV2U16Reader {
+                                ev_table,
+                                dist_table: v2_model.dist_table,
+                                tables,
+                            }))
+                        }
+                        Dtype::U32 => ReaderModel::BigramLzU32(Box::new(v2_model)),
+                    }
                 } else {
                     ReaderModel::Empty
                 }
@@ -475,7 +532,10 @@ fn decode_block_indexed<T: ReaderToken>(
             ));
         }
         ReaderModel::RansOrder0(table) => T::decode_block(payload, count, table, out),
-        ReaderModel::BigramLz(v2_model) => T::decode_block_v2(payload, count, v2_model, out),
+        ReaderModel::BigramLzU16(v2_reader) => {
+            T::decode_block_v2_u16(payload, count, v2_reader, out)
+        }
+        ReaderModel::BigramLzU32(v2_model) => T::decode_block_v2_u32(payload, count, v2_model, out),
     };
     res.map_err(|err| match err {
         TokzipError::CorruptBlock(_) => TokzipError::CorruptBlock(block_idx),

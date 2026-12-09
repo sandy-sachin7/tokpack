@@ -7,10 +7,10 @@ pub mod reader;
 pub mod writer;
 
 pub use bigram_lz::{
-    analyze_block_u16, analyze_block_u32, decode_block_v2_u16, decode_block_v2_u32,
-    encode_analyzed_block, AnalyzedBlock,
+    analyze_block_u16, analyze_block_u32, decode_block_v2_u16, decode_block_v2_u16_fast,
+    decode_block_v2_u32, encode_analyzed_block, AnalyzedBlock,
 };
-pub use bigram_model::{BigramLzModel, BigramTable, BitReader, BitWriter};
+pub use bigram_model::{BigramLzModel, BigramTable, BitReader, BitWriter, FastV2U16Tables};
 pub use format::{
     BlockIndex, CodecId, Dtype, Header, FORMAT_VERSION, HEADER_SIZE, MAGIC, MAX_BLOCK_TOKENS,
     MAX_PROB_BITS, MAX_VOCAB_SIZE, MIN_PROB_BITS,

@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 use crate::bigram_model::{
-    BigramLzModel, BigramTable, BitReader, BitWriter, BASE_BKT, BASE_LIT, BASE_LZ,
+    BigramLzModel, BigramTable, BitReader, BitWriter, FastV2U16Tables, BASE_BKT, BASE_LIT, BASE_LZ,
     EVENT_VOCAB_SIZE, K_DIRECT, MAX_LZ_LEN, MIN_LZ_LEN,
 };
 use crate::rans::{decode_block_u16_fast, encode_block_u16, DecodeTable};
@@ -415,6 +415,45 @@ pub fn decode_block_v2_u16(
     decode_block_v2_impl(data, num_tokens, model, out)
 }
 
+/// Decodes a Layer 1.5 compressed `u16` block using pre-validated immutable `FastV2U16Tables`.
+pub fn decode_block_v2_u16_fast(
+    data: &[u8],
+    num_tokens: usize,
+    ev_table: &DecodeTable,
+    dist_table: Option<&DecodeTable>,
+    tables: &FastV2U16Tables,
+    out: &mut [u16],
+) -> Result<(), TokzipError> {
+    if out.len() != num_tokens {
+        return Err(corrupt_block());
+    }
+    if num_tokens == 0 {
+        return if data.is_empty() {
+            Ok(())
+        } else {
+            Err(corrupt_block())
+        };
+    }
+
+    let parsed = parse_v2_block_header(data, num_tokens)?;
+    let dist_table = if parsed.num_lz > 0 {
+        Some(dist_table.ok_or_else(corrupt_block)?)
+    } else {
+        None
+    };
+
+    decode_v2_rans_and_stage2(&parsed, ev_table, dist_table, |events, dist_codes| {
+        decode_stage2_u16_fast(
+            events,
+            dist_codes,
+            parsed.extra_bytes,
+            num_tokens,
+            tables,
+            out,
+        )
+    })
+}
+
 /// Decodes a Layer 1.5 compressed `u32` block into `out`.
 pub fn decode_block_v2_u32(
     data: &[u8],
@@ -433,6 +472,80 @@ fn resize_scratch_exact(buf: &mut Vec<u16>, len: usize) {
     buf.resize(len, 0);
 }
 
+struct ParsedV2Block<'a> {
+    num_events: usize,
+    num_lz: usize,
+    ev_bytes: &'a [u8],
+    dist_bytes: &'a [u8],
+    extra_bytes: &'a [u8],
+}
+
+#[inline(always)]
+fn parse_v2_block_header(data: &[u8], num_tokens: usize) -> Result<ParsedV2Block<'_>, TokzipError> {
+    if data.len() < 16 {
+        return Err(corrupt_block());
+    }
+    let num_events = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+    let num_lz = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let ev_rans_len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    let dist_rans_len = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+
+    if num_events == 0 || num_events > num_tokens || num_lz > num_events {
+        return Err(corrupt_block());
+    }
+    if num_lz == 0 && dist_rans_len != 0 {
+        return Err(corrupt_block());
+    }
+    let ev_end = 16usize.checked_add(ev_rans_len).ok_or_else(corrupt_block)?;
+    let dist_end = ev_end
+        .checked_add(dist_rans_len)
+        .ok_or_else(corrupt_block)?;
+    if dist_end > data.len() {
+        return Err(corrupt_block());
+    }
+
+    Ok(ParsedV2Block {
+        num_events,
+        num_lz,
+        ev_bytes: &data[16..ev_end],
+        dist_bytes: &data[ev_end..dist_end],
+        extra_bytes: &data[dist_end..],
+    })
+}
+
+#[inline(always)]
+fn decode_v2_rans_and_stage2<F>(
+    parsed: &ParsedV2Block<'_>,
+    ev_table: &DecodeTable,
+    dist_table: Option<&DecodeTable>,
+    stage2: F,
+) -> Result<(), TokzipError>
+where
+    F: FnOnce(&[u16], &[u16]) -> Result<(), TokzipError>,
+{
+    let run = |events: &mut [u16], dist_codes: &mut [u16]| -> Result<(), TokzipError> {
+        decode_block_u16_fast(parsed.ev_bytes, parsed.num_events, ev_table, events)?;
+        if let Some(dt) = dist_table {
+            decode_block_u16_fast(parsed.dist_bytes, parsed.num_lz, dt, dist_codes)?;
+        }
+        stage2(events, dist_codes)
+    };
+
+    if parsed.num_events > MAX_RETAINED_DECODE_SCRATCH {
+        let mut events = vec![0u16; parsed.num_events];
+        let mut dist_codes = vec![0u16; parsed.num_lz];
+        return run(&mut events, &mut dist_codes);
+    }
+
+    DECODE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let (events, dist_codes) = &mut *scratch;
+        resize_scratch_exact(events, parsed.num_events);
+        resize_scratch_exact(dist_codes, parsed.num_lz);
+        run(events, dist_codes)
+    })
+}
+
 #[inline(always)]
 fn write_checked_tok<T: V2Token>(
     tok: u32,
@@ -446,28 +559,6 @@ fn write_checked_tok<T: V2Token>(
     out[*pos] = T::from_sym(tok);
     *pos += 1;
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn decode_with_buffers<T: V2Token>(
-    ev_bytes: &[u8],
-    dist_bytes: &[u8],
-    extra_bytes: &[u8],
-    num_events: usize,
-    num_lz: usize,
-    num_tokens: usize,
-    ev_table: &DecodeTable,
-    dist_table: Option<&DecodeTable>,
-    model: &BigramLzModel,
-    events: &mut [u16],
-    dist_codes: &mut [u16],
-    out: &mut [T],
-) -> Result<(), TokzipError> {
-    decode_block_u16_fast(ev_bytes, num_events, ev_table, events)?;
-    if let Some(dt) = dist_table {
-        decode_block_u16_fast(dist_bytes, num_lz, dt, dist_codes)?;
-    }
-    decode_stage2(events, dist_codes, extra_bytes, num_tokens, model, out)
 }
 
 fn decode_block_v2_impl<T: V2Token>(
@@ -501,75 +592,119 @@ fn decode_block_v2_impl<T: V2Token>(
         };
     }
 
-    if data.len() < 16 {
-        return Err(corrupt_block());
-    }
-    let num_events = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
-    let num_lz = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-    let ev_rans_len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
-    let dist_rans_len = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-
-    if num_events == 0 || num_events > num_tokens || num_lz > num_events {
-        return Err(corrupt_block());
-    }
-    if num_lz == 0 && dist_rans_len != 0 {
-        return Err(corrupt_block());
-    }
-    let ev_end = 16usize.checked_add(ev_rans_len).ok_or_else(corrupt_block)?;
-    let dist_end = ev_end
-        .checked_add(dist_rans_len)
-        .ok_or_else(corrupt_block)?;
-    if dist_end > data.len() {
-        return Err(corrupt_block());
-    }
-
+    let parsed = parse_v2_block_header(data, num_tokens)?;
     let ev_table = model.ev_table.as_ref().ok_or_else(corrupt_block)?;
-    let dist_table = if num_lz > 0 {
+    let dist_table = if parsed.num_lz > 0 {
         Some(model.dist_table.as_ref().ok_or_else(corrupt_block)?)
     } else {
         None
     };
 
-    if num_events > MAX_RETAINED_DECODE_SCRATCH {
-        let mut events = vec![0u16; num_events];
-        let mut dist_codes = vec![0u16; num_lz];
-        return decode_with_buffers(
-            &data[16..ev_end],
-            &data[ev_end..dist_end],
-            &data[dist_end..],
-            num_events,
-            num_lz,
-            num_tokens,
-            ev_table,
-            dist_table,
-            model,
-            &mut events,
-            &mut dist_codes,
-            out,
-        );
-    }
-
-    DECODE_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let (events, dist_codes) = &mut *scratch;
-        resize_scratch_exact(events, num_events);
-        resize_scratch_exact(dist_codes, num_lz);
-
-        decode_with_buffers(
-            &data[16..ev_end],
-            &data[ev_end..dist_end],
-            &data[dist_end..],
-            num_events,
-            num_lz,
-            num_tokens,
-            ev_table,
-            dist_table,
-            model,
+    decode_v2_rans_and_stage2(&parsed, ev_table, dist_table, |events, dist_codes| {
+        decode_stage2(
             events,
             dist_codes,
+            parsed.extra_bytes,
+            num_tokens,
+            model,
             out,
         )
     })
+}
+
+fn decode_stage2_u16_fast(
+    events: &[u16],
+    dist_codes: &[u16],
+    extra_bytes: &[u8],
+    num_tokens: usize,
+    tables: &FastV2U16Tables,
+    out: &mut [u16],
+) -> Result<(), TokzipError> {
+    assert_eq!(out.len(), num_tokens);
+
+    let rank_to_tok = tables.rank_to_tok_u16();
+    let entries = tables.entries_u16();
+    let packed_rows = tables.packed_rows();
+
+    let mut br = BitReader::new(extra_bytes);
+    let mut pos = 0usize;
+    let mut lz_idx = 0usize;
+    let mut prev = 0usize;
+
+    for &ev in events {
+        if ev >= BASE_LIT {
+            if ev < BASE_BKT {
+                if pos >= num_tokens {
+                    return Err(corrupt_block());
+                }
+                let rk = (ev - BASE_LIT) as usize;
+                let &tok = rank_to_tok.get(rk).ok_or_else(corrupt_block)?;
+                out[pos] = tok;
+                pos += 1;
+                prev = tok as usize;
+            } else if ev < EVENT_VOCAB_SIZE as u16 {
+                if pos >= num_tokens {
+                    return Err(corrupt_block());
+                }
+                let idx = u32::from(ev - BASE_BKT);
+                let bl = 10 + (idx >> 2);
+                let sub = idx & 3;
+                let eb = bl - 2;
+                let extra = br.read_bits(eb as u8)?;
+                let rk = (((4 | sub) << eb) | extra) as usize;
+                let &tok = rank_to_tok.get(rk).ok_or_else(corrupt_block)?;
+                out[pos] = tok;
+                pos += 1;
+                prev = tok as usize;
+            } else {
+                return Err(corrupt_block());
+            }
+        } else if ev < BASE_LZ {
+            if pos == 0 || pos >= num_tokens {
+                return Err(corrupt_block());
+            }
+            let packed = packed_rows[prev];
+            let len = (packed & 0x7F) as usize;
+            let r = ev as usize;
+            if r >= len {
+                return Err(corrupt_block());
+            }
+            let start = (packed >> 7) as usize;
+            let tok = entries[start + r];
+            out[pos] = tok;
+            pos += 1;
+            prev = tok as usize;
+        } else {
+            let ml = (ev - BASE_LZ) as usize + MIN_LZ_LEN;
+            let &code = dist_codes.get(lz_idx).ok_or_else(corrupt_block)?;
+            lz_idx += 1;
+            if code > 24 {
+                return Err(corrupt_block());
+            }
+            let extra = br.read_bits(code as u8)?;
+            let dist = (1usize << code) | (extra as usize);
+            if dist == 0 || dist > pos || pos + ml > num_tokens {
+                return Err(corrupt_block());
+            }
+            let src = pos - dist;
+            if dist >= ml {
+                out.copy_within(src..src + ml, pos);
+            } else {
+                // Overlapping run-length match: each token reads the token written `dist` steps earlier.
+                for k in 0..ml {
+                    out[pos + k] = out[src + k];
+                }
+            }
+            pos += ml;
+            prev = out[pos - 1] as usize;
+        }
+    }
+
+    if pos != num_tokens || lz_idx != dist_codes.len() {
+        return Err(corrupt_block());
+    }
+    br.finish()?;
+    Ok(())
 }
 
 fn decode_stage2<T: V2Token>(
@@ -1477,6 +1612,161 @@ mod tests {
         let mut out32_2 = [0u32; 2];
         assert!(matches!(
             decode_block_v2_u32(&bg_block, 2, &m32_bg, &mut out32_2),
+            Err(TokzipError::CorruptBlock(_))
+        ));
+    }
+
+    #[test]
+    fn test_v2_fast_matches_generic_bit_for_bit() {
+        // 1. Zipfian text-like block exercising all 4 event types (bigrams, LZ, direct & bucketed literals)
+        let vocab_size = 5_000u32;
+        let mut counts = vec![1u64; vocab_size as usize];
+        let mut cdf = Vec::with_capacity(vocab_size as usize);
+        let mut total = 0.0f64;
+        for i in 0..vocab_size as usize {
+            total += 1.0 / (i as f64 + 1.0);
+            cdf.push(total);
+        }
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut zipf_tokens = Vec::with_capacity(4096);
+        while zipf_tokens.len() < 4096 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            if ((rng >> 32) % 100) < 25 {
+                let take = 6.min(4096 - zipf_tokens.len());
+                zipf_tokens.extend_from_slice(&[1, 2, 3, 4, 5, 6][..take]);
+            } else {
+                let u = ((rng >> 11) as f64) / ((1u64 << 53) as f64);
+                let sym = cdf
+                    .partition_point(|&w| w < u * total)
+                    .min(vocab_size as usize - 1);
+                zipf_tokens.push(sym as u16);
+            }
+        }
+        for &t in &zipf_tokens {
+            counts[t as usize] += 50;
+        }
+        let (rank_to_tok, tok_to_rank) = build_rank_tables(vocab_size, &counts);
+        let bigram = build_manual_bigram(
+            vocab_size,
+            &[(0, &[1, 2, 3]), (1, &[2, 0]), (2, &[3, 4]), (3, &[4, 5])],
+        );
+        let assert_fast_eq_generic =
+            |tokens: &[u16], model: &BigramLzModel, encoded: &[u8], fallback_ev: &DecodeTable| {
+                let fast_tables = model.build_fast_u16_tables().unwrap();
+                let ev_table = model.ev_table.as_ref().unwrap_or(fallback_ev);
+                let mut generic = vec![0u16; tokens.len()];
+                let mut fast = vec![0u16; tokens.len()];
+                decode_block_v2_u16(encoded, tokens.len(), model, &mut generic).unwrap();
+                decode_block_v2_u16_fast(
+                    encoded,
+                    tokens.len(),
+                    ev_table,
+                    model.dist_table.as_ref(),
+                    &fast_tables,
+                    &mut fast,
+                )
+                .unwrap();
+                assert_eq!(generic, tokens);
+                assert_eq!(fast, generic);
+            };
+
+        let analyzed_zipf = analyze_block_u16(&zipf_tokens, &tok_to_rank, &bigram).unwrap();
+        let model_zipf = build_model_from_analyzed(
+            Dtype::U16,
+            vocab_size,
+            rank_to_tok.clone(),
+            bigram.clone(),
+            &analyzed_zipf,
+        );
+        let fallback_ev = model_zipf.ev_table.as_ref().unwrap();
+        let enc_zipf =
+            encode_analyzed_block(&analyzed_zipf, &model_zipf.ev_model, &model_zipf.dist_model)
+                .unwrap();
+        assert_fast_eq_generic(&zipf_tokens, &model_zipf, &enc_zipf, fallback_ev);
+
+        // 2. Overlapping LZ (dist=2 and dist=1 run-length)
+        let alt: Vec<u16> = (0..4096).map(|i| if i % 2 == 0 { 7 } else { 9 }).collect();
+        let analyzed_alt = analyze_block_u16(&alt, &tok_to_rank, &bigram).unwrap();
+        let model_alt = build_model_from_analyzed(
+            Dtype::U16,
+            vocab_size,
+            rank_to_tok.clone(),
+            bigram.clone(),
+            &analyzed_alt,
+        );
+        let enc_alt =
+            encode_analyzed_block(&analyzed_alt, &model_alt.ev_model, &model_alt.dist_model)
+                .unwrap();
+        assert_fast_eq_generic(&alt, &model_alt, &enc_alt, fallback_ev);
+
+        let constant = vec![42u16; 4096];
+        let analyzed_const = analyze_block_u16(&constant, &tok_to_rank, &bigram).unwrap();
+        let model_const = build_model_from_analyzed(
+            Dtype::U16,
+            vocab_size,
+            rank_to_tok.clone(),
+            bigram.clone(),
+            &analyzed_const,
+        );
+        let enc_const = encode_analyzed_block(
+            &analyzed_const,
+            &model_const.ev_model,
+            &model_const.dist_model,
+        )
+        .unwrap();
+        assert_fast_eq_generic(&constant, &model_const, &enc_const, fallback_ev);
+
+        // 3. Edge-length blocks (0, 1, 2, 3, 5, 17, 4095, 4096)
+        for &len in &[0usize, 1, 2, 3, 5, 17, 4095, 4096] {
+            let edge: Vec<u16> = (0..len)
+                .map(|i| match i % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2,
+                    _ => (1200 + (i % 800)) as u16,
+                })
+                .collect();
+            let analyzed = analyze_block_u16(&edge, &tok_to_rank, &bigram).unwrap();
+            let model = build_model_from_analyzed(
+                Dtype::U16,
+                vocab_size,
+                rank_to_tok.clone(),
+                bigram.clone(),
+                &analyzed,
+            );
+            let encoded =
+                encode_analyzed_block(&analyzed, &model.ev_model, &model.dist_model).unwrap();
+            assert_fast_eq_generic(&edge, &model, &encoded, fallback_ev);
+        }
+
+        // 4. Corrupt payload equivalence (truncated, extra trailing byte, wrong out len)
+        let fast_tables = model_zipf.build_fast_u16_tables().unwrap();
+        let ev_table = model_zipf.ev_table.as_ref().unwrap();
+        let mut out = vec![0u16; zipf_tokens.len()];
+        assert!(matches!(
+            decode_block_v2_u16_fast(
+                &enc_zipf[..enc_zipf.len() - 1],
+                zipf_tokens.len(),
+                ev_table,
+                model_zipf.dist_table.as_ref(),
+                &fast_tables,
+                &mut out,
+            ),
+            Err(TokzipError::CorruptBlock(_))
+        ));
+        let mut bad_extra = enc_zipf;
+        bad_extra.push(0);
+        assert!(matches!(
+            decode_block_v2_u16_fast(
+                &bad_extra,
+                zipf_tokens.len(),
+                ev_table,
+                model_zipf.dist_table.as_ref(),
+                &fast_tables,
+                &mut out,
+            ),
             Err(TokzipError::CorruptBlock(_))
         ));
     }

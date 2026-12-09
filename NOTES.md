@@ -133,3 +133,27 @@ Periodic log of decisions, benchmarks, dead ends, and milestones for `tokzip`.
   - **Size & encode speed:** `tokzip_v2` compresses real FineWeb tokens to `39.30 MB` (`58.57%` raw, `9.37 bits/tok`) at 4K blocks and `38.94 MB` (`58.03%` raw, `9.29 bits/tok`) at 16K blocks — beating non-seekable `zstd_whole_l19` (`40.45 MB`, `60.28%`, `9.64 bits/tok`) by `1.15 MB` (`-0.27 bits/tok`) at 4K and `1.51 MB` (`-0.35 bits/tok`) at 16K, and beating `tokzip_v1` (`48.36 MB`) by `9.06 MB` (`-2.16 bits/tok`) while encoding ~20x faster than `zstd_whole_l19` (`0.84s` vs `16.67s`).
   - **Memory & seekability:** `tokzip_v2` achieves the lowest streaming memory of all codecs (`42.5 MB` RSS Δ, `80.0 MB` Peak RSS vs `132.9 MB` for `zstd_whole_l19`) while preserving O(1) random-access block seeks (`0.0627 ms` p50, `0.0872 ms` p99 at 4K blocks).
   - **1T decode gap (honest assessment):** `tokzip_v2` decodes at `254.8 MB/s` 1T (`269.5 MB/s` at 16K) — below the `>= 500 MB/s` single-thread gate (whereas `tokzip_v1` hits `589.1 MB/s` 1T). Multi-threaded decode remains fast (`1320.8 MB/s` pooled MT and `864.4 MB/s` Rayon `read_all()` at 4K; `2072.5 MB/s` pooled MT at 16K), making `tokzip_v2` well-suited for `DataLoader` training pipelines while leaving single-core Stage-2 bigram/LZ decode optimization as clear follow-up work if `>= 500 MB/s` 1T is required for `v2`.
+
+## 2026-12-10 — Task 5: Stage 2 Decode Perf Pass (`FastV2U16Tables`, Register `prev`, 64-bit `BitReader`)
+
+- **Changes (zero wire-format change, zero `unsafe`, Rust 1.80 MSRV):**
+  - Added pre-validated immutable `FastV2U16Tables` (`rank_to_tok_u16`, `entries_u16`, `packed_rows` packing `(start << 7) | len`, cutting hot `u16` tables from ~1.63 MB to ~890 KB) built once in `TzpReader::open` via `BigramLzModel::build_fast_u16_tables()`.
+  - Added `decode_block_v2_u16_fast` / `decode_stage2_u16_fast` keeping `prev` in a local register, binary-splitting the hot event dispatch on `ev >= BASE_LIT` (at most 2 branches per event), and eliminating per-token `vocab_size` / `u16::try_from` checks.
+  - Upgraded `BitReader::read_bits` (`#[inline(always)]`) to 64-bit little-endian word refills (`u64::from_le_bytes`, branchless `pos += (63 - bits) >> 3`, `bits |= 56`) when `pos + 8 <= data.len()`.
+  - Dropped `tok_to_rank` after Stage 1 and switched Stage 2 encode to `analyzed_blocks.into_par_iter()` in `writer.rs`.
+- **Before / After (`tokzip_v2` on `/tmp/fineweb_real_64mib.bin`, `33,554,432` tokens, `cpus=12`):**
+
+| Config | Metric | Before | After | Change |
+| --- | --- | ---: | ---: | ---: |
+| `block_tokens = 4096` | 1T Dec (MB/s) | 254.8 | 271.1 | +6.4% |
+| `block_tokens = 4096` | MT Dec (MB/s, pooled) | 1320.8 | 1374.6 | +4.1% |
+| `block_tokens = 4096` | `read_all()` (MB/s, Rayon) | 864.4 | 885.9 | +2.5% |
+| `block_tokens = 4096` | Seek p50 / p99 (ms) | 0.0627 / 0.0872 | 0.0584 / 0.0768 | -6.9% / -11.9% |
+| `block_tokens = 4096` | RSS Δ / Peak RSS (MB) | 42.5 / 80.0 | 41.3 / 78.9 | -1.2 / -1.1 MB |
+| `block_tokens = 16384` | 1T Dec (MB/s) | 269.5 | 281.1 | +4.3% |
+| `block_tokens = 16384` | MT Dec (MB/s, pooled) | 2072.5 | 2225.1 | +7.4% |
+| `block_tokens = 16384` | `read_all()` (MB/s, Rayon) | 868.8 | 904.9 | +4.2% |
+| `block_tokens = 16384` | Seek p50 / p99 (ms) | 0.2381 / 0.3844 | 0.2279 / 0.2762 | -4.3% / -28.1% |
+| `block_tokens = 16384` | RSS Δ / Peak RSS (MB) | 42.1 / 79.6 | 41.0 / 78.5 | -1.1 / -1.1 MB |
+
+- **Remaining bottleneck:** Even after eliminating Stage 2 table/branch overhead, `tokzip_v2` 1T decode (`271.1–281.1 MB/s`) remains bounded by Stage 1 running two 4-lane rANS passes (`events` + `dist_codes`) plus per-block Python buffer handoff, confirming `tokzip_v2` is best paired with multi-threaded `DataLoader` / `read_all()` (`885.9–2225.1 MB/s`) while `tokzip_v1` covers `>= 500 MB/s` 1T workloads.
