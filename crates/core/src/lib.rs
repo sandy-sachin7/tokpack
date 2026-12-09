@@ -1,9 +1,11 @@
 pub mod format;
+pub mod model;
 
 pub use format::{
     BlockIndex, CodecId, Dtype, Header, FORMAT_VERSION, HEADER_SIZE, MAGIC, MAX_PROB_BITS,
     MIN_PROB_BITS,
 };
+pub use model::FreqModel;
 
 use thiserror::Error;
 
