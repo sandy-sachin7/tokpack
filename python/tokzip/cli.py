@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 from collections.abc import Sequence
 
 from . import TzpShard, encode_bin
@@ -67,9 +68,29 @@ def _cmd_encode(args: argparse.Namespace) -> int:
 
 def _cmd_decode(args: argparse.Namespace) -> int:
     shard = TzpShard(args.src_tzp)
-    arr = shard.read_all()
-    with open(args.dst_bin, "wb") as f:
-        f.write(memoryview(arr).cast("B"))
+    dst_path = os.fspath(args.dst_bin)
+    dst_dir = os.path.dirname(os.path.abspath(dst_path)) or "."
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dst_dir,
+            prefix=".tokzip_decode_",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            for block_idx in range(shard.num_blocks):
+                block = shard.read_block(block_idx)
+                f.write(memoryview(block).cast("B"))
+        os.replace(tmp_path, dst_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     print(f"decoded {shard.total_tokens} {shard.dtype} tokens -> {args.dst_bin}")
     return 0
 

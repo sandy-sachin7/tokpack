@@ -10,6 +10,19 @@ import numpy as np
 from . import _tokzip
 
 DtypeName = Literal["uint16", "uint32"]
+_U32_LIMIT = 1 << 32
+
+
+def _validate_u32_param(name: str, value: int, *, min_value: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {type(value).__name__}")
+    if value < min_value or value >= _U32_LIMIT:
+        raise ValueError(f"{name} must be in [{min_value}, 2**32), got {value}")
+
+
+def _validate_encode_params(vocab_size: int, block_tokens: int) -> None:
+    _validate_u32_param("vocab_size", vocab_size, min_value=0)
+    _validate_u32_param("block_tokens", block_tokens, min_value=1)
 
 
 def encode_bin(
@@ -20,10 +33,7 @@ def encode_bin(
     block_tokens: int = 4096,
 ) -> dict[str, Any]:
     """Encode a raw little-endian token ``.bin`` file into a ``.tzp`` shard."""
-    if vocab_size < 0:
-        raise ValueError(f"vocab_size must be >= 0, got {vocab_size}")
-    if block_tokens <= 0:
-        raise ValueError(f"block_tokens must be > 0, got {block_tokens}")
+    _validate_encode_params(vocab_size, block_tokens)
     return _tokzip.encode_bin(
         os.fspath(src_bin),
         os.fspath(dst_tzp),
@@ -44,10 +54,7 @@ def encode_array(
         raise ValueError(f"expected numpy.ndarray, got {type(arr).__name__}")
     if arr.ndim != 1:
         raise ValueError(f"expected 1-D array, got {arr.ndim}-D")
-    if vocab_size < 0:
-        raise ValueError(f"vocab_size must be >= 0, got {vocab_size}")
-    if block_tokens <= 0:
-        raise ValueError(f"block_tokens must be > 0, got {block_tokens}")
+    _validate_encode_params(vocab_size, block_tokens)
 
     if arr.dtype.kind == "u" and arr.dtype.itemsize == 2:
         dtype_name: DtypeName = "uint16"

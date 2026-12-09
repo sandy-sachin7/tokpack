@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -258,3 +259,145 @@ def test_encode_bin_and_validation(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         tokzip.encode_array(np.zeros(8, dtype=np.int64), str(tmp_path / "bad_dtype.tzp"), vocab_size=16)
+
+
+def test_unaligned_bin_and_param_overflow_raise_value_error(tmp_path: Path) -> None:
+    bin5 = tmp_path / "odd5.bin"
+    bin5.write_bytes(b"\x01\x02\x03\x04\x05")
+    with pytest.raises(ValueError):
+        tokzip.encode_bin(str(bin5), str(tmp_path / "odd5.tzp"), "uint16", vocab_size=65536)
+
+    bin6 = tmp_path / "odd6.bin"
+    bin6.write_bytes(b"\x01\x02\x03\x04\x05\x06")
+    with pytest.raises(ValueError):
+        tokzip.encode_bin(str(bin6), str(tmp_path / "odd6.tzp"), "uint32", vocab_size=131072)
+
+    arr = np.arange(16, dtype=np.uint16)
+    for bad_val in (-1, 1 << 32, True):
+        with pytest.raises(ValueError):
+            tokzip.encode_array(arr, str(tmp_path / "bad_v.tzp"), vocab_size=bad_val)
+        with pytest.raises(ValueError):
+            tokzip.encode_bin(str(bin5), str(tmp_path / "bad_bv.tzp"), "uint16", vocab_size=bad_val)
+    for bad_bt in (0, -1, 1 << 32, False):
+        with pytest.raises(ValueError):
+            tokzip.encode_array(arr, str(tmp_path / "bad_bt.tzp"), vocab_size=32, block_tokens=bad_bt)
+        with pytest.raises(ValueError):
+            tokzip.encode_bin(str(bin5), str(tmp_path / "bad_bbt.tzp"), "uint16", vocab_size=32, block_tokens=bad_bt)
+
+
+def test_encode_array_non_contiguous_and_big_endian(tmp_path: Path) -> None:
+    base16 = _sample_u16(4096, vocab_size=4096, seed=17)
+    strided = base16[::2]
+    assert not strided.flags.c_contiguous
+    tzp_strided = tmp_path / "strided.tzp"
+    tokzip.encode_array(strided, str(tzp_strided), vocab_size=4096, block_tokens=512)
+    np.testing.assert_array_equal(tokzip.TzpShard(str(tzp_strided)).read_all(), strided)
+
+    be16 = base16.astype(">u2")
+    tzp_be16 = tmp_path / "be16.tzp"
+    tokzip.encode_array(be16, str(tzp_be16), vocab_size=4096, block_tokens=512)
+    np.testing.assert_array_equal(tokzip.TzpShard(str(tzp_be16)).read_all(), base16)
+
+    base32 = _sample_u32(1024, vocab_size=131072, seed=23)
+    be32 = base32.astype(">u4")
+    tzp_be32 = tmp_path / "be32.tzp"
+    tokzip.encode_array(be32, str(tzp_be32), vocab_size=131072, block_tokens=512)
+    np.testing.assert_array_equal(tokzip.TzpShard(str(tzp_be32)).read_all(), base32)
+
+
+def test_pytorch_dataset_edge_cases(tmp_path: Path) -> None:
+    # Single path string or PathLike must raise TypeError instead of iterating chars
+    empty_tzp = tmp_path / "empty.tzp"
+    short_tzp = tmp_path / "short.tzp"
+    u32_tzp = tmp_path / "u32_ds.tzp"
+
+    tokzip.encode_array(np.empty(0, dtype=np.uint16), str(empty_tzp), vocab_size=1024, block_tokens=256)
+    tokzip.encode_array(_sample_u16(50, vocab_size=1024, seed=3), str(short_tzp), vocab_size=1024, block_tokens=256)
+    arr32 = _sample_u32(300, vocab_size=131072, seed=5)  # 2 samples of 128
+    tokzip.encode_array(arr32, str(u32_tzp), vocab_size=131072, block_tokens=128)
+
+    with pytest.raises(TypeError):
+        TzpDataset(str(u32_tzp), seq_len=128)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        TzpDataset(u32_tzp, seq_len=128)  # type: ignore[arg-type]
+
+    ds = TzpDataset([empty_tzp, short_tzp, u32_tzp], seq_len=128)
+    assert len(ds) == 2
+
+    t0 = ds[0]
+    t1 = ds[1]
+    assert t0.dtype == torch.int64 and t0.shape == (128,)
+    assert t1.dtype == torch.int64 and t1.shape == (128,)
+    np.testing.assert_array_equal(t0.numpy(), arr32[:128].astype(np.int64))
+    np.testing.assert_array_equal(t1.numpy(), arr32[128:256].astype(np.int64))
+    assert (t0 > 65535).any()
+
+    with pytest.raises(IndexError):
+        _ = ds[2]
+    with pytest.raises(IndexError):
+        _ = ds[-3]
+
+
+def test_cli_inspect_json_overflow_and_corrupt_decode(tmp_path: Path) -> None:
+    arr = _sample_u16(8_500, vocab_size=50257, seed=19)
+    src_bin = tmp_path / "cli_src.bin"
+    tzp_path = tmp_path / "cli_src.tzp"
+    src_bin.write_bytes(arr.astype("<u2").tobytes())
+
+    tokzip.encode_bin(str(src_bin), str(tzp_path), "uint16", vocab_size=50257, block_tokens=4096)
+
+    insp_json = subprocess.run(
+        [sys.executable, "-m", "tokzip.cli", "inspect", str(tzp_path), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert insp_json.returncode == 0, insp_json.stderr
+    parsed = json.loads(insp_json.stdout)
+    assert parsed["total_tokens"] == 8500
+    assert parsed["dtype"] == "uint16"
+    assert parsed["num_blocks"] == 3
+    assert parsed["vocab_size"] == 50257
+
+    # >= 2**32 CLI flags exit cleanly with code 1 and no traceback
+    bad_cli = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tokzip.cli",
+            "encode",
+            str(src_bin),
+            str(tmp_path / "nope.tzp"),
+            "--dtype",
+            "uint16",
+            "--vocab-size",
+            str(1 << 32),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_cli.returncode == 1
+    assert "Traceback" not in bad_cli.stderr
+
+    # Corrupt compressed block payload (block 2) so decode fails mid-stream and leaves no partial file
+    raw = bytearray(tzp_path.read_bytes())
+    footer_offset = int.from_bytes(raw[-8:], "little")
+    # Overwrite trailing bytes of block 2 payload to guarantee CorruptBlock
+    raw[footer_offset - 8 : footer_offset - 2] = b"\xff" * 6
+    corrupt_tzp = tmp_path / "corrupt_decode.tzp"
+    corrupt_tzp.write_bytes(raw)
+
+    out_dir = tmp_path / "decode_out"
+    out_dir.mkdir()
+    out_bin = out_dir / "partial.bin"
+    dec_bad = subprocess.run(
+        [sys.executable, "-m", "tokzip.cli", "decode", str(corrupt_tzp), str(out_bin)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dec_bad.returncode != 0
+    assert "Traceback" not in dec_bad.stderr
+    assert not out_bin.exists()
+    assert list(out_dir.iterdir()) == []

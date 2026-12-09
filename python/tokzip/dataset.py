@@ -24,6 +24,10 @@ class TzpDataset(Dataset[torch.Tensor]):
     ) -> None:
         if seq_len <= 0:
             raise ValueError(f"seq_len must be > 0, got {seq_len}")
+        if isinstance(shard_paths, (str, bytes, os.PathLike)):
+            raise TypeError(
+                "shard_paths must be a sequence of paths, not a single path"
+            )
         self.seq_len = seq_len
         self._shard_paths = [os.fspath(p) for p in shard_paths]
 
