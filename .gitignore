@@ -1,0 +1,28 @@
+# Rust
+/target/
+Cargo.lock
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+.venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# Datasets & benchmark outputs (large binaries)
+data/
+*.bin
+*.tzp
+*.zst
+*.lz4
+*.snappy
+*.parquet
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
