@@ -6,9 +6,13 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
+use crate::bigram_model::V2_EV_PROB_BITS;
 use crate::rans::{decode_block_u16_fast, decode_block_u32_fast, DecodeTable};
 use crate::writer::update_sha256_le;
-use crate::{BlockIndex, Dtype, FreqModel, Header, TokzipError, HEADER_SIZE};
+use crate::{
+    decode_block_v2_u16, decode_block_v2_u32, BigramLzModel, BlockIndex, CodecId, Dtype, FreqModel,
+    Header, TokzipError, HEADER_SIZE,
+};
 
 mod private {
     pub trait Sealed {}
@@ -24,6 +28,12 @@ trait ReaderToken: Copy + Default + Send + Sync + private::Sealed {
         table: &DecodeTable,
         out: &mut [Self],
     ) -> Result<(), TokzipError>;
+    fn decode_block_v2(
+        data: &[u8],
+        num_tokens: usize,
+        model: &BigramLzModel,
+        out: &mut [Self],
+    ) -> Result<(), TokzipError>;
     fn update_sha256(hasher: &mut Sha256, tokens: &[Self]);
 }
 
@@ -37,6 +47,15 @@ impl ReaderToken for u16 {
         out: &mut [Self],
     ) -> Result<(), TokzipError> {
         decode_block_u16_fast(data, num_tokens, table, out)
+    }
+
+    fn decode_block_v2(
+        data: &[u8],
+        num_tokens: usize,
+        model: &BigramLzModel,
+        out: &mut [Self],
+    ) -> Result<(), TokzipError> {
+        decode_block_v2_u16(data, num_tokens, model, out)
     }
 
     fn update_sha256(hasher: &mut Sha256, tokens: &[Self]) {
@@ -56,16 +75,31 @@ impl ReaderToken for u32 {
         decode_block_u32_fast(data, num_tokens, table, out)
     }
 
+    fn decode_block_v2(
+        data: &[u8],
+        num_tokens: usize,
+        model: &BigramLzModel,
+        out: &mut [Self],
+    ) -> Result<(), TokzipError> {
+        decode_block_v2_u32(data, num_tokens, model, out)
+    }
+
     fn update_sha256(hasher: &mut Sha256, tokens: &[Self]) {
         update_sha256_le(hasher, tokens, u32::to_le_bytes);
     }
 }
 
-/// Memory-mapped random-access reader for `.tzp` v1 container files.
+enum ReaderModel {
+    Empty,
+    RansOrder0(DecodeTable),
+    BigramLz(Box<BigramLzModel>),
+}
+
+/// Memory-mapped random-access reader for `.tzp` container files.
 pub struct TzpReader {
     mmap: Mmap,
     header: Header,
-    decode_table: Option<DecodeTable>,
+    model: ReaderModel,
     index: BlockIndex,
     payload_start: usize,
 }
@@ -108,16 +142,43 @@ impl TzpReader {
         let footer_offset = footer_offset_u64 as usize;
 
         let mut model_cursor = Cursor::new(&mmap[HEADER_SIZE..footer_offset]);
-        let model = FreqModel::read_from(&mut model_cursor, header.vocab_size, header.prob_bits)?;
-        if header.total_tokens > 0 && model.cdfs.last().copied() != Some(model.scale()) {
-            return Err(TokzipError::InvalidModel(
-                "non-empty shard cannot use empty frequency model".to_string(),
-            ));
-        }
-        let decode_table = if header.total_tokens > 0 {
-            Some(DecodeTable::from_model(&model)?)
-        } else {
-            None
+        let model = match header.codec {
+            CodecId::RansOrder0 => {
+                let freq_model =
+                    FreqModel::read_from(&mut model_cursor, header.vocab_size, header.prob_bits)?;
+                if header.total_tokens > 0
+                    && freq_model.cdfs.last().copied() != Some(freq_model.scale())
+                {
+                    return Err(TokzipError::InvalidModel(
+                        "non-empty shard cannot use empty frequency model".to_string(),
+                    ));
+                }
+                if header.total_tokens > 0 {
+                    ReaderModel::RansOrder0(DecodeTable::from_model(&freq_model)?)
+                } else {
+                    ReaderModel::Empty
+                }
+            }
+            CodecId::BigramLzRans => {
+                if header.prob_bits != V2_EV_PROB_BITS {
+                    return Err(TokzipError::CorruptHeader(format!(
+                        "BigramLzRans requires prob_bits={V2_EV_PROB_BITS}, got {}",
+                        header.prob_bits
+                    )));
+                }
+                let v2_model =
+                    BigramLzModel::read_from(&mut model_cursor, header.dtype, header.vocab_size)?;
+                if header.total_tokens > 0 && v2_model.ev_table.is_none() {
+                    return Err(TokzipError::InvalidModel(
+                        "non-empty shard cannot use empty event model".to_string(),
+                    ));
+                }
+                if header.total_tokens > 0 {
+                    ReaderModel::BigramLz(Box::new(v2_model))
+                } else {
+                    ReaderModel::Empty
+                }
+            }
         };
         let model_end = HEADER_SIZE + model_cursor.position() as usize;
         if model_end > footer_offset {
@@ -145,7 +206,7 @@ impl TzpReader {
         Ok(Self {
             mmap,
             header,
-            decode_table,
+            model,
             index,
             payload_start,
         })
@@ -231,10 +292,13 @@ impl TzpReader {
         &self.mmap[start..end]
     }
 
-    fn decode_table(&self) -> Result<&DecodeTable, TokzipError> {
-        self.decode_table.as_ref().ok_or_else(|| {
-            TokzipError::InvalidModel("missing decode table for non-empty shard".to_string())
-        })
+    fn ensure_nonempty_model(&self) -> Result<&ReaderModel, TokzipError> {
+        if matches!(self.model, ReaderModel::Empty) {
+            return Err(TokzipError::InvalidModel(
+                "missing decode model for non-empty shard".to_string(),
+            ));
+        }
+        Ok(&self.model)
     }
 
     fn read_block_inner<T: ReaderToken>(
@@ -250,11 +314,11 @@ impl TzpReader {
             });
         }
 
-        let table = self.decode_table()?;
+        let model = self.ensure_nonempty_model()?;
         let count = self.block_token_count(block_idx)?;
         let payload = self.block_payload(block_idx);
         out.resize(count, T::default());
-        if let Err(err) = decode_block_indexed::<T>(payload, count, table, out, block_idx as usize)
+        if let Err(err) = decode_block_indexed::<T>(payload, count, model, out, block_idx as usize)
         {
             out.clear();
             return Err(err);
@@ -287,7 +351,7 @@ impl TzpReader {
             return Ok(());
         }
 
-        let table = self.decode_table()?;
+        let model = self.ensure_nonempty_model()?;
         let bt = u64::from(self.header.block_tokens);
         let first_block = start / bt;
         let last_block = (end - 1) / bt;
@@ -299,7 +363,7 @@ impl TzpReader {
             let payload = self.block_payload(block_idx);
             block_buf.resize(count, T::default());
             if let Err(err) =
-                decode_block_indexed::<T>(payload, count, table, &mut block_buf, block_idx as usize)
+                decode_block_indexed::<T>(payload, count, model, &mut block_buf, block_idx as usize)
             {
                 out.clear();
                 return Err(err);
@@ -328,7 +392,7 @@ impl TzpReader {
             return Ok(Vec::new());
         }
 
-        let table = self.decode_table()?;
+        let model = self.ensure_nonempty_model()?;
         let total =
             usize::try_from(self.header.total_tokens).map_err(|_| TokzipError::OutOfBounds {
                 requested: self.header.total_tokens,
@@ -344,7 +408,7 @@ impl TzpReader {
             .enumerate()
             .try_for_each(|(idx, chunk)| {
                 let payload = self.block_payload(idx as u64);
-                decode_block_indexed::<T>(payload, chunk.len(), table, chunk, idx)
+                decode_block_indexed::<T>(payload, chunk.len(), model, chunk, idx)
             })?;
         Ok(out)
     }
@@ -353,7 +417,7 @@ impl TzpReader {
         let mut hasher = Sha256::new();
         let num_blocks = self.header.num_blocks;
         if num_blocks > 0 {
-            let table = self.decode_table()?;
+            let model = self.ensure_nonempty_model()?;
             // Decode in bounded parallel batches so large shards keep memory bounded (~16 MB) while
             // saturating Rayon workers and feeding SHA-256 sequentially in block order.
             let bytes_per_block =
@@ -374,7 +438,7 @@ impl TzpReader {
                         decode_block_indexed::<T>(
                             payload,
                             count,
-                            table,
+                            model,
                             &mut buf,
                             block_idx as usize,
                         )?;
@@ -400,11 +464,20 @@ impl TzpReader {
 fn decode_block_indexed<T: ReaderToken>(
     payload: &[u8],
     count: usize,
-    table: &DecodeTable,
+    model: &ReaderModel,
     out: &mut [T],
     block_idx: usize,
 ) -> Result<(), TokzipError> {
-    T::decode_block(payload, count, table, out).map_err(|err| match err {
+    let res = match model {
+        ReaderModel::Empty => {
+            return Err(TokzipError::InvalidModel(
+                "missing decode model for non-empty shard".to_string(),
+            ));
+        }
+        ReaderModel::RansOrder0(table) => T::decode_block(payload, count, table, out),
+        ReaderModel::BigramLz(v2_model) => T::decode_block_v2(payload, count, v2_model, out),
+    };
+    res.map_err(|err| match err {
         TokzipError::CorruptBlock(_) => TokzipError::CorruptBlock(block_idx),
         other => other,
     })
@@ -881,5 +954,319 @@ mod tests {
         fs::write(tmp.path(), &buf).unwrap();
         let err = TzpReader::open(tmp.path()).err().unwrap();
         assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+    }
+
+    fn text_like_u16_tokens(len: usize) -> Vec<u16> {
+        let mut tokens = Vec::with_capacity(len);
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let phrase_a: [u16; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
+        let phrase_b: [u16; 6] = [5, 6, 7, 8, 9, 10];
+        let bigram_chain: [u16; 4] = [1, 2, 3, 4];
+
+        while tokens.len() < len {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let sel = (rng >> 32) % 100;
+            if sel < 35 {
+                let take = phrase_a.len().min(len - tokens.len());
+                tokens.extend_from_slice(&phrase_a[..take]);
+            } else if sel < 55 {
+                let take = phrase_b.len().min(len - tokens.len());
+                tokens.extend_from_slice(&phrase_b[..take]);
+            } else if sel < 80 {
+                let take = bigram_chain.len().min(len - tokens.len());
+                tokens.extend_from_slice(&bigram_chain[..take]);
+            } else {
+                let tok = ((rng >> 48) as u32 % 4096) as u16;
+                tokens.push(tok);
+            }
+        }
+        tokens
+    }
+
+    #[test]
+    fn test_v2_shard_roundtrip_u16_and_partial_block() {
+        let v1_tmp = TempFile::new("v1_coexist_u16");
+        let v2_tmp = TempFile::new("v2_partial_u16");
+        let tokens = text_like_u16_tokens(10_000);
+
+        let v1_header = crate::write_u16_file_with_codec(
+            v1_tmp.path(),
+            &tokens,
+            4096,
+            4096,
+            crate::CodecId::RansOrder0,
+        )
+        .expect("v1 write_u16_file_with_codec should succeed");
+        let v2_header = crate::write_u16_file_with_codec(
+            v2_tmp.path(),
+            &tokens,
+            4096,
+            4096,
+            crate::CodecId::BigramLzRans,
+        )
+        .expect("v2 write_u16_file_with_codec should succeed");
+
+        assert_eq!(v1_header.codec, crate::CodecId::RansOrder0);
+        assert_eq!(v1_header.prob_bits, crate::DEFAULT_PROB_BITS);
+        assert_eq!(v2_header.codec, crate::CodecId::BigramLzRans);
+        assert_eq!(v2_header.prob_bits, crate::bigram_model::V2_EV_PROB_BITS);
+        assert_eq!(v2_header.dtype, Dtype::U16);
+        assert_eq!(v2_header.total_tokens, 10_000);
+        assert_eq!(v2_header.num_blocks, 3);
+        assert_eq!(v2_header.block_tokens, 4096);
+        assert_eq!(v2_header.sha256, v1_header.sha256);
+
+        let v1_reader = TzpReader::open(v1_tmp.path()).expect("v1 open should succeed");
+        let v2_reader = TzpReader::open(v2_tmp.path()).expect("v2 open should succeed");
+        assert_eq!(v1_reader.header(), &v1_header);
+        assert_eq!(v2_reader.header(), &v2_header);
+
+        v1_reader.verify_sha256().expect("v1 verify should succeed");
+        v2_reader.verify_sha256().expect("v2 verify should succeed");
+
+        let mut blk2 = Vec::new();
+        v2_reader.read_block_u16(2, &mut blk2).unwrap();
+        assert_eq!(blk2, tokens[8192..10_000]);
+
+        let mut range = Vec::new();
+        v2_reader.read_range_u16(4090, 30, &mut range).unwrap();
+        assert_eq!(range, tokens[4090..4120]);
+
+        let mut empty_range = vec![99u16];
+        v2_reader
+            .read_range_u16(10_000, 0, &mut empty_range)
+            .unwrap();
+        assert!(empty_range.is_empty());
+
+        assert_eq!(v1_reader.read_all_u16().unwrap(), tokens);
+        assert_eq!(v2_reader.read_all_u16().unwrap(), tokens);
+
+        let v2_size = fs::metadata(v2_tmp.path()).unwrap().len();
+        let v1_size = fs::metadata(v1_tmp.path()).unwrap().len();
+        assert!(
+            v2_size < v1_size,
+            "expected v2 shard ({v2_size} B) < v1 shard ({v1_size} B)"
+        );
+    }
+
+    #[test]
+    fn test_v2_shard_roundtrip_u32() {
+        let tmp = TempFile::new("v2_u32");
+        let vocab_size = 128_256u32;
+        let mut tokens = Vec::with_capacity(9_500);
+        for i in 0..9_500u32 {
+            let tok = match i % 10 {
+                0..=3 => i % 16,
+                4..=6 => 100 + (i % 400),
+                7..=8 => 50_000 + (i % 2000),
+                _ => 120_000 + (i % 8_001),
+            };
+            tokens.push(tok);
+        }
+
+        let header = crate::write_u32_file_with_codec(
+            tmp.path(),
+            &tokens,
+            vocab_size,
+            4096,
+            crate::CodecId::BigramLzRans,
+        )
+        .expect("v2 write_u32_file_with_codec should succeed");
+        assert_eq!(header.dtype, Dtype::U32);
+        assert_eq!(header.codec, crate::CodecId::BigramLzRans);
+        assert_eq!(header.prob_bits, crate::bigram_model::V2_EV_PROB_BITS);
+        assert_eq!(header.total_tokens, 9_500);
+        assert_eq!(header.num_blocks, 3);
+
+        let reader = TzpReader::open(tmp.path()).expect("open v2 u32 should succeed");
+        reader
+            .verify_sha256()
+            .expect("v2 u32 verify should succeed");
+
+        let mut blk = Vec::new();
+        reader.read_block_u32(2, &mut blk).unwrap();
+        assert_eq!(blk, tokens[8192..9500]);
+
+        let mut range = Vec::new();
+        reader.read_range_u32(4000, 300, &mut range).unwrap();
+        assert_eq!(range, tokens[4000..4300]);
+
+        assert_eq!(reader.read_all_u32().unwrap(), tokens);
+    }
+
+    #[test]
+    fn test_v2_empty_shard_and_tampered_sha256() {
+        let empty_tmp = TempFile::new("v2_empty");
+        let empty_header = crate::write_u16_file_with_codec(
+            empty_tmp.path(),
+            &[],
+            0,
+            4096,
+            crate::CodecId::BigramLzRans,
+        )
+        .expect("v2 empty shard write should succeed");
+        assert_eq!(empty_header.codec, crate::CodecId::BigramLzRans);
+        assert_eq!(empty_header.total_tokens, 0);
+        assert_eq!(empty_header.num_blocks, 0);
+
+        let empty_reader = TzpReader::open(empty_tmp.path()).expect("open v2 empty should succeed");
+        empty_reader
+            .verify_sha256()
+            .expect("v2 empty verify should succeed");
+        assert!(empty_reader.read_all_u16().unwrap().is_empty());
+        let mut range = vec![1u16];
+        empty_reader.read_range_u16(0, 0, &mut range).unwrap();
+        assert!(range.is_empty());
+
+        let tmp = TempFile::new("v2_tampered");
+        let tokens = text_like_u16_tokens(5_000);
+        crate::write_u16_file_with_codec(
+            tmp.path(),
+            &tokens,
+            4096,
+            4096,
+            crate::CodecId::BigramLzRans,
+        )
+        .unwrap();
+
+        let orig = fs::read(tmp.path()).unwrap();
+        let len = orig.len();
+        let footer_offset = u64::from_le_bytes(orig[len - 8..len].try_into().unwrap()) as usize;
+
+        // Tamper block 1 payload byte -> verify must fail with ChecksumMismatch or CorruptBlock(1)
+        let mut bad_payload = orig.clone();
+        bad_payload[footer_offset - 1] ^= 0xFF;
+        fs::write(tmp.path(), &bad_payload).unwrap();
+        let reader_bad_payload = TzpReader::open(tmp.path()).unwrap();
+        let mut blk0 = Vec::new();
+        reader_bad_payload.read_block_u16(0, &mut blk0).unwrap();
+        assert_eq!(blk0, tokens[..4096]);
+        let err = reader_bad_payload.verify_sha256().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TokzipError::ChecksumMismatch | TokzipError::CorruptBlock(1)
+            ),
+            "expected ChecksumMismatch or CorruptBlock(1), got {err:?}"
+        );
+
+        // Tamper header sha256 -> verify must fail with ChecksumMismatch
+        let mut bad_sha = orig;
+        bad_sha[33] ^= 0x01;
+        fs::write(tmp.path(), &bad_sha).unwrap();
+        let reader_bad_sha = TzpReader::open(tmp.path()).unwrap();
+        assert!(matches!(
+            reader_bad_sha.verify_sha256().unwrap_err(),
+            TokzipError::ChecksumMismatch
+        ));
+    }
+
+    #[test]
+    fn test_v2_validation_and_corrupt_header_rejection() {
+        let bad_tmp = TempFile::new("v2_bad_inputs");
+        assert!(matches!(
+            crate::write_u16_file_with_codec(
+                bad_tmp.path(),
+                &[1, 2],
+                10,
+                0,
+                crate::CodecId::BigramLzRans
+            )
+            .unwrap_err(),
+            TokzipError::CorruptHeader(_)
+        ));
+        assert!(matches!(
+            crate::write_u16_file_with_codec(
+                bad_tmp.path(),
+                &[1, 2],
+                65_537,
+                16,
+                crate::CodecId::BigramLzRans
+            )
+            .unwrap_err(),
+            TokzipError::CorruptHeader(_)
+        ));
+        assert!(matches!(
+            crate::write_u16_file_with_codec(
+                bad_tmp.path(),
+                &[10],
+                10,
+                16,
+                crate::CodecId::BigramLzRans
+            )
+            .unwrap_err(),
+            TokzipError::InvalidModel(_)
+        ));
+        assert!(
+            !bad_tmp.path().exists(),
+            "failed v2 writes should not create file"
+        );
+
+        let tmp = TempFile::new("v2_bad_prob_bits");
+        let tokens = text_like_u16_tokens(512);
+        crate::write_u16_file_with_codec(
+            tmp.path(),
+            &tokens,
+            4096,
+            256,
+            crate::CodecId::BigramLzRans,
+        )
+        .unwrap();
+        let mut raw = fs::read(tmp.path()).unwrap();
+        // prob_bits is byte 8 in Header
+        raw[8] = crate::DEFAULT_PROB_BITS;
+        fs::write(tmp.path(), &raw).unwrap();
+        assert!(matches!(
+            TzpReader::open(tmp.path()).err().unwrap(),
+            TokzipError::CorruptHeader(_)
+        ));
+
+        // Non-empty v2 shard with empty BigramLzModel must fail with InvalidModel
+        let empty_v2_header = Header {
+            version: crate::FORMAT_VERSION,
+            dtype: Dtype::U16,
+            codec: crate::CodecId::BigramLzRans,
+            prob_bits: crate::bigram_model::V2_EV_PROB_BITS,
+            vocab_size: 16,
+            block_tokens: 4,
+            total_tokens: 4,
+            num_blocks: 1,
+            sha256: [0u8; 32],
+        };
+        let empty_ev = FreqModel::from_counts(
+            &vec![0u64; crate::bigram_model::EVENT_VOCAB_SIZE as usize],
+            crate::bigram_model::V2_EV_PROB_BITS,
+        )
+        .unwrap();
+        let empty_dist = FreqModel::from_counts(
+            &vec![0u64; crate::bigram_model::DIST_VOCAB_SIZE as usize],
+            crate::bigram_model::V2_DIST_PROB_BITS,
+        )
+        .unwrap();
+        let empty_bg = crate::BigramTable {
+            entries: Vec::new(),
+            row_start: vec![0u32; 16],
+            row_len: vec![0u8; 16],
+        };
+        let empty_v2_model =
+            crate::BigramLzModel::new(Dtype::U16, 16, Vec::new(), empty_bg, empty_ev, empty_dist)
+                .unwrap();
+        let mut buf = Vec::new();
+        empty_v2_header.write_to(&mut buf).unwrap();
+        empty_v2_model.write_to(&mut buf).unwrap();
+        let footer_offset = buf.len() as u64;
+        BlockIndex {
+            offsets: vec![0, 0],
+        }
+        .write_to(&mut buf)
+        .unwrap();
+        buf.extend_from_slice(&footer_offset.to_le_bytes());
+        fs::write(tmp.path(), &buf).unwrap();
+        assert!(matches!(
+            TzpReader::open(tmp.path()).err().unwrap(),
+            TokzipError::InvalidModel(_)
+        ));
     }
 }

@@ -41,8 +41,9 @@ def test_encode_and_random_read_u16(tmp_path: Path) -> None:
     assert shard.num_blocks == 3
     assert shard.block_tokens == 4096
     assert shard.dtype == "uint16"
+    assert shard.codec == "bigram_lz"
     assert shard.vocab_size == 50257
-    assert shard.prob_bits == 14
+    assert shard.prob_bits == 13
     assert len(shard.sha256) == 64
     assert shard.verify() is True
 
@@ -785,3 +786,108 @@ else:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
+
+
+def test_codec_bigram_lz_roundtrip_u16_u32_and_cli(tmp_path: Path) -> None:
+    # Build repetitive text-like u16 and u32 token streams
+    rng = np.random.default_rng(123)
+    phrase = np.array([10, 20, 30, 40, 50, 60, 70, 80], dtype=np.uint16)
+    chunks_u16 = []
+    for _ in range(1250):
+        if rng.random() < 0.65:
+            chunks_u16.append(phrase)
+        else:
+            chunks_u16.append(rng.integers(0, 4096, size=8, dtype=np.uint16))
+    arr_u16 = np.concatenate(chunks_u16)[:10_000]
+
+    arr_u32 = _sample_u32(9_500, vocab_size=131_072, seed=456)
+
+    # 1. Both codecs via encode_array + TzpShard.codec + TzpDataset
+    for codec_name, expected_prob_bits in (("bigram_lz", 13), ("rans_order0", 14)):
+        tzp_u16 = tmp_path / f"u16_{codec_name}.tzp"
+        meta16 = tokzip.encode_array(
+            arr_u16, str(tzp_u16), vocab_size=4096, block_tokens=4096, codec=codec_name
+        )
+        assert meta16["codec"] == codec_name
+        assert meta16["prob_bits"] == expected_prob_bits
+
+        shard16 = tokzip.TzpShard(str(tzp_u16))
+        assert shard16.codec == codec_name
+        assert shard16.prob_bits == expected_prob_bits
+        assert shard16.verify() is True
+        np.testing.assert_array_equal(shard16.read_all(), arr_u16)
+        np.testing.assert_array_equal(shard16.read_range(4090, 20), arr_u16[4090:4110])
+
+        tzp_u32 = tmp_path / f"u32_{codec_name}.tzp"
+        meta32 = tokzip.encode_array(
+            arr_u32, str(tzp_u32), vocab_size=131_072, block_tokens=4096, codec=codec_name
+        )
+        assert meta32["codec"] == codec_name
+        shard32 = tokzip.TzpShard(str(tzp_u32))
+        assert shard32.codec == codec_name
+        assert shard32.verify() is True
+        np.testing.assert_array_equal(shard32.read_all(), arr_u32)
+
+    # Mixed v1 + v2 shards in one TzpDataset
+    ds = TzpDataset(
+        [str(tmp_path / "u16_rans_order0.tzp"), str(tmp_path / "u16_bigram_lz.tzp")],
+        seq_len=128,
+    )
+    assert len(ds) == 2 * (10_000 // 128)
+    np.testing.assert_array_equal(ds[0].numpy(), arr_u16[:128].astype(np.int64))
+    np.testing.assert_array_equal(
+        ds[10_000 // 128].numpy(), arr_u16[:128].astype(np.int64)
+    )
+
+    # 2. Invalid codec raises ValueError
+    with pytest.raises(ValueError, match="codec"):
+        tokzip.encode_array(arr_u16, str(tmp_path / "bad.tzp"), vocab_size=4096, codec="nope")  # type: ignore[arg-type]
+
+    src_bin = tmp_path / "cli_v2.bin"
+    src_bin.write_bytes(arr_u16.astype("<u2").tobytes())
+    with pytest.raises(ValueError, match="codec"):
+        tokzip.encode_bin(
+            str(src_bin), str(tmp_path / "bad_bin.tzp"), "uint16", vocab_size=4096, codec="nope"  # type: ignore[arg-type]
+        )
+
+    # 3. CLI --codec bigram_lz / rans_order0 + default + inspect
+    for cli_codec in (None, "bigram_lz", "rans_order0"):
+        out_tzp = tmp_path / f"cli_{cli_codec or 'default'}.tzp"
+        cmd = [
+            sys.executable,
+            "-m",
+            "tokzip.cli",
+            "encode",
+            str(src_bin),
+            str(out_tzp),
+            "--dtype",
+            "uint16",
+            "--vocab-size",
+            "4096",
+            "--block-tokens",
+            "4096",
+        ]
+        if cli_codec is not None:
+            cmd.extend(["--codec", cli_codec])
+        enc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        assert enc.returncode == 0, enc.stderr
+
+        expected_codec = cli_codec or "bigram_lz"
+        insp = subprocess.run(
+            [sys.executable, "-m", "tokzip.cli", "inspect", str(out_tzp), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert insp.returncode == 0, insp.stderr
+        parsed = json.loads(insp.stdout)
+        assert parsed["codec"] == expected_codec
+
+        insp_human = subprocess.run(
+            [sys.executable, "-m", "tokzip.cli", "inspect", str(out_tzp)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert insp_human.returncode == 0, insp_human.stderr
+        assert f"codec: {expected_codec}" in insp_human.stdout

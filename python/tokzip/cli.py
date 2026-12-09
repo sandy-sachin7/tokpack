@@ -36,6 +36,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=4096,
         help="Tokens per compressed block (default: 4096)",
     )
+    enc.add_argument(
+        "--codec",
+        choices=("bigram_lz", "rans_order0"),
+        default="bigram_lz",
+        help="Compression codec (default: bigram_lz)",
+    )
 
     dec = sub.add_parser("decode", help="Decode a .tzp file back to raw little-endian .bin")
     dec.add_argument("src_tzp", help="Input .tzp file path")
@@ -58,6 +64,7 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         args.dtype,
         vocab_size=args.vocab_size,
         block_tokens=args.block_tokens,
+        codec=args.codec,
     )
     print(
         f"encoded {meta['total_tokens']} {meta['dtype']} tokens "
@@ -110,6 +117,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     info = {
         "path": shard.path,
         "dtype": shard.dtype,
+        "codec": shard.codec,
         "vocab_size": shard.vocab_size,
         "block_tokens": shard.block_tokens,
         "total_tokens": shard.total_tokens,

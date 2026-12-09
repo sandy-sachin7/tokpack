@@ -14,7 +14,15 @@ if TYPE_CHECKING:
     from .dataset import TzpDataset as TzpDataset
 
 DtypeName = Literal["uint16", "uint32"]
+CodecName = Literal["bigram_lz", "rans_order0"]
 _U32_LIMIT = 1 << 32
+
+
+def _validate_codec(codec: str) -> None:
+    if codec not in ("bigram_lz", "rans_order0"):
+        raise ValueError(
+            f"unsupported codec {codec!r}; expected 'bigram_lz' or 'rans_order0'"
+        )
 
 
 def _validate_u32_param(name: str, value: int, *, min_value: int) -> None:
@@ -35,15 +43,18 @@ def encode_bin(
     dtype: DtypeName,
     vocab_size: int,
     block_tokens: int = 4096,
+    codec: CodecName = "bigram_lz",
 ) -> dict[str, Any]:
     """Encode a raw little-endian token ``.bin`` file into a ``.tzp`` shard."""
     _validate_encode_params(vocab_size, block_tokens)
+    _validate_codec(codec)
     return _tokzip.encode_bin(
         os.fspath(src_bin),
         os.fspath(dst_tzp),
         dtype,
         vocab_size,
         block_tokens,
+        codec,
     )
 
 
@@ -52,6 +63,7 @@ def encode_array(
     dst_tzp: str | os.PathLike[str],
     vocab_size: int,
     block_tokens: int = 4096,
+    codec: CodecName = "bigram_lz",
 ) -> dict[str, Any]:
     """Encode a 1-D ``uint16`` or ``uint32`` NumPy array into a ``.tzp`` shard."""
     if not isinstance(arr, np.ndarray):
@@ -59,6 +71,7 @@ def encode_array(
     if arr.ndim != 1:
         raise ValueError(f"expected 1-D array, got {arr.ndim}-D")
     _validate_encode_params(vocab_size, block_tokens)
+    _validate_codec(codec)
 
     if arr.dtype.kind == "u" and arr.dtype.itemsize == 2:
         dtype_name: DtypeName = "uint16"
@@ -77,6 +90,7 @@ def encode_array(
         dtype_name,
         vocab_size,
         block_tokens,
+        codec,
     )
 
 
@@ -109,6 +123,10 @@ class TzpShard:
     @property
     def dtype(self) -> str:
         return self._reader.dtype
+
+    @property
+    def codec(self) -> str:
+        return self._reader.codec
 
     @property
     def vocab_size(self) -> int:

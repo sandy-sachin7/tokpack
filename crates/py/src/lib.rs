@@ -7,7 +7,10 @@ use pyo3::buffer::{PyBuffer, ReadOnlyCell};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyDict};
-use tokzip_core::{write_u16_file, write_u32_file, Dtype, Header, TokzipError, TzpReader};
+use tokzip_core::{
+    write_u16_file_with_codec, write_u32_file_with_codec, CodecId, Dtype, Header, TokzipError,
+    TzpReader,
+};
 
 trait TokenElem: Copy + Default + Sized {
     const BYTES: usize;
@@ -18,6 +21,7 @@ trait TokenElem: Copy + Default + Sized {
         tokens: &[Self],
         vocab_size: u32,
         block_tokens: u32,
+        codec: CodecId,
     ) -> Result<Header, TokzipError>;
     fn read_block(reader: &TzpReader, idx: u64, out: &mut Vec<Self>) -> Result<(), TokzipError>;
     fn read_range(
@@ -45,8 +49,9 @@ impl TokenElem for u16 {
         tokens: &[Self],
         vocab_size: u32,
         block_tokens: u32,
+        codec: CodecId,
     ) -> Result<Header, TokzipError> {
-        write_u16_file(path, tokens, vocab_size, block_tokens)
+        write_u16_file_with_codec(path, tokens, vocab_size, block_tokens, codec)
     }
 
     fn read_block(reader: &TzpReader, idx: u64, out: &mut Vec<Self>) -> Result<(), TokzipError> {
@@ -83,8 +88,9 @@ impl TokenElem for u32 {
         tokens: &[Self],
         vocab_size: u32,
         block_tokens: u32,
+        codec: CodecId,
     ) -> Result<Header, TokzipError> {
-        write_u32_file(path, tokens, vocab_size, block_tokens)
+        write_u32_file_with_codec(path, tokens, vocab_size, block_tokens, codec)
     }
 
     fn read_block(reader: &TzpReader, idx: u64, out: &mut Vec<Self>) -> Result<(), TokzipError> {
@@ -160,6 +166,23 @@ fn dtype_str(dtype: Dtype) -> &'static str {
     }
 }
 
+fn parse_codec(codec: &str) -> PyResult<CodecId> {
+    match codec {
+        "bigram_lz" => Ok(CodecId::BigramLzRans),
+        "rans_order0" => Ok(CodecId::RansOrder0),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported codec {other:?}; expected 'bigram_lz' or 'rans_order0'"
+        ))),
+    }
+}
+
+fn codec_str(codec: CodecId) -> &'static str {
+    match codec {
+        CodecId::RansOrder0 => "rans_order0",
+        CodecId::BigramLzRans => "bigram_lz",
+    }
+}
+
 fn hex_sha256(bytes: &[u8; 32]) -> String {
     let mut out = String::with_capacity(64);
     for b in bytes {
@@ -188,6 +211,7 @@ fn header_to_pydict(
     let dict = PyDict::new(py);
     dict.set_item("path", path)?;
     dict.set_item("dtype", dtype_str(header.dtype))?;
+    dict.set_item("codec", codec_str(header.codec))?;
     dict.set_item("vocab_size", header.vocab_size)?;
     dict.set_item("block_tokens", header.block_tokens)?;
     dict.set_item("total_tokens", header.total_tokens)?;
@@ -246,10 +270,11 @@ fn encode_bin_typed<T: TokenElem>(
     dst_tzp: &Path,
     vocab_size: u32,
     block_tokens: u32,
+    codec: CodecId,
 ) -> PyResult<(Header, u64)> {
     let tokens = read_bin_tokens::<T>(src_bin)?;
     let header =
-        T::write_file(dst_tzp, &tokens, vocab_size, block_tokens).map_err(map_tokzip_err)?;
+        T::write_file(dst_tzp, &tokens, vocab_size, block_tokens, codec).map_err(map_tokzip_err)?;
     let compressed_bytes = std::fs::metadata(dst_tzp)?.len();
     Ok((header, compressed_bytes))
 }
@@ -284,7 +309,7 @@ fn read_buffer_tokens<T: TokenElem>(py: Python<'_>, buf: &PyBuffer<u8>) -> PyRes
 }
 
 #[pyfunction]
-#[pyo3(signature = (src_bin, dst_tzp, dtype, vocab_size, block_tokens=4096))]
+#[pyo3(signature = (src_bin, dst_tzp, dtype, vocab_size, block_tokens=4096, codec="bigram_lz"))]
 fn encode_bin(
     py: Python<'_>,
     src_bin: &str,
@@ -292,21 +317,23 @@ fn encode_bin(
     dtype: &str,
     vocab_size: u32,
     block_tokens: u32,
+    codec: &str,
 ) -> PyResult<Py<PyDict>> {
     let parsed_dtype = parse_dtype(dtype)?;
+    let parsed_codec = parse_codec(codec)?;
     let (header, compressed_bytes) = py.allow_threads(|| {
         let src = Path::new(src_bin);
         let dst = Path::new(dst_tzp);
         match parsed_dtype {
-            Dtype::U16 => encode_bin_typed::<u16>(src, dst, vocab_size, block_tokens),
-            Dtype::U32 => encode_bin_typed::<u32>(src, dst, vocab_size, block_tokens),
+            Dtype::U16 => encode_bin_typed::<u16>(src, dst, vocab_size, block_tokens, parsed_codec),
+            Dtype::U32 => encode_bin_typed::<u32>(src, dst, vocab_size, block_tokens, parsed_codec),
         }
     })?;
     header_to_pydict(py, dst_tzp, &header, compressed_bytes)
 }
 
 #[pyfunction]
-#[pyo3(signature = (data, dst_tzp, dtype, vocab_size, block_tokens=4096))]
+#[pyo3(signature = (data, dst_tzp, dtype, vocab_size, block_tokens=4096, codec="bigram_lz"))]
 fn encode_bytes(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
@@ -314,8 +341,10 @@ fn encode_bytes(
     dtype: &str,
     vocab_size: u32,
     block_tokens: u32,
+    codec: &str,
 ) -> PyResult<Py<PyDict>> {
     let parsed_dtype = parse_dtype(dtype)?;
+    let parsed_codec = parse_codec(codec)?;
     let buf = PyBuffer::<u8>::get(data)?;
     if !buf.is_c_contiguous() {
         return Err(PyValueError::new_err("input buffer must be C-contiguous"));
@@ -327,7 +356,7 @@ fn encode_bytes(
             drop(buf);
             py.allow_threads(|| {
                 let dst = Path::new(dst_tzp);
-                let header = u16::write_file(dst, &tokens, vocab_size, block_tokens)?;
+                let header = u16::write_file(dst, &tokens, vocab_size, block_tokens, parsed_codec)?;
                 let compressed_bytes = std::fs::metadata(dst)?.len();
                 Ok::<_, TokzipError>((header, compressed_bytes))
             })
@@ -338,7 +367,7 @@ fn encode_bytes(
             drop(buf);
             py.allow_threads(|| {
                 let dst = Path::new(dst_tzp);
-                let header = u32::write_file(dst, &tokens, vocab_size, block_tokens)?;
+                let header = u32::write_file(dst, &tokens, vocab_size, block_tokens, parsed_codec)?;
                 let compressed_bytes = std::fs::metadata(dst)?.len();
                 Ok::<_, TokzipError>((header, compressed_bytes))
             })
@@ -421,6 +450,11 @@ impl PyTzpReader {
     #[getter]
     fn dtype(&self) -> &'static str {
         dtype_str(self.inner.header().dtype)
+    }
+
+    #[getter]
+    fn codec(&self) -> &'static str {
+        codec_str(self.inner.header().codec)
     }
 
     #[getter]
