@@ -49,8 +49,8 @@ const COMPACT_TIER_MIN_TOKENS: usize = 200_000;
 /// Minimum token count required to build the full bigram table tier.
 const FULL_TIER_MIN_TOKENS: usize = 2_000_000;
 
-/// Conservative upper bound on the rANS-compressed bigram entries payload size.
-const MAX_BG_RANS_LEN: usize = 20 + MAX_BIGRAM_ENTRIES * 8;
+/// Maximum number of token transitions scattered per wave to bound memory on huge shards.
+const WAVE_PAIRS: usize = 4_000_000;
 
 /// 64-bit little-endian shift-register bit writer for auxiliary extra bits.
 #[derive(Debug, Default)]
@@ -195,9 +195,9 @@ pub struct BigramTable {
     pub row_len: Vec<u8>,
 }
 
-struct ChunkPairs {
+struct ChunkRle {
     offsets: Vec<usize>,
-    buf: Vec<u32>,
+    entries: Vec<(u32, u64)>,
 }
 
 impl BigramTable {
@@ -364,108 +364,131 @@ fn build_bigram_table<T: BigramToken>(
     }
 
     let pair_count = tokens.len() - 1;
-    let num_chunks = rayon::current_num_threads().clamp(1, 16).min(pair_count);
-    let chunk_len = pair_count.div_ceil(num_chunks);
+    let mut slot_acc: Vec<Vec<(u32, u64)>> = vec![Vec::new(); num_selected];
+    let mut wave_start = 0usize;
 
-    let chunks: Vec<ChunkPairs> = (0..num_chunks)
-        .into_par_iter()
-        .map(|chunk_idx| -> Result<ChunkPairs, TokzipError> {
-            let start = chunk_idx * chunk_len;
-            let end = (start + chunk_len).min(pair_count);
-            if start >= end {
-                return Ok(ChunkPairs {
-                    offsets: vec![0usize; num_selected + 1],
-                    buf: Vec::new(),
-                });
-            }
+    while wave_start < pair_count {
+        let wave_end = (wave_start + WAVE_PAIRS).min(pair_count);
+        let wave_pairs = wave_end - wave_start;
+        let num_chunks = rayon::current_num_threads().clamp(1, 16).min(wave_pairs);
+        let chunk_len = wave_pairs.div_ceil(num_chunks);
 
-            let mut counts = vec![0u32; num_selected];
-            for i in start..end {
-                let prev = tokens[i].to_u32();
-                let next = tokens[i + 1].to_u32();
-                if prev >= vocab_size || next >= vocab_size {
-                    return Err(TokzipError::InvalidModel(format!(
-                        "token out of bounds for vocab_size {vocab_size}"
-                    )));
-                }
-                let slot = tok_to_slot[prev as usize];
-                if slot != u16::MAX {
-                    counts[slot as usize] += 1;
-                }
-            }
-
-            let mut offsets = Vec::with_capacity(num_selected + 1);
-            offsets.push(0);
-            let mut total = 0usize;
-            for &c in &counts {
-                total += c as usize;
-                offsets.push(total);
-            }
-
-            let mut buf = vec![0u32; total];
-            let mut cursors = offsets[..num_selected].to_vec();
-            for i in start..end {
-                let prev = tokens[i].to_u32();
-                let slot = tok_to_slot[prev as usize];
-                if slot != u16::MAX {
-                    let s = slot as usize;
-                    let idx = cursors[s];
-                    buf[idx] = tokens[i + 1].to_u32();
-                    cursors[s] = idx + 1;
-                }
-            }
-
-            Ok(ChunkPairs { offsets, buf })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let slot_rows: Vec<Vec<u32>> = (0..num_selected)
-        .into_par_iter()
-        .map_init(
-            || (Vec::<u32>::new(), Vec::<(u32, u32)>::new()),
-            |(scratch, freq_pairs), slot| {
-                let k = slot_k[slot] as usize;
-                let total_for_slot: usize = chunks
-                    .iter()
-                    .map(|ch| ch.offsets[slot + 1] - ch.offsets[slot])
-                    .sum();
-                if k == 0 || total_for_slot == 0 {
-                    return Vec::new();
+        let chunks: Vec<ChunkRle> = (0..num_chunks)
+            .into_par_iter()
+            .map(|chunk_idx| -> Result<ChunkRle, TokzipError> {
+                let start = wave_start + chunk_idx * chunk_len;
+                let end = (start + chunk_len).min(wave_end);
+                if start >= end {
+                    return Ok(ChunkRle {
+                        offsets: vec![0usize; num_selected + 1],
+                        entries: Vec::new(),
+                    });
                 }
 
-                scratch.clear();
-                scratch.reserve(total_for_slot);
-                for ch in &chunks {
-                    let s = ch.offsets[slot];
-                    let e = ch.offsets[slot + 1];
+                let mut counts = vec![0usize; num_selected];
+                for i in start..end {
+                    let prev = tokens[i].to_u32();
+                    let next = tokens[i + 1].to_u32();
+                    if prev >= vocab_size || next >= vocab_size {
+                        return Err(TokzipError::InvalidModel(format!(
+                            "token out of bounds for vocab_size {vocab_size}"
+                        )));
+                    }
+                    let slot = tok_to_slot[prev as usize];
+                    if slot != u16::MAX {
+                        counts[slot as usize] += 1;
+                    }
+                }
+
+                let mut offsets = Vec::with_capacity(num_selected + 1);
+                offsets.push(0);
+                let mut total = 0usize;
+                for &c in &counts {
+                    total += c;
+                    offsets.push(total);
+                }
+
+                let mut buf = vec![0u32; total];
+                let mut cursors = offsets[..num_selected].to_vec();
+                for i in start..end {
+                    let prev = tokens[i].to_u32();
+                    let slot = tok_to_slot[prev as usize];
+                    if slot != u16::MAX {
+                        let s = slot as usize;
+                        let idx = cursors[s];
+                        buf[idx] = tokens[i + 1].to_u32();
+                        cursors[s] = idx + 1;
+                    }
+                }
+
+                let mut rle_offsets = Vec::with_capacity(num_selected + 1);
+                rle_offsets.push(0);
+                let mut entries: Vec<(u32, u64)> = Vec::new();
+                for slot in 0..num_selected {
+                    let s = offsets[slot];
+                    let e = offsets[slot + 1];
                     if s < e {
-                        scratch.extend_from_slice(&ch.buf[s..e]);
+                        let slice = &mut buf[s..e];
+                        slice.sort_unstable();
+                        let mut i = 0usize;
+                        while i < slice.len() {
+                            let tok = slice[i];
+                            let mut j = i + 1;
+                            while j < slice.len() && slice[j] == tok {
+                                j += 1;
+                            }
+                            entries.push((tok, (j - i) as u64));
+                            i = j;
+                        }
                     }
-                }
-                scratch.sort_unstable();
-
-                freq_pairs.clear();
-                let mut i = 0usize;
-                while i < scratch.len() {
-                    let tok = scratch[i];
-                    let mut j = i + 1;
-                    while j < scratch.len() && scratch[j] == tok {
-                        j += 1;
-                    }
-                    freq_pairs.push(((j - i) as u32, tok));
-                    i = j;
+                    rle_offsets.push(entries.len());
                 }
 
-                let cmp =
-                    |a: &(u32, u32), b: &(u32, u32)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
-                if freq_pairs.len() > k {
-                    freq_pairs.select_nth_unstable_by(k, cmp);
-                    freq_pairs.truncate(k);
+                Ok(ChunkRle {
+                    offsets: rle_offsets,
+                    entries,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        slot_acc.par_iter_mut().enumerate().for_each(|(slot, acc)| {
+            let extra: usize = chunks
+                .iter()
+                .map(|ch| ch.offsets[slot + 1] - ch.offsets[slot])
+                .sum();
+            if extra == 0 {
+                return;
+            }
+            acc.reserve(extra);
+            for ch in &chunks {
+                let s = ch.offsets[slot];
+                let e = ch.offsets[slot + 1];
+                if s < e {
+                    acc.extend_from_slice(&ch.entries[s..e]);
                 }
-                freq_pairs.sort_unstable_by(cmp);
-                freq_pairs.iter().map(|&(_, tok)| tok).collect()
-            },
-        )
+            }
+            coalesce_sorted_counts(acc);
+        });
+
+        wave_start = wave_end;
+    }
+
+    let slot_rows: Vec<Vec<u32>> = slot_acc
+        .into_par_iter()
+        .enumerate()
+        .map(|(slot, mut counts)| {
+            let k = slot_k[slot] as usize;
+            if k == 0 || counts.is_empty() {
+                return Vec::new();
+            }
+            let cmp = |a: &(u32, u64), b: &(u32, u64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+            if counts.len() > k {
+                counts.select_nth_unstable_by(k, cmp);
+                counts.truncate(k);
+            }
+            counts.sort_unstable_by(cmp);
+            counts.into_iter().map(|(tok, _)| tok).collect()
+        })
         .collect();
 
     let total_entries: usize = slot_rows.iter().map(Vec::len).sum();
@@ -647,6 +670,16 @@ impl BigramLzModel {
                 "inconsistent bigram header: num_rows={num_rows}, num_entries={num_entries}"
             )));
         }
+        if num_rows > num_entries {
+            return Err(TokzipError::InvalidModel(format!(
+                "inconsistent bigram header: num_rows {num_rows} exceeds num_entries {num_entries}"
+            )));
+        }
+        if u64::from(num_entries) > u64::from(num_rows) * (MAX_BIGRAM_K as u64) {
+            return Err(TokzipError::InvalidModel(format!(
+                "inconsistent bigram header: num_entries {num_entries} exceeds num_rows {num_rows} * MAX_BIGRAM_K ({MAX_BIGRAM_K})"
+            )));
+        }
 
         let mut row_start = vec![0u32; vocab_size as usize];
         let mut row_len = vec![0u8; vocab_size as usize];
@@ -670,21 +703,30 @@ impl BigramLzModel {
                 ));
             }
             let bg_rans_len = read_u32_le(r)? as usize;
-            if bg_rans_len > MAX_BG_RANS_LEN {
+            let max_bg_rans_len = 20 + (num_entries as usize) * (token_byte_width(dtype) + 2);
+            if bg_rans_len > max_bg_rans_len {
                 return Err(TokzipError::InvalidModel(format!(
-                    "compressed bigram payload length {bg_rans_len} exceeds maximum {MAX_BG_RANS_LEN}"
+                    "compressed bigram payload length {bg_rans_len} exceeds maximum {max_bg_rans_len}"
                 )));
             }
             let bg_rans = read_exact_bounded(r, bg_rans_len)?;
+            let map_decode_err = |err: TokzipError| match err {
+                TokzipError::CorruptBlock(_) => {
+                    TokzipError::InvalidModel("corrupt compressed bigram table".to_string())
+                }
+                other => other,
+            };
             let decoded = match dtype {
                 Dtype::U16 => {
                     let mut out_u16 = vec![0u16; num_entries as usize];
-                    decode_block_u16(&bg_rans, num_entries as usize, &bg_model, &mut out_u16)?;
+                    decode_block_u16(&bg_rans, num_entries as usize, &bg_model, &mut out_u16)
+                        .map_err(map_decode_err)?;
                     out_u16.into_iter().map(u32::from).collect::<Vec<u32>>()
                 }
                 Dtype::U32 => {
                     let mut out_u32 = vec![0u32; num_entries as usize];
-                    decode_block_u32(&bg_rans, num_entries as usize, &bg_model, &mut out_u32)?;
+                    decode_block_u32(&bg_rans, num_entries as usize, &bg_model, &mut out_u32)
+                        .map_err(map_decode_err)?;
                     out_u32
                 }
             };
@@ -718,6 +760,23 @@ impl BigramLzModel {
             dist_table,
         })
     }
+}
+
+fn coalesce_sorted_counts(acc: &mut Vec<(u32, u64)>) {
+    if acc.len() <= 1 {
+        return;
+    }
+    acc.sort_unstable_by_key(|&(tok, _)| tok);
+    let mut write = 0usize;
+    for read in 1..acc.len() {
+        if acc[read].0 == acc[write].0 {
+            acc[write].1 += acc[read].1;
+        } else {
+            write += 1;
+            acc[write] = acc[read];
+        }
+    }
+    acc.truncate(write + 1);
 }
 
 fn validate_sub_freq_model(
@@ -1449,16 +1508,90 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
 
-        // 9. Oversized bg_rans_len rejected before allocation
-        let mut bad_rans_len = build_raw_prefix(&[], &[(0, 2)], 2);
-        let bg_model = FreqModel::from_tokens_u16(&[1, 2], vocab_size, MAX_PROB_BITS).unwrap();
-        bg_model.write_to(&mut bad_rans_len).unwrap();
-        bad_rans_len.extend_from_slice(&((MAX_BG_RANS_LEN as u32) + 1).to_le_bytes());
-        let err = BigramLzModel::read_from(&mut Cursor::new(&bad_rans_len), Dtype::U16, vocab_size)
-            .unwrap_err();
+        // 9. Inconsistent bigram header counts rejected upfront before row allocation
+        let no_rows_with_entries = build_raw_prefix(&[], &[], 2);
+        let err = BigramLzModel::read_from(
+            &mut Cursor::new(&no_rows_with_entries),
+            Dtype::U16,
+            vocab_size,
+        )
+        .unwrap_err();
         assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
 
-        // 10. Truncated buffers return TokzipError::Io
+        let mut rows_gt_entries = Vec::new();
+        rows_gt_entries.extend_from_slice(&0u32.to_le_bytes()); // num_ranks
+        rows_gt_entries.extend_from_slice(&3u32.to_le_bytes()); // num_rows
+        rows_gt_entries.extend_from_slice(&2u32.to_le_bytes()); // num_entries
+        let err =
+            BigramLzModel::read_from(&mut Cursor::new(&rows_gt_entries), Dtype::U16, vocab_size)
+                .unwrap_err();
+        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+
+        let mut entries_exceed_k_cap = Vec::new();
+        entries_exceed_k_cap.extend_from_slice(&0u32.to_le_bytes()); // num_ranks
+        entries_exceed_k_cap.extend_from_slice(&1u32.to_le_bytes()); // num_rows
+        entries_exceed_k_cap.extend_from_slice(&((MAX_BIGRAM_K as u32) + 1).to_le_bytes());
+        let err = BigramLzModel::read_from(
+            &mut Cursor::new(&entries_exceed_k_cap),
+            Dtype::U16,
+            vocab_size,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+
+        // 10. Tight bg_rans_len cap (for small num_entries) and corrupt/empty bg_model/bg_rans
+        let mut tight_rans_len = build_raw_prefix(&[], &[(0, 2)], 2);
+        let bg_model = FreqModel::from_tokens_u16(&[1, 2], vocab_size, MAX_PROB_BITS).unwrap();
+        bg_model.write_to(&mut tight_rans_len).unwrap();
+        let tight_cap = 20 + 2 * (2 + 2); // 28 bytes for U16 with num_entries=2
+        tight_rans_len.extend_from_slice(&((tight_cap as u32) + 1).to_le_bytes());
+        let err =
+            BigramLzModel::read_from(&mut Cursor::new(&tight_rans_len), Dtype::U16, vocab_size)
+                .unwrap_err();
+        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+
+        // Empty bg_model when num_entries > 0 -> InvalidModel
+        let mut empty_bg_model_buf = build_raw_prefix(&[], &[(0, 2)], 2);
+        let empty_bg_model =
+            FreqModel::from_counts(&vec![0u64; vocab_size as usize], MAX_PROB_BITS).unwrap();
+        empty_bg_model.write_to(&mut empty_bg_model_buf).unwrap();
+        let err = BigramLzModel::read_from(
+            &mut Cursor::new(&empty_bg_model_buf),
+            Dtype::U16,
+            vocab_size,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+
+        // Corrupt bg_rans payload -> InvalidModel (not CorruptBlock)
+        let mut corrupt_bg_rans = build_raw_prefix(&[], &[(0, 2)], 2);
+        bg_model.write_to(&mut corrupt_bg_rans).unwrap();
+        corrupt_bg_rans.extend_from_slice(&12u32.to_le_bytes());
+        corrupt_bg_rans.extend_from_slice(&[0xFFu8; 12]);
+        let err =
+            BigramLzModel::read_from(&mut Cursor::new(&corrupt_bg_rans), Dtype::U16, vocab_size)
+                .unwrap_err();
+        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+
+        let mut corrupt_bg_rans_u32 = Vec::new();
+        corrupt_bg_rans_u32.extend_from_slice(&0u32.to_le_bytes()); // num_ranks
+        corrupt_bg_rans_u32.extend_from_slice(&1u32.to_le_bytes()); // num_rows
+        corrupt_bg_rans_u32.extend_from_slice(&2u32.to_le_bytes()); // num_entries
+        corrupt_bg_rans_u32.extend_from_slice(&0u32.to_le_bytes()); // prev_tok = 0 (u32)
+        corrupt_bg_rans_u32.push(2); // row_len = 2
+        let bg_model_u32 = FreqModel::from_tokens_u32(&[1, 2], vocab_size, MAX_PROB_BITS).unwrap();
+        bg_model_u32.write_to(&mut corrupt_bg_rans_u32).unwrap();
+        corrupt_bg_rans_u32.extend_from_slice(&12u32.to_le_bytes());
+        corrupt_bg_rans_u32.extend_from_slice(&[0xFFu8; 12]);
+        let err = BigramLzModel::read_from(
+            &mut Cursor::new(&corrupt_bg_rans_u32),
+            Dtype::U32,
+            vocab_size,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+
+        // 11. Truncated buffers return TokzipError::Io
         let valid_empty = BigramLzModel::new(
             Dtype::U16,
             vocab_size,
@@ -1482,5 +1615,30 @@ mod tests {
                 "trunc_len={trunc_len} expected Io, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_bigram_table_multi_wave_and_degenerate_single_token() {
+        // 4,100,000 tokens crosses the WAVE_PAIRS = 4_000_000 boundary and exercises
+        // degenerate single-token chunk RLE collapse.
+        let vocab_size = 16u32;
+        let mut tokens = vec![7u16; 4_100_000];
+        // Place distinct transitions in wave 1, on the wave boundary, and in wave 2
+        // to verify cross-wave u64 merging.
+        tokens[10] = 3;
+        tokens[4_000_000] = 5;
+        tokens[4_050_000] = 3;
+        tokens[4_050_001] = 3;
+        let ranks: Vec<u32> = (0..vocab_size).collect();
+        let tbl = BigramTable::build_u16(&tokens, &ranks, vocab_size).unwrap();
+        assert_eq!(tbl.row_len[7], 3);
+        assert_eq!(tbl.get(7, 0), Some(7));
+        assert_eq!(tbl.get(7, 1), Some(3));
+        assert_eq!(tbl.get(7, 2), Some(5));
+        assert_eq!(tbl.row_len[3], 2);
+        assert_eq!(tbl.get(3, 0), Some(7));
+        assert_eq!(tbl.get(3, 1), Some(3));
+        assert_eq!(tbl.row_len[5], 1);
+        assert_eq!(tbl.get(5, 0), Some(7));
     }
 }
