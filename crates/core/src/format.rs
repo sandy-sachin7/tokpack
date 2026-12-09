@@ -17,6 +17,9 @@ pub const MIN_PROB_BITS: u8 = 8;
 /// Maximum supported frequency quantization precision in bits (Ruling 1: keeps `cum2sym` in L2 cache and prevents `u16`/rANS overflow).
 pub const MAX_PROB_BITS: u8 = 14;
 
+/// Maximum allowed `vocab_size` to prevent untrusted headers from triggering OOM allocations (16M).
+pub const MAX_VOCAB_SIZE: u32 = 1 << 24;
+
 /// Token integer width stored in a `.tzp` shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -93,6 +96,12 @@ impl Header {
         if matches!(self.dtype, Dtype::U16) && self.vocab_size > 65_536 {
             return Err(TokzipError::CorruptHeader(format!(
                 "vocab_size {} exceeds U16 maximum 65536",
+                self.vocab_size
+            )));
+        }
+        if self.vocab_size > MAX_VOCAB_SIZE {
+            return Err(TokzipError::CorruptHeader(format!(
+                "vocab_size {} exceeds maximum {MAX_VOCAB_SIZE}",
                 self.vocab_size
             )));
         }
@@ -488,5 +497,41 @@ mod tests {
 
         let err = BlockIndex::read_from_slice(&[], u64::MAX, 0).unwrap_err();
         assert!(matches!(err, TokzipError::CorruptIndex(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn test_header_rejects_oversized_vocab_size() {
+        let mut max_ok = sample_header();
+        max_ok.dtype = Dtype::U32;
+        max_ok.vocab_size = MAX_VOCAB_SIZE;
+        let mut ok_buf = Vec::new();
+        max_ok.write_to(&mut ok_buf).unwrap();
+        assert_eq!(
+            Header::read_from(&mut Cursor::new(&ok_buf)).unwrap(),
+            max_ok
+        );
+
+        for bad_vocab in [MAX_VOCAB_SIZE + 1, u32::MAX] {
+            let mut h = sample_header();
+            h.dtype = Dtype::U32;
+            h.vocab_size = bad_vocab;
+            assert!(
+                matches!(
+                    h.write_to(&mut Vec::new()),
+                    Err(TokzipError::CorruptHeader(_))
+                ),
+                "vocab_size={bad_vocab} should be rejected on write"
+            );
+
+            let mut raw = ok_buf.clone();
+            raw[9..13].copy_from_slice(&bad_vocab.to_le_bytes());
+            assert!(
+                matches!(
+                    Header::read_from(&mut Cursor::new(&raw)),
+                    Err(TokzipError::CorruptHeader(_))
+                ),
+                "vocab_size={bad_vocab} should be rejected on read"
+            );
+        }
     }
 }

@@ -3,7 +3,7 @@ pub mod model;
 
 pub use format::{
     BlockIndex, CodecId, Dtype, Header, FORMAT_VERSION, HEADER_SIZE, MAGIC, MAX_PROB_BITS,
-    MIN_PROB_BITS,
+    MAX_VOCAB_SIZE, MIN_PROB_BITS,
 };
 pub use model::FreqModel;
 
