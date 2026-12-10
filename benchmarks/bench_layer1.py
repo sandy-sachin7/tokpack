@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import lzma
 import mmap
 import os
 import resource
@@ -38,6 +39,23 @@ CODEC_ORDER_TEMPLATE = (
     "tokzip_v2",
 )
 
+HOSTILE_CODEC_ORDER_TEMPLATE = (
+    "{raw_name}",
+    "order0_shannon_bound",
+    "lz4",
+    "snappy",
+    "zstd_block_4k",
+    "byte_shuffle_zstd_block",
+    "zstd_block_l19",
+    "zstd_dict_block_l19",
+    "brotli_block_l6",
+    "zstd_whole_l3",
+    "zstd_whole_l19",
+    "xz_whole",
+    "tokzip_v1",
+    "tokzip_v2",
+)
+
 
 @dataclass
 class CodecMetrics:
@@ -46,14 +64,14 @@ class CodecMetrics:
     bytes_per_token: float
     bits_per_token: float
     bits_per_utf8_byte: float | None
-    decode_1t_mb_s: float
+    decode_1t_mb_s: float | None
     decode_mt_mb_s: float | None
     decode_read_all_mb_s: float | None
     seek_p50_ms: float | None
     seek_p99_ms: float | None
-    peak_alloc_mb: float
-    peak_rss_mb: float
-    rss_delta_mb: float
+    peak_alloc_mb: float | None
+    peak_rss_mb: float | None
+    rss_delta_mb: float | None
     sha256_ok: bool
 
 
@@ -282,40 +300,120 @@ def _download_fineweb_tokens(
     return target_tokens, target_bytes, None, h.hexdigest()
 
 
-def _load_zstd_block_index(mm: mmap.mmap) -> tuple[np.ndarray, int]:
-    """Parse [frames][end_offsets: num_blocks * u64][num_blocks: u64] footer."""
+def _load_block_index(
+    mm: mmap.mmap,
+    *,
+    has_dict_header: bool = False,
+) -> tuple[np.ndarray, int, int, bytes]:
+    """Parse optional dict header + [frames][end_offsets: num_blocks * u64][num_blocks: u64]."""
     import numpy as np
 
     file_size = len(mm)
-    if file_size < 8:
-        raise ValueError("corrupt zstd_block_4k file: missing trailer")
+    frames_start = 0
+    dict_bytes = b""
+    if has_dict_header:
+        if file_size < 16:
+            raise ValueError("corrupt dict block file: missing dict header")
+        dict_len = int.from_bytes(mm[0:8], "little")
+        frames_start = 8 + dict_len
+        if frames_start + 8 > file_size:
+            raise ValueError("corrupt dict block file: truncated dictionary")
+        dict_bytes = bytes(mm[8:frames_start])
+
+    if file_size - frames_start < 8:
+        raise ValueError("corrupt block file: missing trailer")
     num_blocks = int.from_bytes(mm[file_size - 8 : file_size], "little")
     index_start = file_size - 8 - num_blocks * 8
-    if index_start < 0:
-        raise ValueError("corrupt zstd_block_4k file: truncated index")
+    if index_start < frames_start:
+        raise ValueError("corrupt block file: truncated index")
     end_offsets = np.frombuffer(mm[index_start : file_size - 8], dtype="<u8")
-    return end_offsets, num_blocks
+    return end_offsets, num_blocks, frames_start, dict_bytes
 
 
-def _encode_zstd_block_4k(
+def _shuffle_block(block_mv: memoryview, elem_bytes: int) -> bytes:
+    """Transpose (n_tok, elem_bytes) -> (elem_bytes, n_tok) for byte-plane grouping."""
+    import numpy as np
+
+    n_tok = len(block_mv) // elem_bytes
+    arr = np.frombuffer(block_mv, dtype=np.uint8).reshape(n_tok, elem_bytes)
+    return np.ascontiguousarray(arr.T).tobytes()
+
+
+def _unshuffle_block(buf: bytes | memoryview, elem_bytes: int) -> bytes:
+    """Inverse transpose (elem_bytes, n_tok) -> (n_tok, elem_bytes)."""
+    import numpy as np
+
+    n_tok = len(buf) // elem_bytes
+    arr = np.frombuffer(buf, dtype=np.uint8).reshape(elem_bytes, n_tok)
+    return np.ascontiguousarray(arr.T).tobytes()
+
+
+def _train_zstd_block_dict(
     raw_mv: memoryview,
-    dst_path: Path,
     block_tokens: int,
     elem_bytes: int,
-) -> int:
+    *,
+    max_sample_blocks: int = 1000,
+    target_dict_bytes: int = 112 * 1024,
+) -> bytes:
+    """Train a bounded zstd dictionary across up to 1,000 blocks."""
     import numpy as np
     import zstandard as zstd
 
     total_bytes = len(raw_mv)
     block_bytes = block_tokens * elem_bytes
-    cctx = zstd.ZstdCompressor(level=3)
+    num_blocks = (total_bytes + block_bytes - 1) // block_bytes
+    if num_blocks <= 0:
+        return b""
+
+    if num_blocks <= max_sample_blocks:
+        sample_indices = range(num_blocks)
+    else:
+        sample_indices = np.linspace(
+            0, num_blocks - 1, max_sample_blocks, dtype=np.int64
+        ).tolist()
+
+    samples = [
+        bytes(raw_mv[b * block_bytes : min(total_bytes, (b + 1) * block_bytes)])
+        for b in sample_indices
+    ]
+    total_sample_bytes = sum(len(s) for s in samples)
+    dict_size = min(target_dict_bytes, max(256, total_sample_bytes // 10))
+    try:
+        return zstd.train_dictionary(dict_size, samples).as_bytes()
+    except zstd.ZstdError:
+        return b""
+
+
+def _encode_block_framed(
+    raw_mv: memoryview,
+    dst_path: Path,
+    block_tokens: int,
+    elem_bytes: int,
+    compress_fn: Callable[[memoryview | bytes], Any],
+    *,
+    shuffle: bool = False,
+    dict_bytes: bytes = b"",
+    write_dict_header: bool = False,
+) -> int:
+    import numpy as np
+
+    total_bytes = len(raw_mv)
+    block_bytes = block_tokens * elem_bytes
     end_offsets: list[int] = []
     cursor = 0
 
     with dst_path.open("wb") as f:
+        if write_dict_header:
+            f.write(len(dict_bytes).to_bytes(8, "little"))
+            if dict_bytes:
+                f.write(dict_bytes)
+            cursor = 8 + len(dict_bytes)
         for start in range(0, total_bytes, block_bytes):
             end = min(total_bytes, start + block_bytes)
-            frame = cctx.compress(raw_mv[start:end])
+            block_mv = raw_mv[start:end]
+            payload = _shuffle_block(block_mv, elem_bytes) if shuffle else block_mv
+            frame = compress_fn(payload)
             f.write(frame)
             cursor += len(frame)
             end_offsets.append(cursor)
@@ -326,17 +424,25 @@ def _encode_zstd_block_4k(
     return dst_path.stat().st_size
 
 
-def _decode_zstd_block_1t(mm: mmap.mmap, end_offsets: np.ndarray, num_blocks: int) -> int:
-    import zstandard as zstd
-
-    dctx = zstd.ZstdDecompressor()
+def _decode_block_framed_1t(
+    mm: mmap.mmap,
+    end_offsets: np.ndarray,
+    num_blocks: int,
+    frames_start: int,
+    decompress_fn: Callable[[memoryview], Any],
+    *,
+    elem_bytes: int = 0,
+    shuffle: bool = False,
+) -> int:
     mv = memoryview(mm)
     total = 0
-    prev = 0
+    prev = frames_start
     try:
         for i in range(num_blocks):
             end = int(end_offsets[i])
-            out = dctx.decompress(mv[prev:end])
+            out = decompress_fn(mv[prev:end])
+            if shuffle:
+                out = _unshuffle_block(out, elem_bytes)
             total += len(out)
             prev = end
     finally:
@@ -363,22 +469,27 @@ def _decode_blocks_mt(
     return sum(pool.map(lambda r: worker_fn(r[0], r[1]), ranges))
 
 
-def _decode_zstd_block_mt(
+def _decode_block_framed_mt(
     pool: ThreadPoolExecutor,
     mv: memoryview,
     end_offsets: np.ndarray,
     num_blocks: int,
+    frames_start: int,
     workers: int,
+    make_decompress_fn: Callable[[], Callable[[memoryview], Any]],
+    *,
+    elem_bytes: int = 0,
+    shuffle: bool = False,
 ) -> int:
-    import zstandard as zstd
-
     def _worker(start_b: int, end_b: int) -> int:
-        dctx = zstd.ZstdDecompressor()
+        dec_fn = make_decompress_fn()
         local_total = 0
-        prev = 0 if start_b == 0 else int(end_offsets[start_b - 1])
+        prev = frames_start if start_b == 0 else int(end_offsets[start_b - 1])
         for b in range(start_b, end_b):
             end = int(end_offsets[b])
-            out = dctx.decompress(mv[prev:end])
+            out = dec_fn(mv[prev:end])
+            if shuffle:
+                out = _unshuffle_block(out, elem_bytes)
             local_total += len(out)
             prev = end
         return local_total
@@ -400,32 +511,45 @@ def _decode_tokzip_mt(
     return _decode_blocks_mt(pool, shard.num_blocks, workers, _worker)
 
 
-def _verify_zstd_block(mm: mmap.mmap, end_offsets: np.ndarray, num_blocks: int, expected_sha256: str) -> bool:
-    import zstandard as zstd
-
-    dctx = zstd.ZstdDecompressor()
+def _verify_block_framed(
+    mm: mmap.mmap,
+    end_offsets: np.ndarray,
+    num_blocks: int,
+    frames_start: int,
+    decompress_fn: Callable[[memoryview], Any],
+    expected_sha256: str,
+    *,
+    elem_bytes: int = 0,
+    shuffle: bool = False,
+) -> bool:
     mv = memoryview(mm)
     h = hashlib.sha256()
-    prev = 0
+    prev = frames_start
     try:
         for i in range(num_blocks):
             end = int(end_offsets[i])
-            h.update(dctx.decompress(mv[prev:end]))
+            out = decompress_fn(mv[prev:end])
+            if shuffle:
+                out = _unshuffle_block(out, elem_bytes)
+            h.update(out)
             prev = end
     finally:
         mv.release()
     return h.hexdigest() == expected_sha256
 
 
-def _seek_zstd_block(
+def _seek_block_framed(
     mv: memoryview,
     end_offsets: np.ndarray,
-    dctx: zstd.ZstdDecompressor,
+    frames_start: int,
+    decompress_fn: Callable[[memoryview], Any],
     block_tokens: int,
     elem_bytes: int,
     np_dtype: np.dtype,
     start: int,
     length: int,
+    *,
+    shuffle: bool = False,
 ) -> np.ndarray:
     import numpy as np
 
@@ -433,16 +557,82 @@ def _seek_zstd_block(
         return np.empty(0, dtype=np_dtype)
     first_b = start // block_tokens
     last_b = (start + length - 1) // block_tokens
-    chunks: list[bytes] = []
-    prev = 0 if first_b == 0 else int(end_offsets[first_b - 1])
+    chunks: list[Any] = []
+    prev = frames_start if first_b == 0 else int(end_offsets[first_b - 1])
     for b in range(first_b, last_b + 1):
         end = int(end_offsets[b])
-        chunks.append(dctx.decompress(mv[prev:end]))
+        out = decompress_fn(mv[prev:end])
+        if shuffle:
+            out = _unshuffle_block(out, elem_bytes)
+        chunks.append(out)
         prev = end
-    joined = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    joined = (
+        memoryview(chunks[0])
+        if len(chunks) == 1
+        else b"".join(bytes(c) for c in chunks)
+    )
     offset_bytes = (start - first_b * block_tokens) * elem_bytes
     window_bytes = joined[offset_bytes : offset_bytes + length * elem_bytes]
     return np.frombuffer(window_bytes, dtype=np_dtype)
+
+
+def _compute_order0_shannon_bound(
+    raw_mm: mmap.mmap,
+    np_dtype: np.dtype,
+    elem_bytes: int,
+    total_tokens: int,
+) -> float:
+    """Compute exact Order-0 Shannon entropy H0 (bits/token) across the shard."""
+    import numpy as np
+
+    if total_tokens == 0:
+        return 0.0
+
+    chunk_tokens = 4_194_304
+    if elem_bytes == 2:
+        counts = np.zeros(65536, dtype=np.int64)
+        for start_tok in range(0, total_tokens, chunk_tokens):
+            end_tok = min(total_tokens, start_tok + chunk_tokens)
+            arr = np.frombuffer(
+                raw_mm,
+                dtype=np_dtype,
+                count=end_tok - start_tok,
+                offset=start_tok * elem_bytes,
+            )
+            counts += np.bincount(arr, minlength=65536)
+            del arr
+        nonzero = counts[counts > 0].astype(np.float64)
+    else:
+        freq_map: dict[int, int] = {}
+        dense_limit = 2_097_152
+        dense_counts: np.ndarray | None = np.zeros(dense_limit, dtype=np.int64)
+        for start_tok in range(0, total_tokens, chunk_tokens):
+            end_tok = min(total_tokens, start_tok + chunk_tokens)
+            arr = np.frombuffer(
+                raw_mm,
+                dtype=np_dtype,
+                count=end_tok - start_tok,
+                offset=start_tok * elem_bytes,
+            )
+            if dense_counts is not None:
+                if int(arr.max()) < dense_limit:
+                    dense_counts += np.bincount(arr, minlength=dense_limit)
+                    del arr
+                    continue
+                for k in np.flatnonzero(dense_counts).tolist():
+                    freq_map[k] = int(dense_counts[k])
+                dense_counts = None
+            vals, cnts = np.unique(arr, return_counts=True)
+            del arr
+            for k, c in zip(vals.tolist(), cnts.tolist()):
+                freq_map[k] = freq_map.get(k, 0) + c
+        if dense_counts is not None:
+            nonzero = dense_counts[dense_counts > 0].astype(np.float64)
+        else:
+            nonzero = np.fromiter(freq_map.values(), dtype=np.float64)
+
+    probs = nonzero / float(total_tokens)
+    return float(-np.sum(probs * np.log2(probs)))
 
 
 def _decode_raw_1t(mm: mmap.mmap, total_bytes: int, block_bytes: int) -> int:
@@ -619,14 +809,70 @@ def _run_rss_worker(
                 _ = cramjam.snappy.decompress(mv)
             finally:
                 mv.release()
-    elif codec == "zstd_block_4k":
+    elif codec in ("zstd_block_4k", "zstd_block_l19"):
         import numpy as np  # noqa: F401
-        import zstandard as zstd  # noqa: F401
+        import zstandard as zstd
+
+        dctx = zstd.ZstdDecompressor()
+        cleared, pre_mem = _begin_measure()
+        with artifact_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            end_offsets, num_blocks, frames_start, _ = _load_block_index(mm)
+            _decode_block_framed_1t(
+                mm, end_offsets, num_blocks, frames_start, dctx.decompress
+            )
+    elif codec == "byte_shuffle_zstd_block":
+        import numpy as np  # noqa: F401
+        import zstandard as zstd
+
+        dctx = zstd.ZstdDecompressor()
+        cleared, pre_mem = _begin_measure()
+        with artifact_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            end_offsets, num_blocks, frames_start, _ = _load_block_index(mm)
+            _decode_block_framed_1t(
+                mm,
+                end_offsets,
+                num_blocks,
+                frames_start,
+                dctx.decompress,
+                elem_bytes=elem_bytes,
+                shuffle=True,
+            )
+    elif codec == "zstd_dict_block_l19":
+        import numpy as np  # noqa: F401
+        import zstandard as zstd
 
         cleared, pre_mem = _begin_measure()
         with artifact_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            end_offsets, num_blocks = _load_zstd_block_index(mm)
-            _decode_zstd_block_1t(mm, end_offsets, num_blocks)
+            end_offsets, num_blocks, frames_start, dict_bytes = _load_block_index(
+                mm, has_dict_header=True
+            )
+            dict_obj = zstd.ZstdCompressionDict(dict_bytes) if dict_bytes else None
+            dctx = zstd.ZstdDecompressor(dict_data=dict_obj)
+            _decode_block_framed_1t(
+                mm, end_offsets, num_blocks, frames_start, dctx.decompress
+            )
+    elif codec == "brotli_block_l6":
+        import cramjam
+        import numpy as np  # noqa: F401
+
+        cleared, pre_mem = _begin_measure()
+        with artifact_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            end_offsets, num_blocks, frames_start, _ = _load_block_index(mm)
+            _decode_block_framed_1t(
+                mm,
+                end_offsets,
+                num_blocks,
+                frames_start,
+                cramjam.brotli.decompress,
+            )
+    elif codec == "xz_whole":
+        cleared, pre_mem = _begin_measure()
+        with artifact_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            mv = memoryview(mm)
+            try:
+                _ = lzma.decompress(mv)
+            finally:
+                mv.release()
     elif codec in ("zstd_whole_l3", "zstd_whole_l19"):
         import zstandard as zstd
 
@@ -794,17 +1040,125 @@ def _format_markdown_table(
             )
         row.extend(
             [
-                f"{m.decode_1t_mb_s:.1f}",
+                f"{m.decode_1t_mb_s:.1f}" if m.decode_1t_mb_s is not None else "N/A",
                 f"{m.decode_mt_mb_s:.1f}" if m.decode_mt_mb_s is not None else "N/A",
                 f"{m.seek_p50_ms:.4f}" if m.seek_p50_ms is not None else "N/A",
                 f"{m.seek_p99_ms:.4f}" if m.seek_p99_ms is not None else "N/A",
-                f"{m.rss_delta_mb:.1f}",
-                f"{m.peak_rss_mb:.1f}",
+                f"{m.rss_delta_mb:.1f}" if m.rss_delta_mb is not None else "N/A",
+                f"{m.peak_rss_mb:.1f}" if m.peak_rss_mb is not None else "N/A",
                 "PASS" if m.sha256_ok else "FAIL",
             ]
         )
         lines.append("| " + " | ".join(row) + " |")
     return "\n".join(lines)
+
+
+def _benchmark_block_framed(
+    *,
+    codec: str,
+    artifact_path: Path,
+    raw_mm: mmap.mmap,
+    raw_bytes: int,
+    raw_sha256: str,
+    total_tokens: int,
+    raw_utf8_bytes: int | None,
+    dtype_name: str,
+    np_dtype: np.dtype,
+    elem_bytes: int,
+    block_tokens: int,
+    seek_window: int,
+    seed: int,
+    seek_iters: int,
+    cpu_count: int,
+    make_decompress_fn: Callable[[bytes], Callable[[memoryview], Any]],
+    shuffle: bool = False,
+    has_dict_header: bool = False,
+) -> CodecMetrics:
+    with artifact_path.open("rb") as bf, mmap.mmap(
+        bf.fileno(), 0, access=mmap.ACCESS_READ
+    ) as bmm:
+        end_offsets, num_blocks, frames_start, dict_bytes = _load_block_index(
+            bmm, has_dict_header=has_dict_header
+        )
+        dec_1t_fn = make_decompress_fn(dict_bytes)
+        sha_ok = _verify_block_framed(
+            bmm,
+            end_offsets,
+            num_blocks,
+            frames_start,
+            dec_1t_fn,
+            raw_sha256,
+            elem_bytes=elem_bytes,
+            shuffle=shuffle,
+        )
+        dec_1t = _measure_throughput(
+            lambda: _decode_block_framed_1t(
+                bmm,
+                end_offsets,
+                num_blocks,
+                frames_start,
+                dec_1t_fn,
+                elem_bytes=elem_bytes,
+                shuffle=shuffle,
+            ),
+            raw_bytes,
+        )
+        bmv = memoryview(bmm)
+        try:
+            mt_workers = max(1, min(cpu_count, num_blocks))
+            with ThreadPoolExecutor(max_workers=mt_workers) as pool:
+                dec_mt = _measure_throughput(
+                    lambda: _decode_block_framed_mt(
+                        pool,
+                        bmv,
+                        end_offsets,
+                        num_blocks,
+                        frames_start,
+                        mt_workers,
+                        lambda: make_decompress_fn(dict_bytes),
+                        elem_bytes=elem_bytes,
+                        shuffle=shuffle,
+                    ),
+                    raw_bytes,
+                )
+            seek_p50, seek_p99 = _measure_seeks(
+                lambda s, w: _seek_block_framed(
+                    bmv,
+                    end_offsets,
+                    frames_start,
+                    dec_1t_fn,
+                    block_tokens,
+                    elem_bytes,
+                    np_dtype,
+                    s,
+                    w,
+                    shuffle=shuffle,
+                ),
+                raw_mm,
+                elem_bytes,
+                np_dtype,
+                total_tokens,
+                seek_window,
+                seed,
+                seek_iters,
+            )
+        finally:
+            bmv.release()
+
+    return _build_metrics(
+        codec=codec,
+        artifact_path=artifact_path,
+        raw_bytes=raw_bytes,
+        total_tokens=total_tokens,
+        raw_utf8_bytes=raw_utf8_bytes,
+        decode_1t_mb_s=dec_1t,
+        decode_mt_mb_s=dec_mt,
+        seek_p50_ms=seek_p50,
+        seek_p99_ms=seek_p99,
+        sha256_ok=sha_ok,
+        dtype_name=dtype_name,
+        block_tokens=block_tokens,
+    )
 
 
 def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
@@ -828,7 +1182,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
     np_dtype, elem_bytes, raw_name = _dtype_info(args.dtype)
     cpu_count = os.cpu_count() or 1
-    codec_names = [c.format(raw_name=raw_name) for c in CODEC_ORDER_TEMPLATE]
+    template = (
+        HOSTILE_CODEC_ORDER_TEMPLATE if args.include_hostile else CODEC_ORDER_TEMPLATE
+    )
+    codec_names = [c.format(raw_name=raw_name) for c in template]
 
     with tempfile.TemporaryDirectory(prefix="tokzip_bench_") as tmp_dir_str:
         work_dir = Path(args.work_dir) if args.work_dir else Path(tmp_dir_str)
@@ -880,6 +1237,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         zstd4k_path = work_dir / "shard.zstd4k"
         zstd_l3_path = work_dir / "shard.zst3"
         zstd_l19_path = work_dir / "shard.zst19"
+        shuffle_zstd_path = work_dir / "shard.shuffle_zst3"
+        zstd_blk_l19_path = work_dir / "shard.zst_blk19"
+        zstd_dict_blk_l19_path = work_dir / "shard.zst_dict_blk19"
+        brotli_blk_l6_path = work_dir / "shard.br_blk6"
+        xz_path = work_dir / "shard.xz"
         tzp_specs = (
             ("tokzip_v1", "rans_order0", work_dir / "shard_v1.tzp"),
             ("tokzip_v2", "bigram_lz", work_dir / "shard_v2.tzp"),
@@ -894,8 +1256,12 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             try:
                 lz4_path.write_bytes(lz4.frame.compress(raw_mv))
                 snappy_path.write_bytes(cramjam.snappy.compress(raw_mv))
-                _encode_zstd_block_4k(
-                    raw_mv, zstd4k_path, args.block_tokens, elem_bytes
+                _encode_block_framed(
+                    raw_mv,
+                    zstd4k_path,
+                    args.block_tokens,
+                    elem_bytes,
+                    zstd.ZstdCompressor(level=3).compress,
                 )
                 zstd_l3_path.write_bytes(
                     zstd.ZstdCompressor(level=3, threads=-1).compress(raw_mv)
@@ -905,6 +1271,60 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     zstd.ZstdCompressor(level=19, threads=-1).compress(raw_mv)
                 )
                 encode_times_s["zstd_whole_l19"] = time.perf_counter() - t0
+
+                if args.include_hostile:
+                    t0 = time.perf_counter()
+                    _encode_block_framed(
+                        raw_mv,
+                        shuffle_zstd_path,
+                        args.block_tokens,
+                        elem_bytes,
+                        zstd.ZstdCompressor(level=3).compress,
+                        shuffle=True,
+                    )
+                    encode_times_s["byte_shuffle_zstd_block"] = time.perf_counter() - t0
+
+                    t0 = time.perf_counter()
+                    _encode_block_framed(
+                        raw_mv,
+                        zstd_blk_l19_path,
+                        args.block_tokens,
+                        elem_bytes,
+                        zstd.ZstdCompressor(level=19).compress,
+                    )
+                    encode_times_s["zstd_block_l19"] = time.perf_counter() - t0
+
+                    t0 = time.perf_counter()
+                    dict_bytes = _train_zstd_block_dict(
+                        raw_mv, args.block_tokens, elem_bytes
+                    )
+                    dict_obj = (
+                        zstd.ZstdCompressionDict(dict_bytes) if dict_bytes else None
+                    )
+                    _encode_block_framed(
+                        raw_mv,
+                        zstd_dict_blk_l19_path,
+                        args.block_tokens,
+                        elem_bytes,
+                        zstd.ZstdCompressor(level=19, dict_data=dict_obj).compress,
+                        dict_bytes=dict_bytes,
+                        write_dict_header=True,
+                    )
+                    encode_times_s["zstd_dict_block_l19"] = time.perf_counter() - t0
+
+                    t0 = time.perf_counter()
+                    _encode_block_framed(
+                        raw_mv,
+                        brotli_blk_l6_path,
+                        args.block_tokens,
+                        elem_bytes,
+                        lambda b: cramjam.brotli.compress(b, level=6),
+                    )
+                    encode_times_s["brotli_block_l6"] = time.perf_counter() - t0
+
+                    t0 = time.perf_counter()
+                    xz_path.write_bytes(lzma.compress(raw_mv, preset=6))
+                    encode_times_s["xz_whole"] = time.perf_counter() - t0
             finally:
                 raw_mv.release()
 
@@ -959,6 +1379,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 ("zstd_whole_l3", zstd_l3_path, zstd.ZstdDecompressor().decompress),
                 ("zstd_whole_l19", zstd_l19_path, zstd.ZstdDecompressor().decompress),
             ]
+            if args.include_hostile:
+                whole_specs.append(("xz_whole", xz_path, lzma.decompress))
             for cname, cpath, dec_fn in whole_specs:
                 with cpath.open("rb") as cf, mmap.mmap(
                     cf.fileno(), 0, access=mmap.ACCESS_READ
@@ -986,63 +1408,80 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     block_tokens=args.block_tokens,
                 )
 
-            # 4. zstd_block_4k (block-seekable, matched block_tokens)
-            with zstd4k_path.open("rb") as zf, mmap.mmap(
-                zf.fileno(), 0, access=mmap.ACCESS_READ
-            ) as zmm:
-                end_offsets, num_blocks = _load_zstd_block_index(zmm)
-                zsha_ok = _verify_zstd_block(zmm, end_offsets, num_blocks, raw_sha256)
-                zdec_1t = _measure_throughput(
-                    lambda: _decode_zstd_block_1t(zmm, end_offsets, num_blocks),
-                    raw_bytes,
-                )
-                zmv = memoryview(zmm)
-                zdctx = zstd.ZstdDecompressor()
-                try:
-                    mt_workers = max(1, min(cpu_count, num_blocks))
-                    with ThreadPoolExecutor(max_workers=mt_workers) as pool:
-                        zdec_mt = _measure_throughput(
-                            lambda: _decode_zstd_block_mt(
-                                pool, zmv, end_offsets, num_blocks, mt_workers
-                            ),
-                            raw_bytes,
-                        )
-                    zseek_p50, zseek_p99 = _measure_seeks(
-                        lambda s, w: _seek_zstd_block(
-                            zmv,
-                            end_offsets,
-                            zdctx,
-                            args.block_tokens,
-                            elem_bytes,
-                            np_dtype,
-                            s,
-                            w,
-                        ),
-                        raw_mm,
-                        elem_bytes,
-                        np_dtype,
-                        total_tokens,
-                        seek_window,
-                        args.seed,
-                        args.seek_iters,
-                    )
-                finally:
-                    zmv.release()
+            def _make_zstd_dec(dict_bytes: bytes) -> Callable[[memoryview], Any]:
+                dict_obj = zstd.ZstdCompressionDict(dict_bytes) if dict_bytes else None
+                return zstd.ZstdDecompressor(dict_data=dict_obj).decompress
 
-            results["zstd_block_4k"] = _build_metrics(
-                codec="zstd_block_4k",
-                artifact_path=zstd4k_path,
-                raw_bytes=raw_bytes,
-                total_tokens=total_tokens,
-                raw_utf8_bytes=raw_utf8_bytes,
-                decode_1t_mb_s=zdec_1t,
-                decode_mt_mb_s=zdec_mt,
-                seek_p50_ms=zseek_p50,
-                seek_p99_ms=zseek_p99,
-                sha256_ok=zsha_ok,
-                dtype_name=args.dtype,
-                block_tokens=args.block_tokens,
-            )
+            def _make_brotli_dec(_dict_bytes: bytes) -> Callable[[memoryview], Any]:
+                return cramjam.brotli.decompress
+
+            block_specs: list[
+                tuple[str, Path, Callable[[bytes], Callable[[memoryview], Any]], bool, bool]
+            ] = [
+                ("zstd_block_4k", zstd4k_path, _make_zstd_dec, False, False),
+            ]
+            if args.include_hostile:
+                block_specs.extend(
+                    [
+                        ("byte_shuffle_zstd_block", shuffle_zstd_path, _make_zstd_dec, True, False),
+                        ("zstd_block_l19", zstd_blk_l19_path, _make_zstd_dec, False, False),
+                        ("zstd_dict_block_l19", zstd_dict_blk_l19_path, _make_zstd_dec, False, True),
+                        ("brotli_block_l6", brotli_blk_l6_path, _make_brotli_dec, False, False),
+                    ]
+                )
+
+            for bname, bpath, make_dec_fn, is_shuffle, has_dict in block_specs:
+                results[bname] = _benchmark_block_framed(
+                    codec=bname,
+                    artifact_path=bpath,
+                    raw_mm=raw_mm,
+                    raw_bytes=raw_bytes,
+                    raw_sha256=raw_sha256,
+                    total_tokens=total_tokens,
+                    raw_utf8_bytes=raw_utf8_bytes,
+                    dtype_name=args.dtype,
+                    np_dtype=np_dtype,
+                    elem_bytes=elem_bytes,
+                    block_tokens=args.block_tokens,
+                    seek_window=seek_window,
+                    seed=args.seed,
+                    seek_iters=args.seek_iters,
+                    cpu_count=cpu_count,
+                    make_decompress_fn=make_dec_fn,
+                    shuffle=is_shuffle,
+                    has_dict_header=has_dict,
+                )
+
+            if args.include_hostile:
+                h0_bits = _compute_order0_shannon_bound(
+                    raw_mm, np_dtype, elem_bytes, total_tokens
+                )
+                ideal_bytes_f = (h0_bits * total_tokens) / 8.0
+                results["order0_shannon_bound"] = CodecMetrics(
+                    compressed_bytes=int(round(ideal_bytes_f)),
+                    pct_of_raw=round(
+                        (ideal_bytes_f / raw_bytes * 100.0) if raw_bytes > 0 else 0.0,
+                        2,
+                    ),
+                    bytes_per_token=round(
+                        (ideal_bytes_f / total_tokens) if total_tokens > 0 else 0.0, 4
+                    ),
+                    bits_per_token=round(h0_bits, 3),
+                    bits_per_utf8_byte=round(
+                        (ideal_bytes_f * 8.0) / raw_utf8_bytes, 3
+                    )
+                    if raw_utf8_bytes
+                    else None,
+                    decode_1t_mb_s=None,
+                    decode_mt_mb_s=None,
+                    decode_read_all_mb_s=None,
+                    seek_p50_ms=None,
+                    seek_p99_ms=None,
+                    peak_alloc_mb=None,
+                    peak_rss_mb=None,
+                    rss_delta_mb=None,
+                    sha256_ok=True,
+                )
 
             # 7-8. tokzip_v1 (rans_order0) & tokzip_v2 (bigram_lz)
             for tz_name, _tz_codec, tz_path in tzp_specs:
@@ -1210,6 +1649,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=None,
         help="Optional scratch directory for intermediate encoded artifacts",
+    )
+    parser.add_argument(
+        "--include-hostile",
+        action="store_true",
+        default=False,
+        help="Include extra adversarial baselines (Shannon bound, byte-shuffle zstd, zstd l19 block/dict, brotli l6 block, xz whole)",
     )
 
     # Internal flags for isolated RSS measurement worker

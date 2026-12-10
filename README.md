@@ -5,61 +5,78 @@
 [![Rust MSRV 1.80](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](Cargo.toml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 
-`tokzip` is a block-indexed, lossless compression engine and PyTorch `Dataset` for pre-tokenized LLM datasets (`uint16` and `uint32` token streams).
+Pre-tokenized LLM datasets stored as `uint32` or `uint16` arrays waste disk capacity and cloud egress bandwidth under byte-level compressors like `zstd`. On a `1.15 GB` real FineWeb shard tokenized with `o200k_base` (200k vocab, `uint32`), `tokzip` shrinks compressed storage by **35.1%** compared to seekable `zstd` (`344.60 MB` versus `530.83 MB` at 4,096-token blocks) and **24.9%** compared to dictionary-trained `zstd -19` (`458.70 MB`), with O(1) random block access and bit-exact SHA-256 verification.
 
-On 33.55 million real FineWeb GPT-2 tokens (`67.11 MB` raw `uint16`), `tokzip` compresses to **`38.94 MB`** (`58.03%` of raw, `9.29 bits/tok`) at 16K-token random-access blocks and **`39.30 MB`** (`58.57%`, `9.37 bits/tok`) at 4K blocks. It beats non-seekable `zstd -19` (`40.45 MB`, `9.64 bits/tok`) while encoding 20x faster (`0.84s` versus `16.67s`), decoding at up to `2.23 GB/s` across CPU cores, supporting O(1) random block seeks (`58 us` p50 at 4K blocks), and verifying every shard with SHA-256.
+`tokzip` is written in safe Rust (zero `unsafe` in codec logic, MSRV 1.80) with `PyO3` Python bindings, a fork- and spawn-safe PyTorch `TzpDataset`, and a streaming CLI.
 
-The Rust core uses zero `unsafe` code in its codec logic, targets Rust MSRV 1.80, and loads PyTorch lazily so CLI and non-PyTorch readers stay under `80 MB` peak RSS.
+## Why storage and egress matter (not dataloader GB/s)
 
-## Benchmark on real FineWeb tokens
+A GPU training run consumes tens of thousands of tokens per second per GPU, which is under `1 MB/s` of `uint32` tokens per GPU. Any modern CPU decoder (`tokzip` decodes `uint32` at `482 to 509 MB/s` on a single core) is orders of magnitude faster than training needs.
 
-Measured on an AMD Ryzen 5 5600H (6 cores, 12 threads, 22 GiB RAM) over `33,554,432` real FineWeb GPT-2 `uint16` tokens (`67.11 MB` raw). All size, throughput, and memory columns use decimal megabytes (`1 MB = 10^6 B`). Every codec passed full-stream SHA-256 verification.
+The real cost at pre-training scale is storing, replicating, and pulling multi-terabyte tokenized corpora across object storage, regions, and local NVMe caches while keeping random-access shuffling intact. `tokzip` cuts those stored and transferred bytes directly with zero accuracy loss.
 
-### 4,096-token blocks (`block_tokens = 4096`)
+## Benchmarks on real FineWeb tokens
 
-| Codec | Size (MB) | % Raw | bits/tok | Encode (MT) | 1T Dec (MB/s) | MT Dec (MB/s) | Seek p50 (ms) | Peak RSS (MB) | SHA-256 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `raw_u16` | 67.11 | 100.00% | 16.00 | - | 15440.6 | N/A | 0.0012 | 91.3 | PASS |
-| `snappy` | 63.98 | 95.33% | 15.25 | - | 1249.5 | N/A | N/A | 158.0 | PASS |
-| `lz4` | 61.03 | 90.94% | 14.55 | - | 700.4 | N/A | N/A | 220.0 | PASS |
-| `zstd_block_4k` | 49.64 | 73.97% | 11.84 | - | 676.2 | 2074.1 | 0.0265 | 87.1 | PASS |
-| `zstd_whole_l3` | 48.63 | 72.46% | 11.59 | - | 688.0 | N/A | N/A | 141.0 | PASS |
-| `tokzip` (`rans_order0`) | 48.36 | 72.06% | 11.53 | 0.17s | 589.1 | 1531.5 | 0.0269 | 87.0 | PASS |
-| `zstd_whole_l19` | 40.45 | 60.28% | 9.64 | 16.67s | 536.3 | N/A | N/A | 132.9 | PASS |
-| **`tokzip` (`bigram_lz`)** | **39.30** | **58.57%** | **9.37** | **0.84s** | **271.1** | **1374.6** | **0.0584** | **78.9** | **PASS** |
+Measured on an AMD Ryzen 5 5600H (6 cores, 12 threads, 22 GiB RAM). All sizes use decimal megabytes (`1 MB = 10^6 B`). Every codec passed full-stream SHA-256 verification against the uncompressed `.bin` file.
 
-### 16,384-token blocks (`block_tokens = 16384`)
+### Modern 200k-vocab `uint32` (`o200k_base`, `1.15 GB` raw, `288,522,240` tokens, `1.34 GB` UTF-8)
 
-| Codec | Size (MB) | % Raw | bits/tok | Encode (MT) | 1T Dec (MB/s) | MT Dec (MB/s) | Seek p50 (ms) | Peak RSS (MB) | SHA-256 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `zstd_block_16k` | 49.84 | 74.26% | 11.88 | - | 939.6 | 6362.7 | 0.0746 | 87.5 | PASS |
-| `tokzip` (`rans_order0`) | 48.21 | 71.84% | 11.49 | 0.17s | 633.5 | 4098.6 | 0.1038 | 86.8 | PASS |
-| `zstd_whole_l19` | 40.45 | 60.28% | 9.64 | 16.22s | 537.6 | N/A | N/A | 132.8 | PASS |
-| **`tokzip` (`bigram_lz`)** | **38.94** | **58.03%** | **9.29** | **0.86s** | **281.1** | **2225.1** | **0.2279** | **78.5** | **PASS** |
+Modern frontier tokenizers (GPT-4o `o200k_base`, Llama-3 128k, Qwen 152k, Gemma 256k) exceed 65,536 tokens and require `uint32` storage.
 
-Tradeoff summary:
+| Codec | Size (MB) | % Raw `u32` | bits/tok | bits/UTF8-B | Encode (12t) | 1T Dec (MB/s) | Seekable |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `raw_u32` | 1154.09 | 100.00% | 32.00 | 6.88 | - | - | Yes |
+| `zstd_block_4k (l=3)` | 530.83 | 46.00% | 14.72 | 3.17 | 0.92s | 580.2 | Yes |
+| `byte_shuffle + zstd_block_4k (l=3)` | 528.89 | 45.83% | 14.66 | 3.16 | 0.90s | 393.5 | Yes |
+| `zstd_block_4k (l=19)` | 508.74 | 44.08% | 14.11 | 3.03 | 30.74s | 594.2 | Yes |
+| `zstd_whole (l=3)` | 498.21 | 43.17% | 13.81 | 2.97 | 2.19s | 803.6 | No |
+| `brotli_block_4k (l=6)` | 489.39 | 42.40% | 13.57 | 2.92 | 18.61s | 161.4 | Yes |
+| `zstd_dict_block_4k (l=19)` (112 KB dict) | 458.70 | 39.75% | 12.72 | 2.74 | 43.04s | 516.0 | Yes |
+| `order0_shannon_bound` (ideal) | 407.67 | 35.32% | 11.30 | 2.43 | - | - | - |
+| `zstd_whole (l=19)` | 397.04 | 34.40% | 11.01 | 2.37 | 123.58s | 521.4 | No |
+| **`tokzip` (`bigram_lz`, 4K blocks)** | **344.60** | **29.86%** | **9.55** | **2.06** | **11.04s** | **481.7** | **Yes** |
+| **`tokzip` (`bigram_lz`, 16K blocks)** | **341.31** | **29.57%** | **9.46** | **2.04** | **11.48s** | **509.2** | **Yes** |
 
-- Choose `codec="bigram_lz"` (default) for maximum density. It shrinks shards 20.8% smaller than seekable `zstd_block_4k`, beats non-seekable `zstd -19`, encodes 20x faster than `zstd -19`, and streams at `1.37 to 2.23 GB/s` across threads.
-- Choose `codec="rans_order0"` for maximum single-core decode speed (`589 to 633 MB/s` 1T, `27 us` seek p50, `0.17s` encode) while still beating seekable `zstd_block_4k` and non-seekable `zstd_whole_l3` on size.
+On a `129.17 MB` (`32.29M` tokens) `o200k_base` slice that also includes `xz_whole (preset=6)` (LZMA2), `tokzip` (`bigram_lz`) reached **`39.34 MB`** (4K) and **`38.98 MB`** (16K) in `0.94s`, beating non-seekable `xz_whole` (`40.02 MB`, `71.11s` encode, `103.4 MB/s` decode).
 
-Reproduce both tables from scratch on your own machine:
+### Legacy 50k-vocab `uint16` (`gpt2`, `67.11 MB` raw, `33,554,432` tokens)
+
+| Codec | Size (MB) | % Raw `u16` | bits/tok | Encode | 1T Dec (MB/s) | Seekable |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `byte_shuffle + zstd_block_4k (l=3)` | 53.99 | 80.45% | 12.87 | 0.34s | 298.1 | Yes |
+| `byte_shuffle + zstd_block_4k (l=19)` | 52.91 | 78.84% | 12.61 | 4.97s | 269.2 | Yes |
+| `zstd_block_4k (l=3)` | 49.64 | 73.97% | 11.84 | 0.39s | 688.9 | Yes |
+| `brotli_block_4k (l=6)` | 49.57 | 73.86% | 11.82 | 2.28s | 112.9 | Yes |
+| `zstd_block_4k (l=19)` | 48.84 | 72.78% | 11.65 | 5.53s | 656.1 | Yes |
+| `tokzip` (`rans_order0`, 4K) | 48.36 | 72.06% | 11.53 | 0.17s | 589.1 | Yes |
+| `zstd_dict_block_4k (l=19)` (112 KB dict) | 46.47 | 69.24% | 11.08 | 6.86s | 616.2 | Yes |
+| `order0_shannon_bound` (ideal) | 46.35 | 69.07% | 11.05 | - | - | - |
+| `brotli_whole (l=9)` | 43.90 | 65.41% | 10.47 | 21.21s | 131.8 | No |
+| `zstd_whole (l=19)` | 40.45 | 60.28% | 9.64 | 16.67s | 536.3 | No |
+| **`tokzip` (`bigram_lz`, 4K blocks)** | **39.30** | **58.57%** | **9.37** | **0.84s** | **271.1** | **Yes** |
+| **`tokzip` (`bigram_lz`, 16K blocks)** | **38.94** | **58.03%** | **9.29** | **0.86s** | **281.1** | **Yes** |
+| `xz_whole (preset=6)` | 38.25 | 57.00% | 9.12 | 33.38s | 57.9 | No |
+
+Reproduce the full hostile baseline suite on your own machine:
 
 ```bash
-python benchmarks/bench_layer1.py --download-fineweb-mb 64 --dtype uint16 --vocab-size 50257 --block-tokens 4096
+python benchmarks/bench_layer1.py --download-fineweb-mb 64 --dtype uint16 --vocab-size 50257 --block-tokens 4096 --include-hostile
 ```
 
-Full logs, synthetic Zipfian runs, and historical before/after measurements live in [NOTES.md](NOTES.md).
+Full logs, RSS numbers, and seek-latency measurements live in [NOTES.md](NOTES.md).
 
-## Why general compressors underperform on token arrays
+## Why byte-plane splitting plus `zstd` fails on tokens
 
-General-purpose compressors (`lz4`, `snappy`, `zstd`) operate on raw bytes. Pre-tokenized LLM shards are arrays of 16-bit or 32-bit integers (`uint16` or `uint32`). Byte-level sliding windows split each integer across unaligned high and low bytes, which weakens LZ77 match finding and forces byte-level entropy coding instead of token-level entropy coding.
+Byte-plane transposing (Blosc or Bitshuffle style) works on smooth numeric arrays where adjacent integers share high bytes. BPE token IDs are arbitrary discrete indices. Splitting a `uint16` or `uint32` token across separate byte planes breaks the joint token identity and breaks cross-token phrase matches.
 
-`tokzip` operates natively on token IDs:
+On real FineWeb tokens, byte-plane splitting plus `zstd_block_4k` made `uint16` 8.8% worse (`53.99 MB` versus `49.64 MB`) and barely changed `uint32` (`528.89 MB` versus `530.83 MB`).
 
-1. **`rans_order0` (`CodecId = 1`):** Quantizes the Zipfian token distribution into a 14-bit CDF table and decodes 4 interleaved 32-bit rANS lanes through a single L2-resident 8-byte `DecodeSlot` table (`128 KB`). Rare tail tokens beyond the quantized head route through an escape side-channel.
-2. **`bigram_lz` (`CodecId = 2`, default):** Runs a two-stage token-native codec inside each independent block:
-   - Stage 1 decodes a frequency-ranked event stream (`<= 1,160` symbols, 64 KB `prob_bits = 13` L2-hot `DecodeTable`) and LZ distance codes (`8 KB` L1-hot `DecodeTable`) using 4-way interleaved rANS.
-   - Stage 2 reconstructs the block in L1 cache using a tiered variable-K bigram successor table (up to 64 successors per hot prefix token, stored rANS-compressed in the shard header), intra-block token-aligned LZ77 matches (`2 to 17` tokens), and 4-subdivision log rank-bucketed literals with a 64-bit `BitReader`.
+`tokzip` (`bigram_lz`, `CodecId = 2`) compresses token IDs directly inside each independent block:
+
+1. **Frequency-ranked log-bucketed literals:** Maps the active vocabulary by descending unigram frequency. The top 1,024 tokens code directly; rare tokens code as `(sub_bucket, extra_bits)` in `10 to 23` bits rather than 32-bit `u32` escapes.
+2. **Tiered variable-K bigram table:** Stores up to 64 common successors for hot prefix tokens (`<= 590 KB` raw, rANS-compressed in the shard model section, amortizing to `< 0.01 bits/tok` on 1 GB shards).
+3. **Token-aligned intra-block LZ77:** Matches repeated `2 to 17`-token phrases inside each 4K or 16K block.
+4. **4-way interleaved rANS:** Encodes the event stream (`<= 1,160` symbols, 64 KB `DecodeTable`) and LZ distance codes (`8 KB` `DecodeTable`) into independent blocks indexed by a footer `BlockIndex`.
 
 ```mermaid
 flowchart LR
@@ -69,7 +86,7 @@ flowchart LR
     I --> T["footer_offset (u64)"]
 ```
 
-Every block decodes independently via `mmap` using the footer offset index, so random shuffling reads only the overlapping block instead of scanning the shard. See [docs/FORMAT.md](docs/FORMAT.md) for the exact wire layout.
+See [docs/FORMAT.md](docs/FORMAT.md) for the exact binary specification.
 
 ## Install
 
@@ -98,22 +115,22 @@ uv pip install ".[torch,dev,bench]"
 import numpy as np
 import tokzip
 
-tokens = np.random.default_rng(0).integers(0, 50257, size=100_000, dtype=np.uint16)
+tokens = np.random.default_rng(0).integers(0, 200_019, size=100_000, dtype=np.uint32)
 
-# Encode a NumPy array (or an existing raw .bin shard via tokzip.encode_bin)
-meta = tokzip.encode_array(tokens, "shard.tzp", vocab_size=50257, block_tokens=4096)
+# Encode a NumPy array (or a raw .bin shard via tokzip.encode_bin)
+meta = tokzip.encode_array(tokens, "shard.tzp", vocab_size=200_019, block_tokens=4096)
 print(meta["codec"], meta["compressed_bytes"], meta["sha256"][:12])
 
 # O(1) random-access reads over mmap
 shard = tokzip.TzpShard("shard.tzp")
 assert shard.verify()
-block0 = shard.read_block(0)               # np.ndarray (uint16, zero-copy writable view)
+block0 = shard.read_block(0)               # zero-copy writable np.ndarray
 window = shard.read_range(4090, 2048)      # crosses block boundaries transparently
 ```
 
 ### PyTorch `DataLoader`
 
-`TzpDataset` opens shards lazily per worker and tracks `os.getpid()` so both `fork` and `spawn` multi-worker DataLoaders stay safe.
+`TzpDataset` loads PyTorch lazily (so non-PyTorch callers stay under `80 MB` peak RSS), opens shards per worker, and checks `os.getpid()` for both `fork` and `spawn` workers.
 
 ```python
 from torch.utils.data import DataLoader
@@ -127,13 +144,13 @@ for batch in loader:
     ...
 ```
 
-See [examples/pytorch_training_loop.py](examples/pytorch_training_loop.py) for a complete runnable script.
+See [examples/pytorch_training_loop.py](examples/pytorch_training_loop.py) for a runnable script.
 
 ### CLI
 
 ```bash
 # Compress a raw little-endian token shard (default codec: bigram_lz)
-tokzip encode fineweb_000.bin fineweb_000.tzp --dtype uint16 --vocab-size 50257 --block-tokens 4096
+tokzip encode fineweb_000.bin fineweb_000.tzp --dtype uint32 --vocab-size 200019 --block-tokens 4096
 
 # Inspect shard metadata without decoding blocks
 tokzip inspect fineweb_000.tzp --json
@@ -149,40 +166,34 @@ tokzip decode fineweb_000.tzp fineweb_000_restored.bin
 
 ```rust
 use std::path::Path;
-use tokzip_core::{write_u16_file_with_codec, CodecId, TzpReader};
+use tokzip_core::{write_u32_file_with_codec, CodecId, TzpReader};
 
 let path = Path::new("shard.tzp");
-write_u16_file_with_codec(path, &tokens, 50_257, 4096, CodecId::BigramLzRans)?;
+write_u32_file_with_codec(path, &tokens, 200_019, 4096, CodecId::BigramLzRans)?;
 
 let reader = TzpReader::open(path)?;
 reader.verify_sha256()?;
 
 let mut window = Vec::new();
-reader.read_range_u16(4090, 2048, &mut window)?;
+reader.read_range_u32(4090, 2048, &mut window)?;
 ```
 
 ## Development and testing
 
 ```bash
-# Rust checks (set PYO3_PYTHON to your venv python if system python differs)
 cargo fmt --check
 PYO3_PYTHON=.venv/bin/python cargo test --workspace
 PYO3_PYTHON=.venv/bin/python cargo clippy --workspace --all-targets -- -D warnings
-
-# Python extension and test suite
 maturin develop --release
 pytest tests/python/test_tokzip.py -v
 ```
 
-## Roadmap and open areas for contributors
+## Roadmap
 
-The `.tzp` container format is designed for extensibility via `codec_id` and `dtype` without breaking existing files. High-impact areas open for contribution:
+Two focused next steps:
 
-1. **Branchless or multi-stream `CodecId = 3`:** Split literals, bigram hits, and LZ sequences into separate streams to push `bigram_lz` single-core decode from `271 to 281 MB/s` past `500 MB/s`.
-2. **CUDA and Triton warp-level GPU decode:** Decompress independent `.tzp` blocks directly in GPU VRAM so PCIe and storage transfer 40% fewer bytes.
-3. **Async HTTP and S3 range-request reader:** Fetch the `.tzp` header, model section, footer `BlockIndex`, and arbitrary training blocks directly from cloud object storage without downloading full shards.
-4. **Multimodal tensor codecs (`bf16` and `fp16`):** Add exponent/mantissa plane splitting for embeddings, vision tokens, and audio latents.
-5. **Layer 2 compressed-domain training benchmarks:** Run controlled FineWeb training comparisons (Standard BPE versus SuperBPE versus Static 16-bit Equal-Info Windows) evaluated on exact byte-level bits-per-byte.
+1. **Async HTTP and S3 range-request reader:** Use the `.tzp` footer `BlockIndex` (see [docs/FORMAT.md](docs/FORMAT.md)) to stream individual blocks directly from object storage so distributed training clusters realize the 25 to 35% egress savings without downloading full shards.
+2. **Compressed-domain training research (Layer 2):** Run controlled FineWeb training comparisons (Standard BPE versus SuperBPE versus Static 16-bit Equal-Info Windows) evaluated on exact byte-level bits-per-byte to test whether sequence lengths and activation VRAM can shrink without degrading model accuracy.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
@@ -190,7 +201,6 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 - Binary container specification: [docs/FORMAT.md](docs/FORMAT.md)
 - Engineering and benchmark log: [NOTES.md](NOTES.md)
-- System design spec: [docs/superpowers/specs/2026-12-10-ai-dataset-compression-design.md](docs/superpowers/specs/2026-12-10-ai-dataset-compression-design.md)
 - Contributing guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Security policy: [SECURITY.md](SECURITY.md)
 - Changelog: [CHANGELOG.md](CHANGELOG.md)

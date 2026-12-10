@@ -157,3 +157,60 @@ Periodic log of decisions, benchmarks, dead ends, and milestones for `tokzip`.
 | `block_tokens = 16384` | RSS Δ / Peak RSS (MB) | 42.1 / 79.6 | 41.0 / 78.5 | -1.1 / -1.1 MB |
 
 - **Remaining bottleneck:** Even after eliminating Stage 2 table/branch overhead, `tokzip_v2` 1T decode (`271.1–281.1 MB/s`) remains bounded by Stage 1 running two 4-lane rANS passes (`events` + `dist_codes`) plus per-block Python buffer handoff, confirming `tokzip_v2` is best paired with multi-threaded `DataLoader` / `read_all()` (`885.9–2225.1 MB/s`) while `tokzip_v1` covers `>= 500 MB/s` 1T workloads.
+
+## 2026-12-10 — Hostile Baselines & 1.15 GB Modern 200k-Vocab `uint32` (`o200k_base`) FineWeb Benchmarks
+
+Ran the full adversarial baseline suite (`order0_shannon_bound`, `byte_shuffle + zstd_block_4k` at levels 3 and 19, `zstd_dict_block_4k` with a 112 KB trained dictionary, `brotli_block_4k`, `brotli_whole`, and `xz_whole` preset 6) across both legacy 50k `uint16` (`gpt2`) and modern 200k `uint32` (`o200k_base`) real FineWeb corpora. All codecs passed full-stream SHA-256 verification.
+
+### 1.15 GB `o200k_base` (`200,019` vocab, `uint32`, `288,522,240` tokens, `1,154.09 MB` raw `u32`, `1,341.1 MB` UTF-8)
+
+| Codec | Size (MB) | % Raw `u32` | bits/tok | bits/UTF8-B | Encode (12t) | 1T Dec (MB/s) | Seekable |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `order0_shannon_bound` (ideal) | 407.67 | 35.32% | 11.30 | 2.43 | - | N/A | - |
+| `zstd_block_4k (l=3)` | 530.83 | 46.00% | 14.72 | 3.17 | 0.92s | 580.2 | Yes |
+| `byte_shuffle + zstd_block_4k (l=3)` | 528.89 | 45.83% | 14.66 | 3.16 | 0.90s | 393.5 | Yes |
+| `zstd_block_4k (l=19)` | 508.74 | 44.08% | 14.11 | 3.03 | 30.74s | 594.2 | Yes |
+| `zstd_whole (l=3)` | 498.21 | 43.17% | 13.81 | 2.97 | 2.19s | 803.6 | No |
+| `brotli_block_4k (l=6)` | 489.39 | 42.40% | 13.57 | 2.92 | 18.61s | 161.4 | Yes |
+| `zstd_dict_block_4k (l=19)` (112 KB dict) | 458.70 | 39.75% | 12.72 | 2.74 | 43.04s | 516.0 | Yes |
+| `zstd_whole (l=19)` | 397.04 | 34.40% | 11.01 | 2.37 | 123.58s | 521.4 | No |
+| `tokzip` (`bigram_lz`, 4K) | 344.60 | 29.86% | 9.55 | 2.06 | 11.04s | 481.7 | Yes |
+| `tokzip` (`bigram_lz`, 16K) | 341.31 | 29.57% | 9.46 | 2.04 | 11.48s | 509.2 | Yes |
+
+### 129.17 MB `o200k_base` (`32,292,864` `uint32` tokens, `150.3 MB` UTF-8) including `xz_whole`
+
+| Codec | Size (MB) | % Raw `u32` | bits/tok | bits/UTF8-B | Encode | 1T Dec (MB/s) | Seekable |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `order0_shannon_bound` (ideal) | 45.58 | 35.29% | 11.29 | 2.43 | - | N/A | - |
+| `tokzip` (`rans_order0`, 4K) | 66.79 | 51.70% | 16.54 | 3.55 | 0.24s | 1001.2 | Yes |
+| `zstd_block_4k (l=3)` | 59.41 | 46.00% | 14.72 | 3.16 | 0.70s | 818.3 | Yes |
+| `byte_shuffle + zstd_block_4k (l=3)` | 59.20 | 45.83% | 14.67 | 3.15 | 0.41s | 463.5 | Yes |
+| `byte_shuffle + zstd_block_4k (l=19)` | 57.39 | 44.43% | 14.22 | 3.05 | 16.50s | 500.3 | Yes |
+| `byte_shuf + zstd_dict_blk_4k (l=19)` | 57.12 | 44.22% | 14.15 | 3.04 | 11.87s | 413.0 | Yes |
+| `zstd_block_4k (l=19)` | 56.94 | 44.08% | 14.11 | 3.03 | 20.81s | 843.6 | Yes |
+| `brotli_block_4k (l=6)` | 54.78 | 42.41% | 13.57 | 2.92 | 4.15s | 178.7 | Yes |
+| `byte_shuffle + zstd_whole (l=19)` | 51.87 | 40.15% | 12.85 | 2.76 | 39.34s | 427.8 | No |
+| `zstd_dict_block_4k (l=19)` (112 KB dict) | 51.35 | 39.76% | 12.72 | 2.73 | 20.84s | 699.2 | Yes |
+| `zstd_whole (l=19)` | 44.49 | 34.44% | 11.02 | 2.37 | 66.80s | 555.3 | No |
+| `xz_whole (preset=6)` | 40.02 | 30.98% | 9.91 | 2.13 | 71.11s | 103.4 | No |
+| `tokzip` (`bigram_lz`, 4K) | 39.34 | 30.46% | 9.75 | 2.09 | 0.94s | 469.9 | Yes |
+| `tokzip` (`bigram_lz`, 16K) | 38.98 | 30.18% | 9.66 | 2.07 | 0.93s | 506.6 | Yes |
+
+### 67.11 MB `gpt2` (`50,257` vocab, `uint16`, `33,554,432` tokens) hostile baselines
+
+| Codec | Size (MB) | % Raw `u16` | bits/tok | Encode | 1T Dec (MB/s) | Seekable |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `order0_shannon_bound` (ideal) | 46.35 | 69.07% | 11.05 | - | N/A | - |
+| `byte_shuf + zstd_dict_blk_4k (l=3)` | 54.35 | 80.99% | 12.96 | 0.61s | 271.5 | Yes |
+| `byte_shuffle + zstd_block_4k (l=3)` | 53.99 | 80.45% | 12.87 | 0.34s | 298.1 | Yes |
+| `byte_shuffle + zstd_block_4k (l=19)` | 52.91 | 78.84% | 12.61 | 4.97s | 269.2 | Yes |
+| `zstd_dict_block_4k (l=3)` | 49.70 | 74.06% | 11.85 | 0.66s | 758.4 | Yes |
+| `zstd_block_4k (l=3)` | 49.64 | 73.97% | 11.84 | 0.39s | 688.9 | Yes |
+| `brotli_block_4k (l=6)` | 49.57 | 73.86% | 11.82 | 2.28s | 112.9 | Yes |
+| `zstd_block_4k (l=19)` | 48.84 | 72.78% | 11.65 | 5.53s | 656.1 | Yes |
+| `byte_shuffle + zstd_whole (l=19)` | 48.04 | 71.59% | 11.45 | 29.42s | 285.9 | No |
+| `zstd_dict_block_4k (l=19)` (112 KB dict) | 46.47 | 69.24% | 11.08 | 6.86s | 616.2 | Yes |
+| `brotli_whole (l=9)` | 43.90 | 65.41% | 10.47 | 21.21s | 131.8 | No |
+| `xz_whole (preset=6)` | 38.25 | 57.00% | 9.12 | 33.38s | 57.9 | No |
+
+- **Key conclusion:** Byte-plane splitting plus `zstd` degrades `uint16` compression by 8.8% and barely moves `uint32` (-0.4%), because BPE token IDs lack numeric continuity across high/low bytes. On modern 200k-vocab `uint32` shards (`1.15 GB`), `tokzip` (`bigram_lz`) cuts stored size by `35.1%` vs seekable `zstd_block_4k (l=3)`, `24.9%` vs dictionary-trained `zstd_dict_block_4k (l=19)`, and `13.2%` vs non-seekable `zstd_whole (l=19)`, while also beating non-seekable `xz` on the `129.17 MB` `o200k_base` shard.

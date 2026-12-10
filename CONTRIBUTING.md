@@ -40,11 +40,10 @@ If your system Python matches `.venv/bin/python`, you can omit `PYO3_PYTHON`.
 
 ## High-impact areas to pick up
 
-1. **Faster single-core `bigram_lz` or `CodecId = 3`:** Split literal, bigram, and LZ sequence streams to eliminate Stage 2 branch misprediction and push single-core decode past `500 MB/s`.
-2. **GPU decompression kernels:** Build a CUDA or Triton warp-level decoder for `.tzp` blocks.
-3. **Async remote streaming:** Implement an HTTP and S3 range-request reader using the `.tzp` footer `BlockIndex`.
-4. **Multimodal tensor codecs:** Add `bf16` and `fp16` exponent/mantissa plane splitting for embeddings and vision latents.
-5. **Property-based fuzzing:** Add `cargo-fuzz` targets for `TzpReader::open`, `FreqModel::read_from`, `BigramLzModel::read_from`, and block decoders.
+1. **Async remote streaming:** Implement an HTTP and S3 range-request reader using the `.tzp` footer `BlockIndex` so training jobs stream individual compressed blocks without downloading full shards.
+2. **Property-based fuzzing:** Add `cargo-fuzz` targets for `TzpReader::open`, `FreqModel::read_from`, `BigramLzModel::read_from`, and block decoders.
+3. **Additional real-world benchmarks:** Benchmark new 128k to 256k tokenizers (Llama-3, Qwen, Gemma) and code/multilingual corpora at 1 GB+ shard scale.
+4. **Compressed-domain training research (Layer 2):** Controlled FineWeb training experiments comparing Standard BPE, SuperBPE, and Static 16-bit Equal-Info Windows on exact byte-level bits-per-byte.
 
 ## Pull request workflow
 

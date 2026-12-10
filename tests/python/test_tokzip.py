@@ -491,6 +491,72 @@ def test_benchmark_harness_smoke(tmp_path: Path) -> None:
         assert codecs[non_seekable]["seek_p99_ms"] is None
 
 
+def test_benchmark_harness_include_hostile_smoke(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    script = repo_root / "benchmarks" / "bench_layer1.py"
+    json_out = tmp_path / "bench_hostile_smoke.json"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--synthetic-mb",
+            "1",
+            "--seek-iters",
+            "20",
+            "--include-hostile",
+            "--json-out",
+            str(json_out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json_out.exists()
+
+    report = json.loads(json_out.read_text(encoding="utf-8"))
+    codecs = report["codecs"]
+    hostile_codecs = [
+        "order0_shannon_bound",
+        "byte_shuffle_zstd_block",
+        "zstd_block_l19",
+        "zstd_dict_block_l19",
+        "brotli_block_l6",
+        "xz_whole",
+    ]
+    for name in hostile_codecs:
+        assert name in codecs, f"missing hostile codec: {name}"
+        assert codecs[name]["sha256_ok"] is True, f"{name} failed SHA-256"
+        assert codecs[name]["compressed_bytes"] > 0
+
+    shannon = codecs["order0_shannon_bound"]
+    assert shannon["decode_1t_mb_s"] is None
+    assert shannon["decode_mt_mb_s"] is None
+    assert shannon["seek_p50_ms"] is None
+    assert shannon["seek_p99_ms"] is None
+    assert shannon["peak_alloc_mb"] is None
+    assert shannon["peak_rss_mb"] is None
+    assert shannon["rss_delta_mb"] is None
+    assert "| `order0_shannon_bound` |" in proc.stdout
+
+    for seekable_hostile in (
+        "byte_shuffle_zstd_block",
+        "zstd_block_l19",
+        "zstd_dict_block_l19",
+        "brotli_block_l6",
+    ):
+        assert codecs[seekable_hostile]["decode_1t_mb_s"] > 0
+        assert codecs[seekable_hostile]["decode_mt_mb_s"] > 0
+        assert codecs[seekable_hostile]["seek_p50_ms"] is not None
+        assert codecs[seekable_hostile]["seek_p99_ms"] is not None
+
+    assert codecs["xz_whole"]["decode_1t_mb_s"] > 0
+    assert codecs["xz_whole"]["decode_mt_mb_s"] is None
+    assert codecs["xz_whole"]["seek_p50_ms"] is None
+    assert codecs["xz_whole"]["seek_p99_ms"] is None
+
+
 def test_benchmark_harness_cli_download_fineweb_flag() -> None:
     import importlib.util
 
