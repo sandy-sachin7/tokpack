@@ -1,8 +1,12 @@
 [package]
 name = "tokzip-py"
-version = "0.1.0"
-edition = "2021"
+description = "PyO3 Python bindings for tokzip-core"
+version.workspace = true
+edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [lib]
 name = "_tokzip"

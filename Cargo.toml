@@ -3,4 +3,11 @@ members = ["crates/core", "crates/py"]
 resolver = "2"
 
 [workspace.package]
+version = "0.1.0"
+edition = "2021"
 rust-version = "1.80"
+license = "Apache-2.0"
+authors = ["Santhosh Sachin <sandy-sachin7@users.noreply.github.com>"]
+repository = "https://github.com/sandy-sachin7/tokzip"
+keywords = ["compression", "rans", "llm", "dataset", "pytorch"]
+categories = ["compression", "science"]

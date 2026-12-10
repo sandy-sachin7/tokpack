@@ -5,12 +5,48 @@ build-backend = "maturin"
 [project]
 name = "tokzip"
 version = "0.1.0"
-description = "Block-indexed token-native lossless compression and PyTorch DataLoader"
+description = "Block-indexed, token-native lossless compression engine and PyTorch DataLoader for LLM datasets"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
+authors = [
+    { name = "Santhosh Sachin", email = "sandy-sachin7@users.noreply.github.com" },
+]
+keywords = [
+    "compression",
+    "rans",
+    "llm",
+    "dataset",
+    "pytorch",
+    "dataloader",
+    "machine-learning",
+    "rust",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: System :: Archiving :: Compression",
+]
 dependencies = [
     "numpy>=1.24",
 ]
+
+[project.urls]
+Homepage = "https://github.com/sandy-sachin7/tokzip"
+Repository = "https://github.com/sandy-sachin7/tokzip"
+Issues = "https://github.com/sandy-sachin7/tokzip/issues"
+Changelog = "https://github.com/sandy-sachin7/tokzip/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 torch = ["torch>=2.0"]
