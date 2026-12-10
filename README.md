@@ -186,6 +186,44 @@ block0 = shard.read_block(0)               # zero-copy writable np.ndarray
 window = shard.read_range(4090, 2048)      # crosses block boundaries transparently
 ```
 
+### Drop-in integrations
+
+#### nanoGPT `np.memmap` drop-in
+
+Replace `np.memmap("train.bin", dtype=np.uint16, mode="r")` with `tokzip.open_memmap("train.tzp")`. Slices decode only the blocks they touch and return standard NumPy arrays:
+
+```python
+import numpy as np
+import torch
+import tokzip
+
+data = tokzip.open_memmap("train.tzp")  # drop-in for np.memmap(..., mode="r")
+ix = torch.randint(len(data) - 1024, (16,))
+x = torch.stack([torch.from_numpy((data[int(i) : int(i) + 1024]).astype(np.int64)) for i in ix])
+```
+
+See [examples/nanogpt_memmap_dropin.py](examples/nanogpt_memmap_dropin.py) for a runnable bit-exact comparison against `np.memmap`.
+
+#### Hugging Face `datasets` and `Trainer`
+
+Pack any pre-tokenized Hugging Face `Dataset` or `IterableDataset` into a `.tzp` shard, then pass `TzpDataset(..., return_dict=True)` directly to `Trainer` without creating an uncompressed Arrow cache on disk:
+
+```python
+import tokzip
+from tokzip import TzpDataset
+
+tokzip.encode_hf_dataset(
+    tokenized_hf_dataset,
+    "train_000.tzp",
+    vocab_size=200_019,
+    column="input_ids",
+    eos_token_id=199_999,
+)
+
+train_ds = TzpDataset(["train_000.tzp"], seq_len=2048, return_dict=True)
+# Each item is {"input_ids": LongTensor(2048), "labels": LongTensor(2048)}
+```
+
 ### PyTorch `DataLoader`
 
 `TzpDataset` loads PyTorch lazily (so non-PyTorch callers stay under `85 MB` peak RSS), opens shards per worker, and checks `os.getpid()` for both `fork` and `spawn` workers.
@@ -249,8 +287,7 @@ pytest tests/python/test_tokzip.py -v
 ## Roadmap
 
 1. **Publish PyPI wheels (`v0.1.0`):** Cut the first tagged release via PyPI Trusted Publishing so `pip install tokzip` works without a Rust toolchain.
-2. **Drop-in training adapters:** Add minimal adapters for `np.memmap` (nanoGPT style) and Hugging Face `datasets` workflows to lower adoption friction.
-3. **Coalesced HTTP and S3 range reader:** Stream multi-block ranges from object storage using the footer `BlockIndex` (see [docs/FORMAT.md](docs/FORMAT.md)) once external training pipelines adopt `.tzp`.
+2. **Coalesced HTTP and S3 range reader:** Stream multi-block ranges from object storage using the footer `BlockIndex` (see [docs/FORMAT.md](docs/FORMAT.md)) once external training pipelines adopt `.tzp`.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 

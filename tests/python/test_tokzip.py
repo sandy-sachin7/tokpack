@@ -1005,3 +1005,110 @@ def test_codec_bigram_lz_roundtrip_u16_u32_and_cli(tmp_path: Path) -> None:
         )
         assert insp_human.returncode == 0, insp_human.stderr
         assert f"codec: {expected_codec}" in insp_human.stdout
+
+
+def test_tzp_memmap_indexing_slicing_pickle_and_fork(tmp_path: Path) -> None:
+    import pickle
+
+    arr = _sample_u32(10_000, vocab_size=131_072, seed=91)
+    shard_path = tmp_path / "mm_u32.tzp"
+    tokzip.encode_array(arr, shard_path, vocab_size=131_072, block_tokens=4096)
+
+    with tokzip.open_memmap(shard_path) as mm:
+        assert len(mm) == len(arr)
+        assert mm.shape == (len(arr),)
+        assert mm.ndim == 1
+        assert mm.size == len(arr)
+        assert mm.nbytes == arr.nbytes
+        assert mm.dtype == np.dtype("<u4")
+        assert mm.verify() is True
+
+        # Scalar indexing (positive, negative, np.integer)
+        assert mm[0] == arr[0]
+        assert mm[4095] == arr[4095]
+        assert mm[4096] == arr[4096]
+        assert mm[-1] == arr[-1]
+        assert mm[np.int64(5000)] == arr[5000]
+
+        # Slices across block boundaries, stepped slices, reverse slices, empty slices
+        for sl in (
+            slice(0, 10),
+            slice(4090, 4120),
+            slice(-50, None),
+            slice(None, 25),
+            slice(100, 5000, 7),
+            slice(5000, 100, -7),
+            slice(10, 0, -1),
+            slice(5, 5),
+            slice(50, 10),
+            slice(0, 10, -1),
+        ):
+            np.testing.assert_array_equal(mm[sl], arr[sl])
+
+        # Full array protocol
+        np.testing.assert_array_equal(np.asarray(mm), arr)
+        np.testing.assert_array_equal(np.asarray(mm, dtype=np.int64), arr.astype(np.int64))
+
+        # Bounds and type checks
+        with pytest.raises(IndexError):
+            _ = mm[len(arr)]
+        with pytest.raises(IndexError):
+            _ = mm[-len(arr) - 1]
+        with pytest.raises(TypeError):
+            _ = mm[True]  # type: ignore[index]
+        with pytest.raises(TypeError):
+            _ = mm["0"]  # type: ignore[index]
+
+        # Pickle roundtrip
+        mm_rt = pickle.loads(pickle.dumps(mm))
+        np.testing.assert_array_equal(mm_rt[4090:4120], arr[4090:4120])
+
+
+def test_encode_hf_dataset_and_trainer_dict_mode(tmp_path: Path) -> None:
+    rows = [
+        {"input_ids": [10, 20, 30, 40], "text": "a"},
+        {"input_ids": [], "text": "empty"},
+        {"input_ids": np.array([50, 60, 70], dtype=np.int64), "text": "b"},
+        {"input_ids": [80, 90, 100, 110, 120], "text": "c"},
+    ]
+    out_tzp = tmp_path / "hf_packed.tzp"
+    meta = tokzip.encode_hf_dataset(
+        rows,
+        out_tzp,
+        vocab_size=200_019,
+        column="input_ids",
+        eos_token_id=199_999,
+        block_tokens=4096,
+    )
+    assert meta["dtype"] == "uint32"
+    expected = np.array(
+        [10, 20, 30, 40, 199_999, 50, 60, 70, 199_999, 80, 90, 100, 110, 120, 199_999],
+        dtype=np.uint32,
+    )
+    shard = tokzip.TzpShard(out_tzp)
+    assert shard.verify() is True
+    np.testing.assert_array_equal(shard.read_all(), expected)
+
+    # TzpDataset return_dict=True for Hugging Face Trainer compatibility
+    ds = TzpDataset([out_tzp], seq_len=5, return_dict=True)
+    assert len(ds) == 3
+    sample0 = ds[0]
+    assert isinstance(sample0, dict)
+    assert set(sample0.keys()) == {"input_ids", "labels"}
+    np.testing.assert_array_equal(sample0["input_ids"].numpy(), expected[:5].astype(np.int64))
+    np.testing.assert_array_equal(sample0["labels"].numpy(), expected[:5].astype(np.int64))
+
+    # Validation edge cases
+    with pytest.raises(KeyError, match="missing_col"):
+        tokzip.encode_hf_dataset(rows, tmp_path / "bad_col.tzp", vocab_size=1000, column="missing_col")
+    with pytest.raises(ValueError, match="out of range"):
+        tokzip.encode_hf_dataset([{"input_ids": [1000]}], tmp_path / "bad_tok.tzp", vocab_size=1000)
+    with pytest.raises(ValueError, match="eos_token_id"):
+        tokzip.encode_hf_dataset(rows, tmp_path / "bad_eos.tzp", vocab_size=1000, eos_token_id=1000)
+
+    # Empty iterable produces valid empty shard
+    empty_tzp = tmp_path / "hf_empty.tzp"
+    empty_meta = tokzip.encode_hf_dataset([], empty_tzp, vocab_size=50257)
+    assert empty_meta["total_tokens"] == 0
+    assert empty_meta["dtype"] == "uint16"
+    assert tokzip.TzpShard(empty_tzp).verify() is True

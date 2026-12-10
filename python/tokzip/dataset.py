@@ -14,13 +14,15 @@ from torch.utils.data import Dataset
 from . import TzpShard
 
 
-class TzpDataset(Dataset[torch.Tensor]):
+class TzpDataset(Dataset[Any]):
     """Fixed-length token sequence dataset backed by one or more ``.tzp`` shards."""
 
     def __init__(
         self,
         shard_paths: Sequence[str | os.PathLike[str]],
         seq_len: int,
+        *,
+        return_dict: bool = False,
     ) -> None:
         if seq_len <= 0:
             raise ValueError(f"seq_len must be > 0, got {seq_len}")
@@ -29,6 +31,7 @@ class TzpDataset(Dataset[torch.Tensor]):
                 "shard_paths must be a sequence of paths, not a single path"
             )
         self.seq_len = seq_len
+        self.return_dict = return_dict
         self._shard_paths = [os.fspath(p) for p in shard_paths]
 
         self._cum_samples: list[int] = []
@@ -62,7 +65,7 @@ class TzpDataset(Dataset[torch.Tensor]):
             self._shards[shard_idx] = shard
         return shard
 
-    def __getitem__(self, idx: int) -> torch.Tensor:
+    def __getitem__(self, idx: int) -> torch.Tensor | dict[str, torch.Tensor]:
         if idx < 0:
             idx += self._total_samples
         if idx < 0 or idx >= self._total_samples:
@@ -74,4 +77,7 @@ class TzpDataset(Dataset[torch.Tensor]):
         start_tok = local_idx * self.seq_len
 
         tokens = self._get_shard(shard_idx).read_range(start_tok, self.seq_len)
-        return torch.from_numpy(tokens.astype(np.int64))
+        tensor = torch.from_numpy(tokens.astype(np.int64))
+        if self.return_dict:
+            return {"input_ids": tensor, "labels": tensor}
+        return tensor

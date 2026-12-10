@@ -97,5 +97,7 @@ jobs:
       - name: Run pytest suite
         run: pytest tests/python/test_tokzip.py -v
 
-      - name: Run PyTorch training example
-        run: python examples/pytorch_training_loop.py
+      - name: Run examples
+        run: |
+          python examples/pytorch_training_loop.py
+          python examples/nanogpt_memmap_dropin.py

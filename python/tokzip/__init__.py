@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 import importlib.util
 import os
 from typing import TYPE_CHECKING, Any, Literal
@@ -94,6 +95,79 @@ def encode_array(
     )
 
 
+def encode_hf_dataset(
+    dataset: Iterable[Mapping[str, Any]],
+    dst_tzp: str | os.PathLike[str],
+    vocab_size: int,
+    *,
+    column: str = "input_ids",
+    dtype: DtypeName | None = None,
+    block_tokens: int = 4096,
+    codec: CodecName = "bigram_lz",
+    eos_token_id: int | None = None,
+) -> dict[str, Any]:
+    """Pack token sequences from a Hugging Face ``Dataset`` (or dict iterable) into a ``.tzp`` shard."""
+    _validate_encode_params(vocab_size, block_tokens)
+    _validate_codec(codec)
+
+    if dtype is None:
+        dtype_name: DtypeName = "uint16" if vocab_size <= 65536 else "uint32"
+    elif dtype in ("uint16", "uint32"):
+        dtype_name = dtype
+    else:
+        raise ValueError(f"unsupported dtype {dtype!r}; expected 'uint16' or 'uint32'")
+
+    if dtype_name == "uint16" and vocab_size > 65536:
+        raise ValueError(f"vocab_size {vocab_size} exceeds uint16 range; pass dtype='uint32'")
+
+    np_dtype = np.dtype("<u2") if dtype_name == "uint16" else np.dtype("<u4")
+    eos_arr: np.ndarray | None = None
+    if eos_token_id is not None:
+        if isinstance(eos_token_id, bool) or not isinstance(eos_token_id, int):
+            raise ValueError(
+                f"eos_token_id must be an integer, got {type(eos_token_id).__name__}"
+            )
+        if eos_token_id < 0 or eos_token_id >= vocab_size:
+            raise ValueError(
+                f"eos_token_id {eos_token_id} out of range [0, {vocab_size})"
+            )
+        eos_arr = np.array([eos_token_id], dtype=np_dtype)
+
+    chunks: list[np.ndarray] = []
+    for row in dataset:
+        if column not in row:
+            raise KeyError(f"column {column!r} not found in dataset row")
+        seq = np.asarray(row[column])
+        if seq.size == 0:
+            continue
+        if seq.ndim != 1:
+            raise ValueError(
+                f"expected 1-D token sequence in column {column!r}, got {seq.ndim}-D"
+            )
+        if not np.issubdtype(seq.dtype, np.integer):
+            raise ValueError(
+                f"expected integer token IDs in column {column!r}, got {seq.dtype}"
+            )
+        min_val = int(seq.min())
+        max_val = int(seq.max())
+        if min_val < 0 or max_val >= vocab_size:
+            raise ValueError(
+                f"token ID out of range [0, {vocab_size}): min={min_val}, max={max_val}"
+            )
+        chunks.append(np.ascontiguousarray(seq, dtype=np_dtype))
+        if eos_arr is not None:
+            chunks.append(eos_arr)
+
+    combined = np.concatenate(chunks) if chunks else np.empty(0, dtype=np_dtype)
+    return encode_array(
+        combined,
+        dst_tzp,
+        vocab_size=vocab_size,
+        block_tokens=block_tokens,
+        codec=codec,
+    )
+
+
 class TzpShard:
     """Memory-mapped random-access reader for a ``.tzp`` shard."""
 
@@ -177,7 +251,16 @@ def _torch_available() -> bool:
         return False
 
 
-__all__ = ["encode_bin", "encode_array", "TzpShard"]
+from .memmap import TzpMemmap, open_memmap
+
+__all__ = [
+    "encode_bin",
+    "encode_array",
+    "encode_hf_dataset",
+    "TzpShard",
+    "TzpMemmap",
+    "open_memmap",
+]
 if _torch_available():
     __all__.append("TzpDataset")
 
