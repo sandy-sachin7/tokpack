@@ -126,6 +126,8 @@ Calling `tokpack.open_memmap` on every step without caching adds `~3.1 ms/batch`
 python benchmarks/bench_dataloader.py --synthetic-mb 64 --dtype uint32 --vocab-size 200019
 ```
 
+On a larger-than-RAM Google Colab VM (`2` vCPUs, `13.61 GB` RAM, `19.00 GB` raw `uint32` = `4.75B` `o200k_base` tokens across 19 shards; [benchmarks/colab_cold_cache_nvme.ipynb](benchmarks/colab_cold_cache_nvme.ipynb)), `tokpack` shrinks the corpus to **`5.66 GB` (`29.8%` of raw, fitting entirely in RAM)** versus `8.74 GB` for `zstd_block_4k`. On first-read cold persistent disk (`posix_fadvise(DONTNEED)`), `tokpack` edged raw `np.memmap` (`1.13` versus `0.96 M tok/s`, `+17.7%`); once host/hypervisor disk cache warmed, raw `np.memmap` led (`12.97 to 21.57 M tok/s` versus `6.17 to 8.15 M tok/s` on 2 vCPUs). `tokpack` is a storage, download, and egress format that stays >100x faster than GPU training consumption, not a warm-cache throughput accelerator.
+
 ### Attribution ablation: `rank_remap + ULEB128 + zstd_dict` versus `tokpack`
 
 To isolate how much compression comes from frequency-rank remapping alone versus `tokpack`'s bigram table, intra-block token LZ77, and rANS coder, [benchmarks/bench_ablation.py](benchmarks/bench_ablation.py) benchmarks self-contained seekable 4K-token blocks (including rank-map header, 590 KiB `zstd` dictionary, and block index; SHA-256 verified):

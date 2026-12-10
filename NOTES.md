@@ -373,3 +373,22 @@ Raw UTF-8 text compression baselines (`150.30 MB` UTF-8, single-core `o200k_base
   - Upgraded `crates/core/src/writer.rs` to crash-atomic sibling temp-file + `sync_all()` + `rename` writes with automatic temp cleanup on error.
   - Added lossless two-way Megatron-LM `.bin`/`.idx` converter (`python/tokpack/megatron.py`, 9 tests in `tests/python/test_megatron.py`).
   - Added clean-venv wheel and `sdist` install + pytest smoke tests across Linux `x86_64`, Linux `aarch64`, and macOS `arm64` (`3.10..3.13`) in `.github/workflows/release.yml`.
+
+## 2026-12-10 — Google Colab T4 19.00 GB (`4.75B` tokens) Cold-Cache vs Warm-Cache Benchmark
+
+- **Notebook:** `benchmarks/colab_cold_cache_nvme.ipynb` (`tokpack>=0.1.0` installed directly from PyPI `cp313` Linux `x86_64` wheel).
+- **Hardware:** Google Colab T4 VM (`Intel Xeon @ 2.00GHz`, 2 logical cores, `13.61 GB` host RAM, `252.95 GB` free disk, Python `3.13.18`, PyTorch `2.14.1+cu130`).
+- **Corpus (`19` shards x `1.00 GB` raw `uint32` = `19.00 GB`, `4,749,987,840` tokens, `1.40x` host RAM, bit-exact verified 16/16 random windows + 8/8 Dataset samples):**
+  - `raw_memmap`: `19.00 GB` (`100.0%`, exceeds `13.61 GB` RAM)
+  - `zstd_block_4k` (l=3): `8.74 GB` (`46.0%`)
+  - `tokpack` (`bigram_lz`, 4K): **`5.66 GB` (`29.8%` of raw, `-35.2%` vs `zstd_block_4k`, fits entirely inside `13.61 GB` RAM)**
+- **DataLoader (`500` random steps x `16 x 2048` = `16.38M` tokens, `num_workers=4`, 3 repeats, page cache evicted via `posix_fadvise(DONTNEED)` before each cold repeat):**
+  - **Cold-Cache (Repeat 1 true cold persistent disk min..max | median across 3 repeats):**
+    - `raw_memmap`: `0.96..13.50 M tok/s` (med `12.97 M tok/s`, CPU `2.00s`)
+    - `zstd_block_4k`: `1.12..10.27 M tok/s` (med `9.41 M tok/s`, CPU `2.59s`)
+    - `tokpack`: `1.13..6.47 M tok/s` (med `6.17 M tok/s`, CPU `4.60s`)
+  - **Warm-Cache (1 warm-up + 3 cached repeats):**
+    - `raw_memmap`: `21.57 M tok/s` (CPU `1.43s`)
+    - `zstd_block_4k`: `14.57 M tok/s` (CPU `2.13s`)
+    - `tokpack`: `8.15 M tok/s` (CPU `3.90s`)
+- **Honest conclusion:** On true first-read cold persistent disk (Repeat 1), `tokpack` (`1.13 M tok/s`) beat raw `np.memmap` (`0.96 M tok/s`) by **+17.7%** by reading 70% fewer bytes from storage. Once the cloud hypervisor/host cache warms (Repeats 2–3), a 2-vCPU VM is CPU-bound decoding `tokpack` (`6.17–8.15 M tok/s` vs `12.97–21.57 M tok/s` raw), though `6.17 M tok/s` still gives >100x headroom over GPU training consumption. `tokpack` is primarily a storage, download, and egress format with a modest cold-disk edge, not a warm-cache throughput accelerator.
