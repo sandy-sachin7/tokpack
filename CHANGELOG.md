@@ -4,6 +4,17 @@ All notable changes to `tokpack` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-10
+
+### Added
+
+- Standalone zero-Rust, stdlib-only reference decoder (`reference/tpk_ref_decode.py`), 5 deterministic golden `.tpk` test vectors (`tests/vectors/`, `58 KB` total, `manifest.json`), 11 cross-verification tests (`tests/python/test_reference_decoder.py`), and formal format governance policy (`docs/COMPATIBILITY.md`).
+- Crash-atomic `.tpk` writes in `crates/core/src/writer.rs` (sibling temp file + `flush()` + `sync_all()` + atomic `rename`, with automatic temp cleanup on error).
+- Lossless two-way Megatron-LM / GPT-NeoX `MMapIndexedDataset` (`.bin`/`.idx`, `MMIDIDX\x00\x00`) converter in `python/tokpack/megatron.py` (`megatron_to_tpk`, `tpk_to_megatron`, preserving exact `.idx` document boundaries for `uint16` and `int32` corpora) with 9 roundtrip and validation tests.
+- Attribution ablation harness (`benchmarks/bench_ablation.py`) comparing `rank_remap + ULEB128 + seekable zstd_dict (l=19)` against `tokpack` across FineWeb `o200k_base` (`-8.7%`), FineWeb `gpt2` (`-9.3%`), and Python/C/C++ code (`+1.0%`).
+- Reproducible Google Colab larger-than-RAM cold-cache NVMe and GPU training benchmark notebook (`benchmarks/colab_cold_cache_nvme.ipynb`), verified on a `19.00 GB` (`4.75B` token) corpus on Colab T4 (`5.66 GB` `.tpk`, `+17.7%` faster on first-read cold persistent disk).
+- Clean-venv wheel and `sdist` install + pytest verification across Linux `x86_64`, Linux `aarch64`, macOS `arm64` (`3.10..3.13`), and `sdist` in `.github/workflows/release.yml`, and full `pytest tests/python` coverage (48 tests) in `.github/workflows/ci.yml`.
+
 ## [0.1.0] - 2026-12-10
 
 ### Added

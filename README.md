@@ -126,7 +126,7 @@ Calling `tokpack.open_memmap` on every step without caching adds `~3.1 ms/batch`
 python benchmarks/bench_dataloader.py --synthetic-mb 64 --dtype uint32 --vocab-size 200019
 ```
 
-On a larger-than-RAM Google Colab VM (`2` vCPUs, `13.61 GB` RAM, `19.00 GB` raw `uint32` = `4.75B` `o200k_base` tokens across 19 shards; [benchmarks/colab_cold_cache_nvme.ipynb](benchmarks/colab_cold_cache_nvme.ipynb)), `tokpack` shrinks the corpus to **`5.66 GB` (`29.8%` of raw, fitting entirely in RAM)** versus `8.74 GB` for `zstd_block_4k`. On first-read cold persistent disk (`posix_fadvise(DONTNEED)`), `tokpack` edged raw `np.memmap` (`1.13` versus `0.96 M tok/s`, `+17.7%`); once host/hypervisor disk cache warmed, raw `np.memmap` led (`12.97 to 21.57 M tok/s` versus `6.17 to 8.15 M tok/s` on 2 vCPUs). `tokpack` is a storage, download, and egress format that stays >100x faster than GPU training consumption, not a warm-cache throughput accelerator.
+On a larger-than-RAM Google Colab VM (`2` vCPUs, `13.61 GB` RAM, `19.00 GB` raw `uint32` = `4.75B` `o200k_base` tokens across 19 shards; [benchmarks/colab_cold_cache_nvme.ipynb](benchmarks/colab_cold_cache_nvme.ipynb) / [Open in Google Colab](https://colab.research.google.com/github/sandy-sachin7/tokpack/blob/main/benchmarks/colab_cold_cache_nvme.ipynb)), `tokpack` shrinks the corpus to **`5.66 GB` (`29.8%` of raw, fitting entirely in RAM)** versus `8.74 GB` for `zstd_block_4k`. On first-read cold persistent disk (`posix_fadvise(DONTNEED)`), `tokpack` edged raw `np.memmap` (`1.13` versus `0.96 M tok/s`, `+17.7%`); once host/hypervisor disk cache warmed, raw `np.memmap` led (`12.97 to 21.57 M tok/s` versus `6.17 to 8.15 M tok/s` on 2 vCPUs). `tokpack` is a storage, download, and egress format that stays >100x faster than GPU training consumption, not a warm-cache throughput accelerator.
 
 ### Attribution ablation: `rank_remap + ULEB128 + zstd_dict` versus `tokpack`
 
@@ -370,6 +370,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 - Binary container specification: [docs/FORMAT.md](docs/FORMAT.md)
 - Format compatibility and governance policy: [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)
 - Standalone pure-Python reference decoder: [reference/tpk_ref_decode.py](reference/tpk_ref_decode.py) and [tests/vectors/](tests/vectors/)
+- Cold-cache NVMe Google Colab benchmark: [Open in Google Colab](https://colab.research.google.com/github/sandy-sachin7/tokpack/blob/main/benchmarks/colab_cold_cache_nvme.ipynb) ([benchmarks/colab_cold_cache_nvme.ipynb](benchmarks/colab_cold_cache_nvme.ipynb))
 - Engineering and benchmark log: [NOTES.md](NOTES.md)
 - Contributing guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Security policy: [SECURITY.md](SECURITY.md)
