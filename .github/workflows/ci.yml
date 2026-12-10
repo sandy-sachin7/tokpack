@@ -91,8 +91,10 @@ jobs:
             pip install torch
           fi
 
-      - name: Build release extension
-        run: maturin develop --release
+      - name: Build and install release wheel
+        run: |
+          maturin build --release --interpreter "$(which python)" --out dist
+          pip install --force-reinstall --no-deps dist/*.whl
 
       - name: Run pytest suite
         run: pytest tests/python/test_tokpack.py -v
