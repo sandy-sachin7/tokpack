@@ -4,9 +4,7 @@ All notable changes to `tokpack` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-Planned for `0.1.0` (not yet tagged or published to PyPI or crates.io).
+## [0.1.0] - 2026-12-10
 
 ### Added
 

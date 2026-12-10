@@ -180,7 +180,14 @@ See [docs/FORMAT.md](docs/FORMAT.md) for the exact binary specification.
 
 ## Install
 
-`v0.1.0` wheel builds for Linux (`x86_64`, `aarch64`) and macOS (`arm64`) on Python `3.10 to 3.13` are configured in [.github/workflows/release.yml](.github/workflows/release.yml). Until `v0.1.0` is tagged and published to PyPI, build from source (requires Rust `1.80+` and Python `3.10+`):
+Prebuilt wheels for Linux (`x86_64`, `aarch64`) and macOS (`arm64`) on Python `3.10 to 3.13` are published to PyPI:
+
+```bash
+pip install tokpack
+pip install "tokpack[torch]"
+```
+
+To build from source (requires Rust `1.80+` and Python `3.10+`):
 
 ```bash
 git clone https://github.com/sandy-sachin7/tokpack.git
@@ -190,13 +197,6 @@ source .venv/bin/activate
 uv pip install maturin numpy
 maturin develop --release
 uv pip install ".[torch,dev,bench]"
-```
-
-Once `v0.1.0` is published on PyPI:
-
-```bash
-pip install tokpack
-pip install "tokpack[torch]"
 ```
 
 ## Quickstart
