@@ -41,6 +41,13 @@ jobs:
               exit 1
             fi
           done
+      - name: Install and smoke-test Linux wheel
+        shell: bash
+        run: |
+          python -m venv /tmp/wheel-test
+          /tmp/wheel-test/bin/pip install --upgrade pip
+          /tmp/wheel-test/bin/pip install dist/*-cp312-*.whl pytest
+          /tmp/wheel-test/bin/pytest tests/python/test_reference_decoder.py tests/python/test_megatron.py -v
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-linux-${{ matrix.target }}
@@ -62,6 +69,13 @@ jobs:
           target: aarch64-apple-darwin
           args: --release --out dist -i python
           sccache: "true"
+      - name: Install and smoke-test macOS wheel
+        shell: bash
+        run: |
+          python -m venv /tmp/wheel-test
+          /tmp/wheel-test/bin/pip install --upgrade pip
+          /tmp/wheel-test/bin/pip install dist/*.whl pytest
+          /tmp/wheel-test/bin/pytest tests/python/test_reference_decoder.py tests/python/test_megatron.py -v
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-macos-aarch64-py${{ matrix.python-version }}
@@ -71,11 +85,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
       - name: Build source distribution
         uses: PyO3/maturin-action@v1
         with:
           command: sdist
           args: --out dist
+      - name: Install and smoke-test sdist
+        shell: bash
+        run: |
+          python -m venv /tmp/sdist-test
+          /tmp/sdist-test/bin/pip install --upgrade pip
+          /tmp/sdist-test/bin/pip install dist/*.tar.gz pytest
+          /tmp/sdist-test/bin/pytest tests/python/test_reference_decoder.py tests/python/test_megatron.py -v
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-sdist

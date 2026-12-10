@@ -349,3 +349,27 @@ Raw UTF-8 text compression baselines (`150.30 MB` UTF-8, single-core `o200k_base
   - Added PID-, lock-, and stat-safe LRU shard caching to `open_memmap` to eliminate the `+3.1 ms/batch` model re-parse penalty in nanoGPT-style `get_batch` loops.
   - Added `TpkReader::open_bytes`, fallible `try_reserve` untrusted-input bounds checks across header/model/index/block decoders, `fuzz/fuzz_targets/fuzz_tpk_reader.rs`, and 2,000-case deterministic mutation tests in `tokpack-core`.
   - Pinned Linux manylinux interpreters (`python3.10` to `python3.13`) and added wheel-tag verification in `.github/workflows/release.yml`.
+
+## 2026-12-10 — Post-v0.1.0 Council Wave: Rank-Remap Ablation, Pure-Python Reference Decoder, Golden Vectors, Atomic Writes, and Megatron-LM Converter
+
+- **Attribution ablation (`benchmarks/bench_ablation.py`, 4K seekable blocks, 590 KiB `zstd` dict, self-contained sizes including rank-map/dict/index, SHA-256 verified):**
+  - FineWeb English `o200k_base` (`129.18 MB` `u32`, `32,294,297` tokens):
+    - `zstd_dict_block_4k (l=19)`: `49.87 MB` (`12.35 bits/tok`)
+    - `rank_remap + uleb128 (raw)`: `53.18 MB` (`13.17 bits/tok`)
+    - `rank_remap + uleb128 + zstd_4k (l=3 / l=19)`: `44.72 MB` / `44.06 MB`
+    - `rank_remap + uleb128 + zstd_dict_4k (l=19)`: `43.09 MB` (`10.67 bits/tok`, `+9.51%` larger than `tokpack`)
+    - `rank_remap + u32_le + zstd_dict_4k (l=19)`: `48.02 MB` (`11.90 bits/tok`)
+    - `tokpack (bigram_lz, 4K)`: `39.34 MB` (`9.75 bits/tok`, **-8.7% vs `rank_remap + uleb128 + zstd_dict_4k`**)
+  - FineWeb English `gpt2` (`67.11 MB` `u16`, `33,554,432` tokens):
+    - `zstd_dict_block_4k (l=19)`: `45.42 MB` (`10.83 bits/tok`)
+    - `rank_remap + uleb128 + zstd_dict_4k (l=19)`: `43.31 MB` (`10.33 bits/tok`, `+10.20%` larger than `tokpack`)
+    - `tokpack (bigram_lz, 4K)`: `39.30 MB` (`9.37 bits/tok`, **-9.3% vs `rank_remap + uleb128 + zstd_dict_4k`**)
+  - Python/C/C++ code `o200k_base` (`51.36 MB` `u32`, `12,839,080` tokens):
+    - `zstd_dict_block_4k (l=19)`: `10.35 MB` (`6.45 bits/tok`)
+    - `rank_remap + uleb128 + zstd_dict_4k (l=19)`: `9.13 MB` (`5.69 bits/tok`, **-1.0% smaller than `tokpack`**)
+    - `tokpack (bigram_lz, 4K)`: `9.22 MB` (`5.74 bits/tok`)
+- **Format independence & durability:**
+  - Added standalone zero-Rust stdlib-only reference decoder (`reference/tpk_ref_decode.py`), 5 deterministic golden `.tpk` vectors (`tests/vectors/`, `58 KB` total, `manifest.json`), `docs/COMPATIBILITY.md`, and 11 cross-verification tests (`tests/python/test_reference_decoder.py`).
+  - Upgraded `crates/core/src/writer.rs` to crash-atomic sibling temp-file + `sync_all()` + `rename` writes with automatic temp cleanup on error.
+  - Added lossless two-way Megatron-LM `.bin`/`.idx` converter (`python/tokpack/megatron.py`, 9 tests in `tests/python/test_megatron.py`).
+  - Added clean-venv wheel and `sdist` install + pytest smoke tests across Linux `x86_64`, Linux `aarch64`, and macOS `arm64` (`3.10..3.13`) in `.github/workflows/release.yml`.

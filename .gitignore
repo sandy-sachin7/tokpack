@@ -17,6 +17,7 @@ build/
 data/
 *.bin
 *.tpk
+!tests/vectors/*.tpk
 *.zst
 *.lz4
 *.snappy

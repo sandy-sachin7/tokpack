@@ -97,7 +97,7 @@ jobs:
           pip install --force-reinstall --no-deps dist/*.whl
 
       - name: Run pytest suite
-        run: pytest tests/python/test_tokpack.py -v
+        run: pytest tests/python -v
 
       - name: Run examples
         run: |

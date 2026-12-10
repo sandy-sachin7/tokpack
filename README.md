@@ -5,14 +5,14 @@
 [![Rust MSRV 1.80](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](Cargo.toml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 
-`tokpack` is a block-indexed, lossless compression format for pre-tokenized LLM datasets stored as `uint32` or `uint16` arrays. On FineWeb tokenized with `o200k_base` (200k vocabulary, `uint32`, 4K-token blocks), `tokpack` is:
+`tokpack` is a block-indexed, lossless compression format for pre-tokenized LLM datasets stored as `uint32` or `uint16` arrays (Python/Rust `.tpk` shards; unrelated to the npm package of the same name). On FineWeb tokenized with `o200k_base` (200k vocabulary, `uint32`, 4K-token blocks), `tokpack` is:
 
-- **69.5% to 70.1% smaller** than raw `uint32` arrays (`39.34 MB` versus `129.18 MB` at 32.3M tokens; `344.60 MB` versus `1,154.09 MB` at 288.5M tokens)
-- **45.9% smaller** than 18-bit packed token arrays (`72.66 MB`)
-- **21.1% smaller** than seekable `zstd -19` with a 590 KiB dictionary (`49.87 MB`), and **18.1% to 20.5% smaller** than 1 MiB-dictionary `zstd -19` across 4K to 256K blocks
+- **21.1% smaller** than seekable `zstd -19` with a 590 KiB dictionary (`39.34 MB` versus `49.87 MB`), and **35.1% smaller** than seekable `zstd -3` at 1.15 GB scale (`344.60 MB` versus `530.83 MB`)
+- **8.7% to 9.3% smaller** than `frequency-rank remap + ULEB128 varint + seekable zstd -19` with a 590 KiB dictionary on FineWeb (`39.34 MB` versus `43.09 MB` on `o200k_base`; `39.30 MB` versus `43.31 MB` on `gpt2`)
 - **21.0% smaller** than seekable chunked UTF-8 text compressed with 590 KiB-dictionary `zstd -19` (`49.80 MB`), and **10.7% smaller** than non-seekable `xz` on raw UTF-8 text (`44.04 MB`)
+- **69.5% to 70.1% smaller** than raw `uint32` arrays (`39.34 MB` versus `129.18 MB` at 32.3M tokens; `344.60 MB` versus `1,154.09 MB` at 288.5M tokens) and **45.9% smaller** than 18-bit packed arrays (`72.66 MB`)
 
-Every `.tpk` shard supports O(1) block lookup plus single-block decode and full-stream SHA-256 verification. `tokpack` is written in Rust (zero `unsafe` in codec logic, MSRV 1.80) with `PyO3` Python bindings, a read-only 1-D `np.memmap`-compatible view (`TpkMemmap`), a fork- and spawn-safe PyTorch `TpkDataset`, and a streaming CLI.
+Every `.tpk` shard supports O(1) block lookup, single-block decode, crash-atomic writes (`temp + sync_all + rename`), and full-stream SHA-256 verification. `tokpack` is written in Rust (zero `unsafe` in codec logic, MSRV 1.80) with `PyO3` Python bindings, a standalone pure-Python reference decoder ([reference/tpk_ref_decode.py](reference/tpk_ref_decode.py)), golden test vectors ([tests/vectors/](tests/vectors/)), a read-only 1-D `np.memmap`-compatible view (`TpkMemmap`), a fork- and spawn-safe PyTorch `TpkDataset`, a lossless two-way Megatron-LM `.bin`/`.idx` converter, and a streaming CLI.
 
 ## Who this is for
 
@@ -23,6 +23,13 @@ Raw S3 storage costs around `$23` per TB-month, so cloud storage bills alone rar
 - Pipelines comparing pre-tokenized binary shards against `Parquet+zstd` or `MDS+zstd` text archives while needing exact token-offset seeking and zero runtime tokenizer drift
 
 A GPU training run consumes tens of thousands of tokens per second per GPU (`< 1 MB/s` of `uint32` tokens per GPU). Single-core `tokpack` decoding runs at `119 to 127 M tok/s` (`477 to 509 MB/s` raw `uint32`). In `benchmarks/bench_dataloader.py` (4 workers, `batch_size=16`, `seq_len=2048`, `shuffle=True`), `TpkDataset` sustains `52.13 M tok/s` versus `66.13 M tok/s` for raw `np.memmap` while using `30.5%` of the disk footprint.
+
+### When not to use `tokpack`
+
+- **Your dataset fits comfortably on disk as raw `.bin` and stays in RAM page cache:** raw `np.memmap` is faster (`66.13` versus `52.13 M tok/s` in warm-cache `DataLoader`).
+- **Tiny shards under 5M tokens:** each `.tpk` shard embeds a `~250 to 960 KB` model section; use shards of at least `10M` tokens (`40 MB` raw `u32`).
+- **Repetitive source-code corpora where you do not need exact token-offset seeking:** `64 to 256 KiB` seekable UTF-8 `zstd -19` (`8.77 to 8.94 MB`) matches `tokpack` (`8.70 to 8.83 MB`), and `rank_remap + ULEB128 + zstd_dict` (`9.13 MB`) edges 4K `tokpack` (`9.22 MB`) by `1.0%`.
+- **Whole-file archival without random access:** non-seekable `xz` or `zstd -19` on UTF-8 text is simpler if you never seek by token offset.
 
 ## Benchmarks
 
@@ -113,11 +120,23 @@ Measured with [benchmarks/bench_dataloader.py](benchmarks/bench_dataloader.py) o
 | nanoGPT `get_batch` open-per-batch (`16 x 1024`, default cache) | `0.509 ms/batch` (`30.15 M tok/s`) | - | `1.938 ms/batch` (`8.34 M tok/s`) |
 | nanoGPT `get_batch` open-per-batch (`16 x 1024`, `cache=False`) | - | - | `4.985 ms/batch` (`3.24 M tok/s`) |
 
-Calling `tokpack.open_memmap` on every step without caching adds `~3.1 ms/batch` to re-parse the `~960 KB` model section. The built-in PID- and stat-safe LRU shard cache removes that overhead (`1.938 ms/batch` versus `1.890 ms/batch` kept-open). Reproduce:
+Calling `tokpack.open_memmap` on every step without caching adds `~3.1 ms/batch` to re-parse the `~960 KB` model section. The built-in PID- and stat-safe LRU shard cache removes that overhead (`1.938 ms/batch` versus `1.890 ms/batch` kept-open). While `1.94 ms` is `3.8x` slower than raw `np.memmap` (`0.51 ms`), both are noise against a real GPU training step of `100 to 500+ ms`. Reproduce:
 
 ```bash
 python benchmarks/bench_dataloader.py --synthetic-mb 64 --dtype uint32 --vocab-size 200019
 ```
+
+### Attribution ablation: `rank_remap + ULEB128 + zstd_dict` versus `tokpack`
+
+To isolate how much compression comes from frequency-rank remapping alone versus `tokpack`'s bigram table, intra-block token LZ77, and rANS coder, [benchmarks/bench_ablation.py](benchmarks/bench_ablation.py) benchmarks self-contained seekable 4K-token blocks (including rank-map header, 590 KiB `zstd` dictionary, and block index; SHA-256 verified):
+
+| Corpus (4K seekable blocks) | `zstd_dict_4k` l=19 (MB) | `rank_remap + uleb128` raw (MB) | `rank_remap + uleb128 + zstd_dict` l=19 (MB) | **`tokpack` `bigram_lz` (MB)** | `tokpack` vs remapped `zstd_dict` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FineWeb English `o200k_base` (`129.18 MB` `u32`) | 49.87 | 53.18 | 43.09 | **39.34** | **-8.7%** (`-0.93 b/tok`) |
+| FineWeb English `gpt2` (`67.11 MB` `u16`) | 45.42 | 54.14 | 43.31 | **39.30** | **-9.3%** (`-0.96 b/tok`) |
+| Python and C/C++ code `o200k_base` (`51.36 MB` `u32`) | 10.35 | 21.12 | **9.13** | 9.22 | `+1.0%` (`+0.06 b/tok`) |
+
+On natural language (`o200k_base` `u32` and `gpt2` `u16`), frequency-rank remapping plus ULEB128 recovers roughly two-thirds of the gap over plain dictionary `zstd`, and `tokpack`'s bigram + token-LZ + rANS stage cuts another `8.7% to 9.3%` (`-0.93 to -0.96 bits/tok`). On repetitive source code, `rank_remap + ULEB128 + zstd_dict` edges 4K `tokpack` by `1.0%` because zstd matches longer multi-line boilerplate than `tokpack`'s 17-token LZ cap.
 
 ### Shard-size scaling (FineWeb `o200k_base`, `uint32`, 4K blocks)
 
@@ -259,6 +278,17 @@ train_ds = TpkDataset([s["path"] for s in shards], seq_len=2048, return_dict=Tru
 # Each item is {"input_ids": LongTensor(2048), "labels": LongTensor(2048)}
 ```
 
+#### Megatron-LM `.bin`/`.idx` lossless converter
+
+Convert existing Megatron-LM / GPT-NeoX `MMapIndexedDataset` shards (`MMIDIDX\x00\x00`, `uint16` or `int32`) to `.tpk` and back bit-for-bit (preserving exact `.idx` document boundaries):
+
+```python
+from tokpack.megatron import megatron_to_tpk, tpk_to_megatron
+
+megatron_to_tpk("fineweb_text_document", "fineweb.tpk", vocab_size=200_019)
+tpk_to_megatron("fineweb.tpk", "restored_document", src_idx="fineweb_text_document.idx")
+```
+
 ### PyTorch `DataLoader`
 
 `TpkDataset` loads PyTorch lazily (so non-PyTorch callers stay under `85 MB` peak RSS), opens shards per worker, and checks `os.getpid()` for both `fork` and `spawn` workers.
@@ -336,6 +366,8 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 ## Documentation
 
 - Binary container specification: [docs/FORMAT.md](docs/FORMAT.md)
+- Format compatibility and governance policy: [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)
+- Standalone pure-Python reference decoder: [reference/tpk_ref_decode.py](reference/tpk_ref_decode.py) and [tests/vectors/](tests/vectors/)
 - Engineering and benchmark log: [NOTES.md](NOTES.md)
 - Contributing guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Security policy: [SECURITY.md](SECURITY.md)

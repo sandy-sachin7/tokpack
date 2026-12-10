@@ -1,6 +1,8 @@
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -218,6 +220,61 @@ fn build_unigram_ranks<T: WriterToken>(
     Ok((rank_to_tok, tok_to_rank))
 }
 
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn create_sibling_temp_file(path: &Path) -> io::Result<(PathBuf, File)> {
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination path has no file name",
+        )
+    })?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+    loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tokpack_tmp_{pid}_{seq}"));
+        let tmp_path = parent.join(tmp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn write_container_to_file(
+    file: File,
+    header: &Header,
+    model_bytes: &[u8],
+    blocks: &[Vec<u8>],
+    index: &BlockIndex,
+    footer_offset: u64,
+) -> Result<(), TokpackError> {
+    let mut writer = BufWriter::new(file);
+    header.write_to(&mut writer)?;
+    writer.write_all(model_bytes)?;
+    for block in blocks {
+        writer.write_all(block)?;
+    }
+    index.write_to(&mut writer)?;
+    writer.write_all(&footer_offset.to_le_bytes())?;
+    writer.flush()?;
+    let file = writer.into_inner().map_err(|e| e.into_error())?;
+    file.sync_all()?;
+    drop(file);
+    Ok(())
+}
+
 fn write_container(
     path: &Path,
     header: &Header,
@@ -240,16 +297,18 @@ fn write_container(
         .and_then(|v| v.checked_add(payload_len))
         .ok_or_else(|| TokpackError::CorruptIndex("footer offset overflow".to_string()))?;
 
-    let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
-    header.write_to(&mut writer)?;
-    writer.write_all(model_bytes)?;
-    for block in blocks {
-        writer.write_all(block)?;
+    let (tmp_path, file) = create_sibling_temp_file(path)?;
+    let write_res =
+        write_container_to_file(file, header, model_bytes, blocks, &index, footer_offset).and_then(
+            |()| {
+                std::fs::rename(&tmp_path, path)?;
+                Ok(())
+            },
+        );
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    index.write_to(&mut writer)?;
-    writer.write_all(&footer_offset.to_le_bytes())?;
-    writer.flush()?;
     Ok(())
 }
 
@@ -389,4 +448,92 @@ fn write_file_impl<T: WriterToken>(
     }
 
     Ok(header)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TpkReader;
+    use std::fs;
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let path = std::env::temp_dir().join(format!("tokpack_writer_test_{pid}_{id}_{label}"));
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn count_tmp_files(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .expect("read_dir should succeed")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tokpack_tmp_")
+            })
+            .count()
+    }
+
+    #[test]
+    fn test_atomic_overwrite_and_error_preserves_existing_file() {
+        let dir = TempDir::new("atomic_overwrite");
+        let dst = dir.path().join("shard.tpk");
+
+        let initial_tokens: Vec<u16> = (0..500).map(|i| (i % 32) as u16).collect();
+        write_u16_file_with_codec(&dst, &initial_tokens, 64, 128, CodecId::BigramLzRans)
+            .expect("initial write should succeed");
+        assert_eq!(count_tmp_files(dir.path()), 0);
+
+        let updated_tokens: Vec<u16> = (0..300).map(|i| ((i * 3) % 48) as u16).collect();
+        write_u16_file_with_codec(&dst, &updated_tokens, 64, 128, CodecId::BigramLzRans)
+            .expect("overwrite should succeed");
+        assert_eq!(count_tmp_files(dir.path()), 0);
+
+        let reader = TpkReader::open(&dst).expect("open overwritten file");
+        reader.verify_sha256().expect("sha256 should verify");
+        assert_eq!(reader.read_all_u16().expect("read_all_u16"), updated_tokens);
+
+        let original_bytes = fs::read(&dst).expect("read valid tpk bytes");
+
+        // Out-of-vocab error must not clobber existing valid .tpk or leave temp files.
+        let bad_tokens = vec![0u16, 1, 99, 2];
+        for codec in [CodecId::RansOrder0, CodecId::BigramLzRans] {
+            let err = write_u16_file_with_codec(&dst, &bad_tokens, 64, 128, codec)
+                .expect_err("out-of-vocab write must fail");
+            assert!(matches!(err, TokpackError::InvalidModel(_)));
+            assert_eq!(count_tmp_files(dir.path()), 0);
+            assert_eq!(
+                fs::read(&dst).expect("read preserved bytes"),
+                original_bytes
+            );
+        }
+
+        // Failure inside write_container (e.g. rename onto an existing directory)
+        // must clean up the sibling temp file.
+        let dir_target = dir.path().join("existing_dir.tpk");
+        fs::create_dir(&dir_target).expect("create target dir");
+        let err = write_u16_file(&dir_target, &updated_tokens, 64, 128)
+            .expect_err("renaming over directory must fail");
+        assert!(matches!(err, TokpackError::Io(_)));
+        assert_eq!(count_tmp_files(dir.path()), 0);
+    }
 }
