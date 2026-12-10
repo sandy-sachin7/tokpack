@@ -1,6 +1,6 @@
 [package]
-name = "tokzip-py"
-description = "PyO3 Python bindings for tokzip-core"
+name = "tokpack-py"
+description = "PyO3 Python bindings for tokpack-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [lib]
-name = "_tokzip"
+name = "_tokpack"
 crate-type = ["cdylib", "rlib"]
 
 [features]
@@ -18,4 +18,4 @@ extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 pyo3 = "0.24"
-tokzip-core = { path = "../core" }
+tokpack-core = { path = "../core" }

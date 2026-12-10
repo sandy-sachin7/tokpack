@@ -1,4 +1,4 @@
-"""PyTorch Dataset backed by random-access ``.tzp`` shards."""
+"""PyTorch Dataset backed by random-access ``.tpk`` shards."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from . import TzpShard
+from . import TpkShard
 
 
-class TzpDataset(Dataset[Any]):
-    """Fixed-length token sequence dataset backed by one or more ``.tzp`` shards."""
+class TpkDataset(Dataset[Any]):
+    """Fixed-length token sequence dataset backed by one or more ``.tpk`` shards."""
 
     def __init__(
         self,
@@ -37,12 +37,12 @@ class TzpDataset(Dataset[Any]):
         self._cum_samples: list[int] = []
         total = 0
         for path in self._shard_paths:
-            shard = TzpShard(path)
+            shard = TpkShard(path)
             total += shard.total_tokens // seq_len
             self._cum_samples.append(total)
 
         self._total_samples = total
-        self._shards: list[TzpShard | None] = [None] * len(self._shard_paths)
+        self._shards: list[TpkShard | None] = [None] * len(self._shard_paths)
         self._pid = os.getpid()
 
     def __getstate__(self) -> dict[str, Any]:
@@ -54,14 +54,14 @@ class TzpDataset(Dataset[Any]):
     def __len__(self) -> int:
         return self._total_samples
 
-    def _get_shard(self, shard_idx: int) -> TzpShard:
+    def _get_shard(self, shard_idx: int) -> TpkShard:
         pid = os.getpid()
         if pid != self._pid:
             self._shards = [None] * len(self._shard_paths)
             self._pid = pid
         shard = self._shards[shard_idx]
         if shard is None:
-            shard = TzpShard(self._shard_paths[shard_idx])
+            shard = TpkShard(self._shard_paths[shard_idx])
             self._shards[shard_idx] = shard
         return shard
 

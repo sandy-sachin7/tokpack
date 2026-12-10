@@ -16,7 +16,7 @@ build/
 # Datasets & benchmark outputs (large binaries)
 data/
 *.bin
-*.tzp
+*.tpk
 *.zst
 *.lz4
 *.snappy

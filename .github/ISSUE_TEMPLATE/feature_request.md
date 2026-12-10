@@ -15,4 +15,4 @@ Explain the API, container change (if any), and tradeoffs. For codec proposals, 
 
 ## Compatibility
 
-Does this preserve backward compatibility with existing `.tzp` v1 files (`CodecId = 1` and `CodecId = 2`)?
+Does this preserve backward compatibility with existing `.tpk` v1 files (`CodecId = 1` and `CodecId = 2`)?

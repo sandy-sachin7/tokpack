@@ -22,7 +22,7 @@ Provide a minimal script, CLI command, or Rust test that triggers the issue:
 - OS and CPU architecture:
 - Rust version (`rustc --version`):
 - Python version (`python --version`):
-- `tokzip` version or commit SHA:
+- `tokpack` version or commit SHA:
 - Codec (`bigram_lz` or `rans_order0`) and `dtype` (`uint16` or `uint32`):
 
 ## Output

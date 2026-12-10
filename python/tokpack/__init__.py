@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from . import _tokzip
+from . import _tokpack
 
 if TYPE_CHECKING:
-    from .dataset import TzpDataset as TzpDataset
+    from .dataset import TpkDataset as TpkDataset
 
 DtypeName = Literal["uint16", "uint32"]
 CodecName = Literal["bigram_lz", "rans_order0"]
@@ -40,18 +40,18 @@ def _validate_encode_params(vocab_size: int, block_tokens: int) -> None:
 
 def encode_bin(
     src_bin: str | os.PathLike[str],
-    dst_tzp: str | os.PathLike[str],
+    dst_tpk: str | os.PathLike[str],
     dtype: DtypeName,
     vocab_size: int,
     block_tokens: int = 4096,
     codec: CodecName = "bigram_lz",
 ) -> dict[str, Any]:
-    """Encode a raw little-endian token ``.bin`` file into a ``.tzp`` shard."""
+    """Encode a raw little-endian token ``.bin`` file into a ``.tpk`` shard."""
     _validate_encode_params(vocab_size, block_tokens)
     _validate_codec(codec)
-    return _tokzip.encode_bin(
+    return _tokpack.encode_bin(
         os.fspath(src_bin),
-        os.fspath(dst_tzp),
+        os.fspath(dst_tpk),
         dtype,
         vocab_size,
         block_tokens,
@@ -61,12 +61,12 @@ def encode_bin(
 
 def encode_array(
     arr: np.ndarray,
-    dst_tzp: str | os.PathLike[str],
+    dst_tpk: str | os.PathLike[str],
     vocab_size: int,
     block_tokens: int = 4096,
     codec: CodecName = "bigram_lz",
 ) -> dict[str, Any]:
-    """Encode a 1-D ``uint16`` or ``uint32`` NumPy array into a ``.tzp`` shard."""
+    """Encode a 1-D ``uint16`` or ``uint32`` NumPy array into a ``.tpk`` shard."""
     if not isinstance(arr, np.ndarray):
         raise ValueError(f"expected numpy.ndarray, got {type(arr).__name__}")
     if arr.ndim != 1:
@@ -85,9 +85,9 @@ def encode_array(
 
     arr_le = np.ascontiguousarray(arr, dtype=le_dtype)
     mv = memoryview(arr_le).cast("B")
-    return _tokzip.encode_bytes(
+    return _tokpack.encode_bytes(
         mv,
-        os.fspath(dst_tzp),
+        os.fspath(dst_tpk),
         dtype_name,
         vocab_size,
         block_tokens,
@@ -97,7 +97,7 @@ def encode_array(
 
 def encode_hf_dataset(
     dataset: Iterable[Mapping[str, Any]],
-    dst_tzp: str | os.PathLike[str],
+    dst_tpk: str | os.PathLike[str],
     vocab_size: int,
     *,
     column: str = "input_ids",
@@ -106,7 +106,7 @@ def encode_hf_dataset(
     codec: CodecName = "bigram_lz",
     eos_token_id: int | None = None,
 ) -> dict[str, Any]:
-    """Pack token sequences from a Hugging Face ``Dataset`` (or dict iterable) into a ``.tzp`` shard."""
+    """Pack token sequences from a Hugging Face ``Dataset`` (or dict iterable) into a ``.tpk`` shard."""
     _validate_encode_params(vocab_size, block_tokens)
     _validate_codec(codec)
 
@@ -161,19 +161,19 @@ def encode_hf_dataset(
     combined = np.concatenate(chunks) if chunks else np.empty(0, dtype=np_dtype)
     return encode_array(
         combined,
-        dst_tzp,
+        dst_tpk,
         vocab_size=vocab_size,
         block_tokens=block_tokens,
         codec=codec,
     )
 
 
-class TzpShard:
-    """Memory-mapped random-access reader for a ``.tzp`` shard."""
+class TpkShard:
+    """Memory-mapped random-access reader for a ``.tpk`` shard."""
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self._path = os.fspath(path)
-        self._reader = _tokzip._TzpReader(self._path)
+        self._reader = _tokpack._TpkReader(self._path)
         self._np_dtype = (
             np.dtype("<u2") if self._reader.dtype == "uint16" else np.dtype("<u4")
         )
@@ -239,7 +239,7 @@ class TzpShard:
 
     def __repr__(self) -> str:
         return (
-            f"TzpShard(path={self._path!r}, dtype={self.dtype!r}, "
+            f"TpkShard(path={self._path!r}, dtype={self.dtype!r}, "
             f"total_tokens={self.total_tokens}, num_blocks={self.num_blocks})"
         )
 
@@ -251,24 +251,24 @@ def _torch_available() -> bool:
         return False
 
 
-from .memmap import TzpMemmap, open_memmap
+from .memmap import TpkMemmap, open_memmap
 
 __all__ = [
     "encode_bin",
     "encode_array",
     "encode_hf_dataset",
-    "TzpShard",
-    "TzpMemmap",
+    "TpkShard",
+    "TpkMemmap",
     "open_memmap",
 ]
 if _torch_available():
-    __all__.append("TzpDataset")
+    __all__.append("TpkDataset")
 
 
 def __getattr__(name: str) -> Any:
-    if name == "TzpDataset":
+    if name == "TpkDataset":
         try:
-            from .dataset import TzpDataset
+            from .dataset import TpkDataset
         except ModuleNotFoundError as exc:
             if exc.name == "torch" or (exc.name is not None and exc.name.startswith("torch.")):
                 raise AttributeError(
@@ -284,8 +284,8 @@ def __getattr__(name: str) -> Any:
                 ) from exc
             raise
 
-        globals()["TzpDataset"] = TzpDataset
-        return TzpDataset
+        globals()["TpkDataset"] = TpkDataset
+        return TpkDataset
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

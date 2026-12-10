@@ -1,10 +1,10 @@
-# `.tzp` binary container specification (v1)
+# `.tpk` binary container specification (v1)
 
-This document defines the exact byte-level wire format of `.tzp` files produced and read by `tokzip-core` v0.1.0. All multi-byte integers are little-endian.
+This document defines the exact byte-level wire format of `.tpk` files produced and read by `tokpack-core` v0.1.0. All multi-byte integers are little-endian.
 
 ## File layout
 
-A `.tzp` file consists of five contiguous sections:
+A `.tpk` file consists of five contiguous sections:
 
 ```text
 +---------------------------+
@@ -34,7 +34,7 @@ A remote HTTP or S3 reader can seek any block in O(1) range requests:
 
 | Offset | Size | Field | Type | Constraints |
 | ---: | ---: | --- | --- | --- |
-| 0 | 4 | `magic` | `[u8; 4]` | Must equal ASCII `"TZP1"` (`0x54 0x5A 0x50 0x31`) |
+| 0 | 4 | `magic` | `[u8; 4]` | Must equal ASCII `"TPK1"` (`0x54 0x50 0x4B 0x31`) |
 | 4 | 2 | `version` | `u16` | Must equal `1` |
 | 6 | 1 | `dtype` | `u8` | `1` = `U16` (little-endian `u16`), `2` = `U32` (little-endian `u32`) |
 | 7 | 1 | `codec` | `u8` | `1` = `RansOrder0`, `2` = `BigramLzRans` |

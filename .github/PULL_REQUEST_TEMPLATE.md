@@ -9,7 +9,7 @@ Paste the commands you ran and their pass counts:
 - [ ] `cargo fmt --check`
 - [ ] `cargo test --workspace`
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `maturin develop --release && pytest tests/python/test_tokzip.py -v`
+- [ ] `maturin develop --release && pytest tests/python/test_tokpack.py -v`
 
 ## Benchmarks (if performance or compression changed)
 

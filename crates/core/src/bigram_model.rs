@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use crate::rans::{
     decode_block_u16, decode_block_u32, encode_block_u16, encode_block_u32, DecodeTable,
 };
-use crate::{Dtype, FreqModel, TokzipError, MAX_PROB_BITS, MAX_VOCAB_SIZE};
+use crate::{Dtype, FreqModel, TokpackError, MAX_PROB_BITS, MAX_VOCAB_SIZE};
 
 /// Maximum number of bigram successor entries per `prev` token row.
 pub const MAX_BIGRAM_K: usize = 64;
@@ -117,12 +117,12 @@ impl<'a> BitReader<'a> {
 
     /// Reads `nbits` (`0..=24`) from the little-endian bitstream.
     #[inline(always)]
-    pub fn read_bits(&mut self, nbits: u8) -> Result<u32, TokzipError> {
+    pub fn read_bits(&mut self, nbits: u8) -> Result<u32, TokpackError> {
         if nbits == 0 {
             return Ok(0);
         }
         if nbits > 24 {
-            return Err(TokzipError::CorruptBlock(0));
+            return Err(TokpackError::CorruptBlock(0));
         }
         let n = u32::from(nbits);
         if self.bits < n {
@@ -139,7 +139,7 @@ impl<'a> BitReader<'a> {
                     self.pos += 1;
                 }
                 if self.bits < n {
-                    return Err(TokzipError::CorruptBlock(0));
+                    return Err(TokpackError::CorruptBlock(0));
                 }
             }
         }
@@ -150,9 +150,9 @@ impl<'a> BitReader<'a> {
     }
 
     /// Verifies that no unread whole bytes or non-zero padding bits remain at end of stream.
-    pub fn finish(&self) -> Result<(), TokzipError> {
+    pub fn finish(&self) -> Result<(), TokpackError> {
         if self.pos != self.data.len() || self.bits >= 8 || self.acc != 0 {
-            return Err(TokzipError::CorruptBlock(0));
+            return Err(TokpackError::CorruptBlock(0));
         }
         Ok(())
     }
@@ -206,7 +206,7 @@ impl BigramTable {
         tokens: &[u16],
         rank_to_tok: &[u32],
         vocab_size: u32,
-    ) -> Result<Self, TokzipError> {
+    ) -> Result<Self, TokpackError> {
         build_bigram_table(tokens, rank_to_tok, vocab_size)
     }
 
@@ -215,7 +215,7 @@ impl BigramTable {
         tokens: &[u32],
         rank_to_tok: &[u32],
         vocab_size: u32,
-    ) -> Result<Self, TokzipError> {
+    ) -> Result<Self, TokpackError> {
         build_bigram_table(tokens, rank_to_tok, vocab_size)
     }
 
@@ -250,23 +250,23 @@ impl BigramTable {
     }
 }
 
-fn validate_vocab_for_dtype(dtype: Dtype, vocab_size: u32) -> Result<(), TokzipError> {
+fn validate_vocab_for_dtype(dtype: Dtype, vocab_size: u32) -> Result<(), TokpackError> {
     if vocab_size > MAX_VOCAB_SIZE {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "vocab_size {vocab_size} exceeds maximum {MAX_VOCAB_SIZE}"
         )));
     }
     if matches!(dtype, Dtype::U16) && vocab_size > 65_536 {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "vocab_size {vocab_size} exceeds U16 maximum 65536"
         )));
     }
     Ok(())
 }
 
-fn validate_rank_to_tok(rank_to_tok: &[u32], vocab_size: u32) -> Result<(), TokzipError> {
+fn validate_rank_to_tok(rank_to_tok: &[u32], vocab_size: u32) -> Result<(), TokpackError> {
     if rank_to_tok.len() > vocab_size as usize {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "rank_to_tok length {} exceeds vocab_size {vocab_size}",
             rank_to_tok.len()
         )));
@@ -277,14 +277,14 @@ fn validate_rank_to_tok(rank_to_tok: &[u32], vocab_size: u32) -> Result<(), Tokz
     let mut seen = vec![0u64; (vocab_size as usize).div_ceil(64)];
     for &tok in rank_to_tok {
         if tok >= vocab_size {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "rank_to_tok token {tok} out of bounds for vocab_size {vocab_size}"
             )));
         }
         let word = (tok >> 6) as usize;
         let bit = 1u64 << (tok & 63);
         if (seen[word] & bit) != 0 {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "duplicate token {tok} in rank_to_tok"
             )));
         }
@@ -297,9 +297,9 @@ fn build_bigram_table<T: BigramToken>(
     tokens: &[T],
     rank_to_tok: &[u32],
     vocab_size: u32,
-) -> Result<BigramTable, TokzipError> {
+) -> Result<BigramTable, TokpackError> {
     if vocab_size > T::MAX_VOCAB {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "vocab_size {vocab_size} exceeds maximum {}",
             T::MAX_VOCAB
         )));
@@ -316,7 +316,7 @@ fn build_bigram_table<T: BigramToken>(
         for &tok in tokens {
             let v = tok.to_u32();
             if v >= vocab_size {
-                return Err(TokzipError::InvalidModel(format!(
+                return Err(TokpackError::InvalidModel(format!(
                     "token {v} out of bounds for vocab_size {vocab_size}"
                 )));
             }
@@ -357,7 +357,7 @@ fn build_bigram_table<T: BigramToken>(
     if let Some(&first) = tokens.first() {
         let v = first.to_u32();
         if v >= vocab_size {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "token {v} out of bounds for vocab_size {vocab_size}"
             )));
         }
@@ -375,7 +375,7 @@ fn build_bigram_table<T: BigramToken>(
 
         let chunks: Vec<ChunkRle> = (0..num_chunks)
             .into_par_iter()
-            .map(|chunk_idx| -> Result<ChunkRle, TokzipError> {
+            .map(|chunk_idx| -> Result<ChunkRle, TokpackError> {
                 let start = wave_start + chunk_idx * chunk_len;
                 let end = (start + chunk_len).min(wave_end);
                 if start >= end {
@@ -390,7 +390,7 @@ fn build_bigram_table<T: BigramToken>(
                     let prev = tokens[i].to_u32();
                     let next = tokens[i + 1].to_u32();
                     if prev >= vocab_size || next >= vocab_size {
-                        return Err(TokzipError::InvalidModel(format!(
+                        return Err(TokpackError::InvalidModel(format!(
                             "token out of bounds for vocab_size {vocab_size}"
                         )));
                     }
@@ -493,7 +493,7 @@ fn build_bigram_table<T: BigramToken>(
 
     let total_entries: usize = slot_rows.iter().map(Vec::len).sum();
     if total_entries > MAX_BIGRAM_ENTRIES {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "total bigram entries {total_entries} exceeds maximum {MAX_BIGRAM_ENTRIES}"
         )));
     }
@@ -570,9 +570,9 @@ pub struct BigramLzModel {
 
 impl BigramLzModel {
     /// Validates and packs `u16` Stage 2 lookup tables for immutable, bounds-checked-once fast decoding.
-    pub fn build_fast_u16_tables(&self) -> Result<FastV2U16Tables, TokzipError> {
+    pub fn build_fast_u16_tables(&self) -> Result<FastV2U16Tables, TokpackError> {
         if self.dtype != Dtype::U16 {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "build_fast_u16_tables requires Dtype::U16, got {:?}",
                 self.dtype
             )));
@@ -586,7 +586,7 @@ impl BigramLzModel {
             &self.dist_model,
         )?;
         if self.bigram.entries.len() > MAX_BIGRAM_ENTRIES {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "bigram entries length {} exceeds maximum {MAX_BIGRAM_ENTRIES}",
                 self.bigram.entries.len()
             )));
@@ -595,7 +595,7 @@ impl BigramLzModel {
         let mut entries_u16 = Vec::with_capacity(self.bigram.entries.len());
         for &tok in &self.bigram.entries {
             if tok >= self.vocab_size {
-                return Err(TokzipError::InvalidModel(format!(
+                return Err(TokpackError::InvalidModel(format!(
                     "bigram entry {tok} out of bounds for vocab_size {}",
                     self.vocab_size
                 )));
@@ -613,10 +613,10 @@ impl BigramLzModel {
             } else {
                 let start = self.bigram.row_start[prev_tok] as usize;
                 let end = start.checked_add(len).ok_or_else(|| {
-                    TokzipError::InvalidModel("bigram row end overflow".to_string())
+                    TokpackError::InvalidModel("bigram row end overflow".to_string())
                 })?;
                 if start >= MAX_BIGRAM_ENTRIES || end > entries_u16.len() {
-                    return Err(TokzipError::InvalidModel(format!(
+                    return Err(TokpackError::InvalidModel(format!(
                         "bigram row {start}..{end} out of bounds for entries len {}",
                         entries_u16.len()
                     )));
@@ -640,7 +640,7 @@ impl BigramLzModel {
         bigram: BigramTable,
         ev_model: FreqModel,
         dist_model: FreqModel,
-    ) -> Result<Self, TokzipError> {
+    ) -> Result<Self, TokpackError> {
         validate_model_parts(
             dtype,
             vocab_size,
@@ -664,7 +664,7 @@ impl BigramLzModel {
     }
 
     /// Serializes `BigramLzModel` with an Order-0 rANS-compressed bigram table.
-    pub fn write_to(&self, w: &mut impl Write) -> Result<(), TokzipError> {
+    pub fn write_to(&self, w: &mut impl Write) -> Result<(), TokpackError> {
         validate_model_parts(
             self.dtype,
             self.vocab_size,
@@ -674,8 +674,9 @@ impl BigramLzModel {
             &self.dist_model,
         )?;
 
-        let num_ranks = u32::try_from(self.rank_to_tok.len())
-            .map_err(|_| TokzipError::InvalidModel("rank_to_tok length exceeds u32::MAX".into()))?;
+        let num_ranks = u32::try_from(self.rank_to_tok.len()).map_err(|_| {
+            TokpackError::InvalidModel("rank_to_tok length exceeds u32::MAX".into())
+        })?;
         w.write_all(&num_ranks.to_le_bytes())?;
         write_tokens_le(w, self.dtype, &self.rank_to_tok)?;
 
@@ -692,9 +693,9 @@ impl BigramLzModel {
         }
 
         let num_rows = u32::try_from(active_rows.len())
-            .map_err(|_| TokzipError::InvalidModel("num_rows exceeds u32::MAX".into()))?;
+            .map_err(|_| TokpackError::InvalidModel("num_rows exceeds u32::MAX".into()))?;
         let num_entries = u32::try_from(packed_entries.len())
-            .map_err(|_| TokzipError::InvalidModel("num_entries exceeds u32::MAX".into()))?;
+            .map_err(|_| TokpackError::InvalidModel("num_entries exceeds u32::MAX".into()))?;
         w.write_all(&num_rows.to_le_bytes())?;
         w.write_all(&num_entries.to_le_bytes())?;
 
@@ -724,7 +725,7 @@ impl BigramLzModel {
             };
             bg_model.write_to(w)?;
             let bg_rans_len = u32::try_from(bg_rans.len()).map_err(|_| {
-                TokzipError::InvalidModel("compressed bigram payload exceeds u32::MAX".into())
+                TokpackError::InvalidModel("compressed bigram payload exceeds u32::MAX".into())
             })?;
             w.write_all(&bg_rans_len.to_le_bytes())?;
             w.write_all(&bg_rans)?;
@@ -740,12 +741,12 @@ impl BigramLzModel {
         r: &mut impl Read,
         dtype: Dtype,
         vocab_size: u32,
-    ) -> Result<Self, TokzipError> {
+    ) -> Result<Self, TokpackError> {
         validate_vocab_for_dtype(dtype, vocab_size)?;
 
         let num_ranks = read_u32_le(r)?;
         if num_ranks > vocab_size {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "num_ranks {num_ranks} exceeds vocab_size {vocab_size}"
             )));
         }
@@ -754,27 +755,27 @@ impl BigramLzModel {
         let num_rows = read_u32_le(r)?;
         let num_entries = read_u32_le(r)?;
         if num_rows > vocab_size {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "num_rows {num_rows} exceeds vocab_size {vocab_size}"
             )));
         }
         if num_entries as usize > MAX_BIGRAM_ENTRIES {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "num_entries {num_entries} exceeds maximum {MAX_BIGRAM_ENTRIES}"
             )));
         }
         if (num_rows == 0) != (num_entries == 0) {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "inconsistent bigram header: num_rows={num_rows}, num_entries={num_entries}"
             )));
         }
         if num_rows > num_entries {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "inconsistent bigram header: num_rows {num_rows} exceeds num_entries {num_entries}"
             )));
         }
         if u64::from(num_entries) > u64::from(num_rows) * (MAX_BIGRAM_K as u64) {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "inconsistent bigram header: num_entries {num_entries} exceeds num_rows {num_rows} * MAX_BIGRAM_K ({MAX_BIGRAM_K})"
             )));
         }
@@ -796,21 +797,21 @@ impl BigramLzModel {
         let entries = if num_entries > 0 {
             let bg_model = FreqModel::read_from(r, vocab_size, MAX_PROB_BITS)?;
             if bg_model.cdfs.last().copied() != Some(bg_model.scale()) {
-                return Err(TokzipError::InvalidModel(
+                return Err(TokpackError::InvalidModel(
                     "non-empty bigram table cannot use empty frequency model".to_string(),
                 ));
             }
             let bg_rans_len = read_u32_le(r)? as usize;
             let max_bg_rans_len = 20 + (num_entries as usize) * (token_byte_width(dtype) + 2);
             if bg_rans_len > max_bg_rans_len {
-                return Err(TokzipError::InvalidModel(format!(
+                return Err(TokpackError::InvalidModel(format!(
                     "compressed bigram payload length {bg_rans_len} exceeds maximum {max_bg_rans_len}"
                 )));
             }
             let bg_rans = read_exact_bounded(r, bg_rans_len)?;
-            let map_decode_err = |err: TokzipError| match err {
-                TokzipError::CorruptBlock(_) => {
-                    TokzipError::InvalidModel("corrupt compressed bigram table".to_string())
+            let map_decode_err = |err: TokpackError| match err {
+                TokpackError::CorruptBlock(_) => {
+                    TokpackError::InvalidModel("corrupt compressed bigram table".to_string())
                 }
                 other => other,
             };
@@ -829,7 +830,7 @@ impl BigramLzModel {
                 }
             };
             if let Some(&bad) = decoded.iter().find(|&&tok| tok >= vocab_size) {
-                return Err(TokzipError::InvalidModel(format!(
+                return Err(TokpackError::InvalidModel(format!(
                     "decoded bigram entry {bad} out of bounds for vocab_size {vocab_size}"
                 )));
             }
@@ -882,15 +883,15 @@ fn validate_sub_freq_model(
     expected_vocab: u32,
     expected_prob_bits: u8,
     label: &str,
-) -> Result<(), TokzipError> {
+) -> Result<(), TokpackError> {
     if model.vocab_size != expected_vocab {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "{label} vocab_size {} does not match expected {expected_vocab}",
             model.vocab_size
         )));
     }
     if model.prob_bits != expected_prob_bits {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "{label} prob_bits {} does not match expected {expected_prob_bits}",
             model.prob_bits
         )));
@@ -901,20 +902,20 @@ fn validate_sub_freq_model(
         || model.cdfs.len() != expected_freqs_len + 1
         || model.cum2sym.len() != scale as usize
     {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "{label} table dimensions do not match vocab_size={expected_vocab}, prob_bits={expected_prob_bits}"
         )));
     }
     let total = model.cdfs.last().copied().unwrap_or(u32::MAX);
     if total != 0 && total != scale {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "{label} frequency sum {total} must be 0 or {scale}"
         )));
     }
     Ok(())
 }
 
-fn build_optional_decode_table(model: &FreqModel) -> Result<Option<DecodeTable>, TokzipError> {
+fn build_optional_decode_table(model: &FreqModel) -> Result<Option<DecodeTable>, TokpackError> {
     if model.cdfs.last().copied() == Some(model.scale()) {
         Ok(Some(DecodeTable::from_model(model)?))
     } else {
@@ -929,13 +930,13 @@ fn validate_model_parts(
     bigram: &BigramTable,
     ev_model: &FreqModel,
     dist_model: &FreqModel,
-) -> Result<(), TokzipError> {
+) -> Result<(), TokpackError> {
     validate_vocab_for_dtype(dtype, vocab_size)?;
     validate_rank_to_tok(rank_to_tok, vocab_size)?;
 
     if bigram.row_start.len() != vocab_size as usize || bigram.row_len.len() != vocab_size as usize
     {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "bigram row metadata lengths ({}, {}) do not match vocab_size {vocab_size}",
             bigram.row_start.len(),
             bigram.row_len.len()
@@ -946,7 +947,7 @@ fn validate_model_parts(
     for prev_tok in 0..vocab_size as usize {
         let len = bigram.row_len[prev_tok] as usize;
         if len > MAX_BIGRAM_K {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "bigram row_len {len} for token {prev_tok} exceeds MAX_BIGRAM_K ({MAX_BIGRAM_K})"
             )));
         }
@@ -954,15 +955,15 @@ fn validate_model_parts(
             let start = bigram.row_start[prev_tok] as usize;
             let end = start
                 .checked_add(len)
-                .ok_or_else(|| TokzipError::InvalidModel("bigram row end overflow".to_string()))?;
+                .ok_or_else(|| TokpackError::InvalidModel("bigram row end overflow".to_string()))?;
             let row = bigram.entries.get(start..end).ok_or_else(|| {
-                TokzipError::InvalidModel(format!(
+                TokpackError::InvalidModel(format!(
                     "bigram row {start}..{end} out of bounds for entries len {}",
                     bigram.entries.len()
                 ))
             })?;
             if let Some(&bad) = row.iter().find(|&&tok| tok >= vocab_size) {
-                return Err(TokzipError::InvalidModel(format!(
+                return Err(TokpackError::InvalidModel(format!(
                     "bigram entry {bad} out of bounds for vocab_size {vocab_size}"
                 )));
             }
@@ -970,7 +971,7 @@ fn validate_model_parts(
         }
     }
     if total_entries > MAX_BIGRAM_ENTRIES {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "total bigram entries {total_entries} exceeds maximum {MAX_BIGRAM_ENTRIES}"
         )));
     }
@@ -980,17 +981,17 @@ fn validate_model_parts(
     Ok(())
 }
 
-fn read_u32_le(r: &mut impl Read) -> Result<u32, TokzipError> {
+fn read_u32_le(r: &mut impl Read) -> Result<u32, TokpackError> {
     let mut buf = [0u8; 4];
     r.read_exact(&mut buf)?;
     Ok(u32::from_le_bytes(buf))
 }
 
-fn read_exact_bounded(r: &mut impl Read, len: usize) -> Result<Vec<u8>, TokzipError> {
+fn read_exact_bounded(r: &mut impl Read, len: usize) -> Result<Vec<u8>, TokpackError> {
     let mut buf = Vec::with_capacity(len.min(65_536));
     let n = r.take(len as u64).read_to_end(&mut buf)?;
     if n < len {
-        return Err(TokzipError::Io(io::Error::from(
+        return Err(TokpackError::Io(io::Error::from(
             io::ErrorKind::UnexpectedEof,
         )));
     }
@@ -1011,7 +1012,7 @@ fn decode_tok_le(dtype: Dtype, bytes: &[u8]) -> u32 {
     }
 }
 
-fn write_tokens_le(w: &mut impl Write, dtype: Dtype, tokens: &[u32]) -> Result<(), TokzipError> {
+fn write_tokens_le(w: &mut impl Write, dtype: Dtype, tokens: &[u32]) -> Result<(), TokpackError> {
     let mut buf = Vec::with_capacity(tokens.len() * token_byte_width(dtype));
     match dtype {
         Dtype::U16 => {
@@ -1033,7 +1034,7 @@ fn write_active_rows(
     w: &mut impl Write,
     dtype: Dtype,
     rows: &[(u32, u8)],
-) -> Result<(), TokzipError> {
+) -> Result<(), TokpackError> {
     let rec_bytes = token_byte_width(dtype) + 1;
     let mut buf = Vec::with_capacity(rows.len() * rec_bytes);
     match dtype {
@@ -1059,7 +1060,7 @@ fn read_unique_rank_tokens(
     dtype: Dtype,
     vocab_size: u32,
     num_ranks: usize,
-) -> Result<Vec<u32>, TokzipError> {
+) -> Result<Vec<u32>, TokpackError> {
     if num_ranks == 0 {
         return Ok(Vec::new());
     }
@@ -1075,14 +1076,14 @@ fn read_unique_rank_tokens(
         for chunk in buf[..byte_len].chunks_exact(tok_bytes) {
             let tok = decode_tok_le(dtype, chunk);
             if tok >= vocab_size {
-                return Err(TokzipError::InvalidModel(format!(
+                return Err(TokpackError::InvalidModel(format!(
                     "rank_to_tok token {tok} out of bounds for vocab_size {vocab_size}"
                 )));
             }
             let word = (tok >> 6) as usize;
             let bit = 1u64 << (tok & 63);
             if (seen[word] & bit) != 0 {
-                return Err(TokzipError::InvalidModel(format!(
+                return Err(TokpackError::InvalidModel(format!(
                     "duplicate token {tok} in rank_to_tok"
                 )));
             }
@@ -1102,7 +1103,7 @@ fn read_active_rows(
     num_entries: usize,
     row_start: &mut [u32],
     row_len: &mut [u8],
-) -> Result<(), TokzipError> {
+) -> Result<(), TokpackError> {
     let tok_bytes = token_byte_width(dtype);
     let rec_bytes = tok_bytes + 1;
     let mut buf = [0u8; 4096 * 5];
@@ -1118,25 +1119,25 @@ fn read_active_rows(
             let prev_tok = decode_tok_le(dtype, &rec[..tok_bytes]);
             let len = rec[tok_bytes];
             if prev_tok >= vocab_size {
-                return Err(TokzipError::InvalidModel(format!(
+                return Err(TokpackError::InvalidModel(format!(
                     "bigram row prev_tok {prev_tok} out of bounds for vocab_size {vocab_size}"
                 )));
             }
             if let Some(last) = last_prev {
                 if prev_tok <= last {
-                    return Err(TokzipError::InvalidModel(format!(
+                    return Err(TokpackError::InvalidModel(format!(
                         "bigram rows must have strictly ascending prev_tok (got {prev_tok} after {last})"
                     )));
                 }
             }
             if len == 0 || len as usize > MAX_BIGRAM_K {
-                return Err(TokzipError::InvalidModel(format!(
+                return Err(TokpackError::InvalidModel(format!(
                     "bigram row_len {len} out of supported range 1..={MAX_BIGRAM_K}"
                 )));
             }
             let next_running = running_entries + len as usize;
             if next_running > num_entries {
-                return Err(TokzipError::InvalidModel(format!(
+                return Err(TokpackError::InvalidModel(format!(
                     "bigram row lengths sum past num_entries ({num_entries})"
                 )));
             }
@@ -1149,7 +1150,7 @@ fn read_active_rows(
     }
 
     if running_entries != num_entries {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "bigram row lengths sum to {running_entries}, expected {num_entries}"
         )));
     }
@@ -1176,7 +1177,7 @@ mod tests {
         r_empty.finish().unwrap();
         assert!(matches!(
             r_empty.read_bits(1),
-            Err(TokzipError::CorruptBlock(0))
+            Err(TokpackError::CorruptBlock(0))
         ));
 
         // Deterministic PRNG writes across 0..=24 bits
@@ -1214,7 +1215,7 @@ mod tests {
         let mut r_oob = BitReader::new(&bytes);
         assert!(matches!(
             r_oob.read_bits(25),
-            Err(TokzipError::CorruptBlock(0))
+            Err(TokpackError::CorruptBlock(0))
         ));
 
         // Truncated stream fails on read
@@ -1222,7 +1223,7 @@ mod tests {
         let mut saw_err = false;
         for &(nbits, _) in &expected {
             if let Err(err) = r_trunc.read_bits(nbits) {
-                assert!(matches!(err, TokzipError::CorruptBlock(0)));
+                assert!(matches!(err, TokpackError::CorruptBlock(0)));
                 saw_err = true;
                 break;
             }
@@ -1237,7 +1238,7 @@ mod tests {
         pad_bytes[0] |= 0x80;
         let mut r_pad = BitReader::new(&pad_bytes);
         assert_eq!(r_pad.read_bits(5).unwrap(), 0b10101);
-        assert!(matches!(r_pad.finish(), Err(TokzipError::CorruptBlock(0))));
+        assert!(matches!(r_pad.finish(), Err(TokpackError::CorruptBlock(0))));
 
         // Trailing unread whole byte rejected by finish()
         let mut extra_byte = bytes.clone();
@@ -1248,7 +1249,7 @@ mod tests {
         }
         assert!(matches!(
             r_extra.finish(),
-            Err(TokzipError::CorruptBlock(0))
+            Err(TokpackError::CorruptBlock(0))
         ));
     }
 
@@ -1293,7 +1294,7 @@ mod tests {
                     let pad_bits = target_len * 8 - total_bits;
                     assert!(matches!(
                         reader.read_bits((pad_bits + 1) as u8),
-                        Err(TokzipError::CorruptBlock(0))
+                        Err(TokpackError::CorruptBlock(0))
                     ));
 
                     // Appending a trailing zero byte must fail finish() even across 8-byte refill.
@@ -1304,7 +1305,7 @@ mod tests {
                         r_extra.read_bits(w).unwrap();
                     }
                     assert!(
-                        matches!(r_extra.finish(), Err(TokzipError::CorruptBlock(0))),
+                        matches!(r_extra.finish(), Err(TokpackError::CorruptBlock(0))),
                         "trailing byte not rejected len={target_len} bits={total_bits} step={pattern_step}"
                     );
                 }
@@ -1352,7 +1353,7 @@ mod tests {
         u32_model.dtype = Dtype::U32;
         assert!(matches!(
             u32_model.build_fast_u16_tables(),
-            Err(TokzipError::InvalidModel(_))
+            Err(TokpackError::InvalidModel(_))
         ));
 
         // Mutated OOB entry rejected
@@ -1360,7 +1361,7 @@ mod tests {
         bad_entry_model.bigram.entries[0] = vocab_size;
         assert!(matches!(
             bad_entry_model.build_fast_u16_tables(),
-            Err(TokzipError::InvalidModel(_))
+            Err(TokpackError::InvalidModel(_))
         ));
 
         // Mutated OOB row slice rejected
@@ -1368,7 +1369,7 @@ mod tests {
         bad_row_model.bigram.row_start[10] = 10;
         assert!(matches!(
             bad_row_model.build_fast_u16_tables(),
-            Err(TokzipError::InvalidModel(_))
+            Err(TokpackError::InvalidModel(_))
         ));
     }
 
@@ -1647,9 +1648,9 @@ mod tests {
         // 1. Oversized vocab_size
         let err = BigramLzModel::read_from(&mut Cursor::new(&[]), Dtype::U32, MAX_VOCAB_SIZE + 1)
             .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
         let err = BigramLzModel::read_from(&mut Cursor::new(&[]), Dtype::U16, 65_537).unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         let build_raw_prefix = |ranks: &[u16], rows: &[(u16, u8)], num_entries: u32| -> Vec<u8> {
             let mut buf = Vec::new();
@@ -1672,19 +1673,19 @@ mod tests {
         let err =
             BigramLzModel::read_from(&mut Cursor::new(&too_many_ranks), Dtype::U16, vocab_size)
                 .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // 3. OOB rank_to_tok
         let oob_rank = build_raw_prefix(&[vocab_size as u16], &[], 0);
         let err = BigramLzModel::read_from(&mut Cursor::new(&oob_rank), Dtype::U16, vocab_size)
             .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // 4. Duplicate rank_to_tok
         let dup_rank = build_raw_prefix(&[3, 5, 3], &[], 0);
         let err = BigramLzModel::read_from(&mut Cursor::new(&dup_rank), Dtype::U16, vocab_size)
             .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // 5. Oversized num_bigram_entries
         let mut over_entries = Vec::new();
@@ -1693,7 +1694,7 @@ mod tests {
         over_entries.extend_from_slice(&((MAX_BIGRAM_ENTRIES as u32) + 1).to_le_bytes());
         let err = BigramLzModel::read_from(&mut Cursor::new(&over_entries), Dtype::U16, vocab_size)
             .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // 6. num_rows > vocab_size
         let mut over_rows = Vec::new();
@@ -1702,29 +1703,29 @@ mod tests {
         over_rows.extend_from_slice(&1u32.to_le_bytes());
         let err = BigramLzModel::read_from(&mut Cursor::new(&over_rows), Dtype::U16, vocab_size)
             .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // 7. Invalid row_len > MAX_BIGRAM_K (65) and row_len == 0
         let bad_row_len = build_raw_prefix(&[], &[(0, 65)], 65);
         let err = BigramLzModel::read_from(&mut Cursor::new(&bad_row_len), Dtype::U16, vocab_size)
             .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         let zero_row_len = build_raw_prefix(&[], &[(0, 0)], 0);
         let err = BigramLzModel::read_from(&mut Cursor::new(&zero_row_len), Dtype::U16, vocab_size)
             .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // 8. Non-ascending prev_tok and mismatched sum(row_len)
         let non_asc = build_raw_prefix(&[], &[(5, 1), (5, 1)], 2);
         let err = BigramLzModel::read_from(&mut Cursor::new(&non_asc), Dtype::U16, vocab_size)
             .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         let sum_mismatch = build_raw_prefix(&[], &[(1, 2), (2, 2)], 5);
         let err = BigramLzModel::read_from(&mut Cursor::new(&sum_mismatch), Dtype::U16, vocab_size)
             .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // 9. Inconsistent bigram header counts rejected upfront before row allocation
         let no_rows_with_entries = build_raw_prefix(&[], &[], 2);
@@ -1734,7 +1735,7 @@ mod tests {
             vocab_size,
         )
         .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         let mut rows_gt_entries = Vec::new();
         rows_gt_entries.extend_from_slice(&0u32.to_le_bytes()); // num_ranks
@@ -1743,7 +1744,7 @@ mod tests {
         let err =
             BigramLzModel::read_from(&mut Cursor::new(&rows_gt_entries), Dtype::U16, vocab_size)
                 .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         let mut entries_exceed_k_cap = Vec::new();
         entries_exceed_k_cap.extend_from_slice(&0u32.to_le_bytes()); // num_ranks
@@ -1755,7 +1756,7 @@ mod tests {
             vocab_size,
         )
         .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // 10. Tight bg_rans_len cap (for small num_entries) and corrupt/empty bg_model/bg_rans
         let mut tight_rans_len = build_raw_prefix(&[], &[(0, 2)], 2);
@@ -1766,7 +1767,7 @@ mod tests {
         let err =
             BigramLzModel::read_from(&mut Cursor::new(&tight_rans_len), Dtype::U16, vocab_size)
                 .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // Empty bg_model when num_entries > 0 -> InvalidModel
         let mut empty_bg_model_buf = build_raw_prefix(&[], &[(0, 2)], 2);
@@ -1779,7 +1780,7 @@ mod tests {
             vocab_size,
         )
         .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // Corrupt bg_rans payload -> InvalidModel (not CorruptBlock)
         let mut corrupt_bg_rans = build_raw_prefix(&[], &[(0, 2)], 2);
@@ -1789,7 +1790,7 @@ mod tests {
         let err =
             BigramLzModel::read_from(&mut Cursor::new(&corrupt_bg_rans), Dtype::U16, vocab_size)
                 .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         let mut corrupt_bg_rans_u32 = Vec::new();
         corrupt_bg_rans_u32.extend_from_slice(&0u32.to_le_bytes()); // num_ranks
@@ -1807,9 +1808,9 @@ mod tests {
             vocab_size,
         )
         .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
-        // 11. Truncated buffers return TokzipError::Io
+        // 11. Truncated buffers return TokpackError::Io
         let valid_empty = BigramLzModel::new(
             Dtype::U16,
             vocab_size,
@@ -1829,7 +1830,7 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                matches!(err, TokzipError::Io(_)),
+                matches!(err, TokpackError::Io(_)),
                 "trunc_len={trunc_len} expected Io, got {err:?}"
             );
         }

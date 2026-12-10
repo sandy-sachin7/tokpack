@@ -5,7 +5,7 @@ use crate::bigram_model::{
     EVENT_VOCAB_SIZE, K_DIRECT, MAX_LZ_LEN, MIN_LZ_LEN,
 };
 use crate::rans::{decode_block_u16_fast, encode_block_u16, DecodeTable};
-use crate::{Dtype, FreqModel, TokzipError, MAX_VOCAB_SIZE};
+use crate::{Dtype, FreqModel, TokpackError, MAX_VOCAB_SIZE};
 
 const HT3_BITS: usize = 13;
 const HT3_SIZE: usize = 1 << HT3_BITS;
@@ -96,8 +96,8 @@ thread_local! {
 
 #[cold]
 #[inline(never)]
-fn corrupt_block() -> TokzipError {
-    TokzipError::CorruptBlock(0)
+fn corrupt_block() -> TokpackError {
+    TokpackError::CorruptBlock(0)
 }
 
 #[inline(always)]
@@ -159,9 +159,9 @@ fn emit_literal(
     tok_to_rank: &[u32],
     events: &mut Vec<u16>,
     bw: &mut BitWriter,
-) -> Result<(), TokzipError> {
+) -> Result<(), TokpackError> {
     let &rk = tok_to_rank.get(tok as usize).ok_or_else(|| {
-        TokzipError::InvalidModel(format!(
+        TokpackError::InvalidModel(format!(
             "token {tok} out of bounds for tok_to_rank (len {})",
             tok_to_rank.len()
         ))
@@ -171,7 +171,7 @@ fn emit_literal(
         return Ok(());
     }
     if rk >= MAX_VOCAB_SIZE {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "token {tok} rank {rk} exceeds MAX_VOCAB_SIZE ({MAX_VOCAB_SIZE})"
         )));
     }
@@ -190,7 +190,7 @@ pub fn analyze_block_u16(
     tokens: &[u16],
     tok_to_rank: &[u32],
     bigram: &BigramTable,
-) -> Result<AnalyzedBlock, TokzipError> {
+) -> Result<AnalyzedBlock, TokpackError> {
     analyze_block_impl(tokens, tok_to_rank, bigram)
 }
 
@@ -199,7 +199,7 @@ pub fn analyze_block_u32(
     tokens: &[u32],
     tok_to_rank: &[u32],
     bigram: &BigramTable,
-) -> Result<AnalyzedBlock, TokzipError> {
+) -> Result<AnalyzedBlock, TokpackError> {
     analyze_block_impl(tokens, tok_to_rank, bigram)
 }
 
@@ -207,7 +207,7 @@ fn analyze_block_impl<T: V2Token>(
     tokens: &[T],
     tok_to_rank: &[u32],
     bigram: &BigramTable,
-) -> Result<AnalyzedBlock, TokzipError> {
+) -> Result<AnalyzedBlock, TokpackError> {
     if tokens.is_empty() {
         return Ok(AnalyzedBlock {
             events: Vec::new(),
@@ -216,7 +216,7 @@ fn analyze_block_impl<T: V2Token>(
         });
     }
     if tokens.len() >= u32::MAX as usize {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "block length {} exceeds maximum u32::MAX - 1",
             tokens.len()
         )));
@@ -348,10 +348,10 @@ pub fn encode_analyzed_block(
     analyzed: &AnalyzedBlock,
     ev_model: &FreqModel,
     dist_model: &FreqModel,
-) -> Result<Vec<u8>, TokzipError> {
+) -> Result<Vec<u8>, TokpackError> {
     if analyzed.events.is_empty() {
         if !analyzed.dist_codes.is_empty() || !analyzed.extra_bits.is_empty() {
-            return Err(TokzipError::InvalidModel(
+            return Err(TokpackError::InvalidModel(
                 "empty events with non-empty dist_codes or extra_bits".to_string(),
             ));
         }
@@ -361,7 +361,7 @@ pub fn encode_analyzed_block(
     let mut lz_count = 0usize;
     for &ev in &analyzed.events {
         if ev >= EVENT_VOCAB_SIZE as u16 {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "event {ev} exceeds EVENT_VOCAB_SIZE ({EVENT_VOCAB_SIZE})"
             )));
         }
@@ -370,13 +370,13 @@ pub fn encode_analyzed_block(
         }
     }
     if lz_count != analyzed.dist_codes.len() {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "LZ event count {lz_count} does not match dist_codes length {}",
             analyzed.dist_codes.len()
         )));
     }
     if let Some(&bad_code) = analyzed.dist_codes.iter().find(|&&c| c > 24) {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "dist_code {bad_code} exceeds maximum 24"
         )));
     }
@@ -385,13 +385,13 @@ pub fn encode_analyzed_block(
     let dist_rans = encode_block_u16(&analyzed.dist_codes, dist_model)?;
 
     let num_events = u32::try_from(analyzed.events.len())
-        .map_err(|_| TokzipError::InvalidModel("num_events exceeds u32::MAX".to_string()))?;
+        .map_err(|_| TokpackError::InvalidModel("num_events exceeds u32::MAX".to_string()))?;
     let num_lz = u32::try_from(analyzed.dist_codes.len())
-        .map_err(|_| TokzipError::InvalidModel("num_lz exceeds u32::MAX".to_string()))?;
+        .map_err(|_| TokpackError::InvalidModel("num_lz exceeds u32::MAX".to_string()))?;
     let ev_rans_len = u32::try_from(ev_rans.len())
-        .map_err(|_| TokzipError::InvalidModel("ev_rans_len exceeds u32::MAX".to_string()))?;
+        .map_err(|_| TokpackError::InvalidModel("ev_rans_len exceeds u32::MAX".to_string()))?;
     let dist_rans_len = u32::try_from(dist_rans.len())
-        .map_err(|_| TokzipError::InvalidModel("dist_rans_len exceeds u32::MAX".to_string()))?;
+        .map_err(|_| TokpackError::InvalidModel("dist_rans_len exceeds u32::MAX".to_string()))?;
 
     let total_len = 16 + ev_rans.len() + dist_rans.len() + analyzed.extra_bits.len();
     let mut out = Vec::with_capacity(total_len);
@@ -411,7 +411,7 @@ pub fn decode_block_v2_u16(
     num_tokens: usize,
     model: &BigramLzModel,
     out: &mut [u16],
-) -> Result<(), TokzipError> {
+) -> Result<(), TokpackError> {
     decode_block_v2_impl(data, num_tokens, model, out)
 }
 
@@ -423,7 +423,7 @@ pub fn decode_block_v2_u16_fast(
     dist_table: Option<&DecodeTable>,
     tables: &FastV2U16Tables,
     out: &mut [u16],
-) -> Result<(), TokzipError> {
+) -> Result<(), TokpackError> {
     if out.len() != num_tokens {
         return Err(corrupt_block());
     }
@@ -460,7 +460,7 @@ pub fn decode_block_v2_u32(
     num_tokens: usize,
     model: &BigramLzModel,
     out: &mut [u32],
-) -> Result<(), TokzipError> {
+) -> Result<(), TokpackError> {
     decode_block_v2_impl(data, num_tokens, model, out)
 }
 
@@ -481,7 +481,10 @@ struct ParsedV2Block<'a> {
 }
 
 #[inline(always)]
-fn parse_v2_block_header(data: &[u8], num_tokens: usize) -> Result<ParsedV2Block<'_>, TokzipError> {
+fn parse_v2_block_header(
+    data: &[u8],
+    num_tokens: usize,
+) -> Result<ParsedV2Block<'_>, TokpackError> {
     if data.len() < 16 {
         return Err(corrupt_block());
     }
@@ -519,11 +522,11 @@ fn decode_v2_rans_and_stage2<F>(
     ev_table: &DecodeTable,
     dist_table: Option<&DecodeTable>,
     stage2: F,
-) -> Result<(), TokzipError>
+) -> Result<(), TokpackError>
 where
-    F: FnOnce(&[u16], &[u16]) -> Result<(), TokzipError>,
+    F: FnOnce(&[u16], &[u16]) -> Result<(), TokpackError>,
 {
-    let run = |events: &mut [u16], dist_codes: &mut [u16]| -> Result<(), TokzipError> {
+    let run = |events: &mut [u16], dist_codes: &mut [u16]| -> Result<(), TokpackError> {
         decode_block_u16_fast(parsed.ev_bytes, parsed.num_events, ev_table, events)?;
         if let Some(dt) = dist_table {
             decode_block_u16_fast(parsed.dist_bytes, parsed.num_lz, dt, dist_codes)?;
@@ -552,7 +555,7 @@ fn write_checked_tok<T: V2Token>(
     vocab_size: u32,
     out: &mut [T],
     pos: &mut usize,
-) -> Result<(), TokzipError> {
+) -> Result<(), TokpackError> {
     if tok >= vocab_size || *pos >= out.len() {
         return Err(corrupt_block());
     }
@@ -566,19 +569,19 @@ fn decode_block_v2_impl<T: V2Token>(
     num_tokens: usize,
     model: &BigramLzModel,
     out: &mut [T],
-) -> Result<(), TokzipError> {
+) -> Result<(), TokpackError> {
     if out.len() != num_tokens {
         return Err(corrupt_block());
     }
     if model.dtype != T::DTYPE {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "model dtype {:?} does not match expected {:?}",
             model.dtype,
             T::DTYPE
         )));
     }
     if model.vocab_size > T::MAX_VOCAB {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "vocab_size {} exceeds maximum {}",
             model.vocab_size,
             T::MAX_VOCAB
@@ -619,7 +622,7 @@ fn decode_stage2_u16_fast(
     num_tokens: usize,
     tables: &FastV2U16Tables,
     out: &mut [u16],
-) -> Result<(), TokzipError> {
+) -> Result<(), TokpackError> {
     assert_eq!(out.len(), num_tokens);
 
     let rank_to_tok = tables.rank_to_tok_u16();
@@ -714,7 +717,7 @@ fn decode_stage2<T: V2Token>(
     num_tokens: usize,
     model: &BigramLzModel,
     out: &mut [T],
-) -> Result<(), TokzipError> {
+) -> Result<(), TokpackError> {
     assert_eq!(out.len(), num_tokens);
 
     let vocab_size = model.vocab_size;
@@ -1060,7 +1063,7 @@ mod tests {
         let mut wrong_out = vec![0u16; tokens.len()];
         assert!(matches!(
             decode_block_v2_u16(&encoded, tokens.len(), &model, &mut wrong_out),
-            Err(TokzipError::InvalidModel(_))
+            Err(TokpackError::InvalidModel(_))
         ));
     }
 
@@ -1091,7 +1094,7 @@ mod tests {
         let mut bad_lz = encoded;
         bad_lz[4..8].copy_from_slice(&1u32.to_le_bytes());
         let err = decode_block_v2_u16(&bad_lz, tokens.len(), &model, &mut decoded).unwrap_err();
-        assert!(matches!(err, TokzipError::CorruptBlock(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::CorruptBlock(_)), "got {err:?}");
     }
 
     #[test]
@@ -1190,7 +1193,7 @@ mod tests {
                 let mut out = vec![0u16; num_tokens];
                 let err = decode_block_v2_u16(data, num_tokens, model, &mut out).unwrap_err();
                 assert!(
-                    matches!(err, TokzipError::CorruptBlock(_)),
+                    matches!(err, TokpackError::CorruptBlock(_)),
                     "{label}: expected CorruptBlock, got {err:?}"
                 );
             };
@@ -1201,7 +1204,7 @@ mod tests {
         let mut wrong_out = vec![0u16; 2];
         assert!(matches!(
             decode_block_v2_u16(&base_bytes, 3, &base_model, &mut wrong_out),
-            Err(TokzipError::CorruptBlock(_))
+            Err(TokpackError::CorruptBlock(_))
         ));
 
         // 2. Non-empty bytes for num_tokens == 0
@@ -1489,7 +1492,7 @@ mod tests {
         bad_u16_vocab_model.vocab_size = 65_537;
         assert!(matches!(
             decode_block_v2_u16(&[], 0, &bad_u16_vocab_model, &mut []),
-            Err(TokzipError::InvalidModel(_))
+            Err(TokpackError::InvalidModel(_))
         ));
 
         let mut bad_u32_vocab_model = BigramLzModel::new(
@@ -1504,7 +1507,7 @@ mod tests {
         bad_u32_vocab_model.vocab_size = MAX_VOCAB_SIZE + 1;
         assert!(matches!(
             decode_block_v2_u32(&[], 0, &bad_u32_vocab_model, &mut []),
-            Err(TokzipError::InvalidModel(_))
+            Err(TokpackError::InvalidModel(_))
         ));
 
         // 2. Mutated rank_to_tok and bigram.entries with tok >= model.vocab_size (U16)
@@ -1549,7 +1552,7 @@ mod tests {
             assert!(
                 matches!(
                     decode_block_v2_u16(&block, 1, &m, &mut out),
-                    Err(TokzipError::CorruptBlock(_))
+                    Err(TokpackError::CorruptBlock(_))
                 ),
                 "U16 direct literal bad_tok={bad_tok} should fail"
             );
@@ -1565,7 +1568,7 @@ mod tests {
         let mut out1 = [0u16; 1];
         assert!(matches!(
             decode_block_v2_u16(&bkt_block, 1, &m_bkt, &mut out1),
-            Err(TokzipError::CorruptBlock(_))
+            Err(TokpackError::CorruptBlock(_))
         ));
 
         // 2c. U16 bigram entry tok >= vocab_size
@@ -1575,7 +1578,7 @@ mod tests {
         let mut out2 = [0u16; 2];
         assert!(matches!(
             decode_block_v2_u16(&bg_block, 2, &m_bg, &mut out2),
-            Err(TokzipError::CorruptBlock(_))
+            Err(TokpackError::CorruptBlock(_))
         ));
 
         // 3. Mutated rank_to_tok and bigram.entries with tok >= model.vocab_size (U32)
@@ -1597,14 +1600,14 @@ mod tests {
         let mut out32_1 = [0u32; 1];
         assert!(matches!(
             decode_block_v2_u32(&lit_block, 1, &m32_lit, &mut out32_1),
-            Err(TokzipError::CorruptBlock(_))
+            Err(TokpackError::CorruptBlock(_))
         ));
 
         let mut m32_bkt = valid_u32_model.clone();
         m32_bkt.rank_to_tok[1024] = vocab_u32 + 5;
         assert!(matches!(
             decode_block_v2_u32(&bkt_block, 1, &m32_bkt, &mut out32_1),
-            Err(TokzipError::CorruptBlock(_))
+            Err(TokpackError::CorruptBlock(_))
         ));
 
         let mut m32_bg = valid_u32_model;
@@ -1612,7 +1615,7 @@ mod tests {
         let mut out32_2 = [0u32; 2];
         assert!(matches!(
             decode_block_v2_u32(&bg_block, 2, &m32_bg, &mut out32_2),
-            Err(TokzipError::CorruptBlock(_))
+            Err(TokpackError::CorruptBlock(_))
         ));
     }
 
@@ -1754,7 +1757,7 @@ mod tests {
                 &fast_tables,
                 &mut out,
             ),
-            Err(TokzipError::CorruptBlock(_))
+            Err(TokpackError::CorruptBlock(_))
         ));
         let mut bad_extra = enc_zipf;
         bad_extra.push(0);
@@ -1767,7 +1770,7 @@ mod tests {
                 &fast_tables,
                 &mut out,
             ),
-            Err(TokzipError::CorruptBlock(_))
+            Err(TokpackError::CorruptBlock(_))
         ));
     }
 }

@@ -1,5 +1,5 @@
 [package]
-name = "tokzip-core"
+name = "tokpack-core"
 description = "Block-indexed, token-native lossless compression codec (rANS + Bigram-LZ) for LLM datasets"
 version.workspace = true
 edition.workspace = true

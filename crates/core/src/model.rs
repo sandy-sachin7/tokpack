@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io::{Read, Write};
 
-use crate::{TokzipError, MAX_PROB_BITS, MAX_VOCAB_SIZE, MIN_PROB_BITS};
+use crate::{TokpackError, MAX_PROB_BITS, MAX_VOCAB_SIZE, MIN_PROB_BITS};
 
 /// Quantized order-0 symbol frequency, cumulative distribution, and inverse lookup model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,10 +27,10 @@ impl FreqModel {
     }
 
     /// Builds a quantized frequency model from per-symbol raw counts.
-    pub fn from_counts(counts: &[u64], prob_bits: u8) -> Result<Self, TokzipError> {
+    pub fn from_counts(counts: &[u64], prob_bits: u8) -> Result<Self, TokpackError> {
         let scale = validate_prob_bits(prob_bits)?;
         let vocab_size = u32::try_from(counts.len()).map_err(|_| {
-            TokzipError::InvalidModel(format!("vocab_size {} exceeds u32::MAX", counts.len()))
+            TokpackError::InvalidModel(format!("vocab_size {} exceeds u32::MAX", counts.len()))
         })?;
         check_vocab_len(vocab_size)?;
 
@@ -93,7 +93,7 @@ impl FreqModel {
         tokens: &[u16],
         vocab_size: u32,
         prob_bits: u8,
-    ) -> Result<Self, TokzipError> {
+    ) -> Result<Self, TokpackError> {
         from_tokens_iter(tokens.iter().copied().map(u32::from), vocab_size, prob_bits)
     }
 
@@ -102,16 +102,16 @@ impl FreqModel {
         tokens: &[u32],
         vocab_size: u32,
         prob_bits: u8,
-    ) -> Result<Self, TokzipError> {
+    ) -> Result<Self, TokpackError> {
         from_tokens_iter(tokens.iter().copied(), vocab_size, prob_bits)
     }
 
     /// Serializes active entries as `(num_active: u32, [(sym: u32, freq: u32); num_active])` in little-endian.
-    pub fn write_to(&self, w: &mut impl Write) -> Result<(), TokzipError> {
+    pub fn write_to(&self, w: &mut impl Write) -> Result<(), TokpackError> {
         let scale = validate_prob_bits(self.prob_bits)?;
         let expected_freqs_len = check_vocab_len(self.vocab_size)?;
         if self.freqs.len() != expected_freqs_len {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "freqs length {} does not match vocab_size + 1 ({expected_freqs_len})",
                 self.freqs.len()
             )));
@@ -122,7 +122,7 @@ impl FreqModel {
         for (sym, &freq) in self.freqs.iter().enumerate() {
             if freq > 0 {
                 sum = sum.checked_add(freq).ok_or_else(|| {
-                    TokzipError::InvalidModel("frequency sum overflow on write".to_string())
+                    TokpackError::InvalidModel("frequency sum overflow on write".to_string())
                 })?;
                 active.push((sym as u32, freq));
             }
@@ -130,7 +130,7 @@ impl FreqModel {
 
         let expected_sum = if active.is_empty() { 0 } else { scale };
         if sum != expected_sum {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "frequency sum {sum} does not match expected {expected_sum}"
             )));
         }
@@ -150,7 +150,7 @@ impl FreqModel {
         r: &mut impl Read,
         vocab_size: u32,
         prob_bits: u8,
-    ) -> Result<Self, TokzipError> {
+    ) -> Result<Self, TokpackError> {
         let scale = validate_prob_bits(prob_bits)?;
         let freqs_len = check_vocab_len(vocab_size)?;
 
@@ -159,17 +159,17 @@ impl FreqModel {
         let num_active = u32::from_le_bytes(count_bytes);
 
         if num_active > scale {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "num_active {num_active} exceeds scale {scale}"
             )));
         }
         if vocab_size == 0 && num_active > 0 {
-            return Err(TokzipError::InvalidModel(
+            return Err(TokpackError::InvalidModel(
                 "non-empty frequency table for vocab_size 0".to_string(),
             ));
         }
         if u64::from(num_active) > u64::from(vocab_size) + 1 {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "num_active {num_active} exceeds vocab_size + 1 ({})",
                 u64::from(vocab_size) + 1
             )));
@@ -187,24 +187,24 @@ impl FreqModel {
             let freq = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
 
             if sym > vocab_size {
-                return Err(TokzipError::InvalidModel(format!(
+                return Err(TokpackError::InvalidModel(format!(
                     "symbol {sym} exceeds vocab_size {vocab_size}"
                 )));
             }
             if let Some(prev) = prev_sym {
                 if sym <= prev {
-                    return Err(TokzipError::InvalidModel(format!(
+                    return Err(TokpackError::InvalidModel(format!(
                         "symbols must be strictly increasing (got {sym} after {prev})"
                     )));
                 }
             }
             if freq == 0 {
-                return Err(TokzipError::InvalidModel(format!(
+                return Err(TokpackError::InvalidModel(format!(
                     "active symbol {sym} has zero frequency"
                 )));
             }
             sum = sum.checked_add(freq).ok_or_else(|| {
-                TokzipError::InvalidModel("frequency sum overflow on read".to_string())
+                TokpackError::InvalidModel("frequency sum overflow on read".to_string())
             })?;
 
             prev_sym = Some(sym);
@@ -213,7 +213,7 @@ impl FreqModel {
 
         let expected_sum = if num_active == 0 { 0 } else { scale };
         if sum != expected_sum {
-            return Err(TokzipError::InvalidModel(format!(
+            return Err(TokpackError::InvalidModel(format!(
                 "frequency sum {sum} does not match expected {expected_sum}"
             )));
         }
@@ -227,18 +227,18 @@ impl FreqModel {
     }
 }
 
-fn validate_prob_bits(prob_bits: u8) -> Result<u32, TokzipError> {
+fn validate_prob_bits(prob_bits: u8) -> Result<u32, TokpackError> {
     if !(MIN_PROB_BITS..=MAX_PROB_BITS).contains(&prob_bits) {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "prob_bits {prob_bits} out of supported range {MIN_PROB_BITS}..={MAX_PROB_BITS}"
         )));
     }
     Ok(1u32 << prob_bits)
 }
 
-fn check_vocab_len(vocab_size: u32) -> Result<usize, TokzipError> {
+fn check_vocab_len(vocab_size: u32) -> Result<usize, TokpackError> {
     if vocab_size > MAX_VOCAB_SIZE {
-        return Err(TokzipError::InvalidModel(format!(
+        return Err(TokpackError::InvalidModel(format!(
             "vocab_size {vocab_size} exceeds maximum {MAX_VOCAB_SIZE}"
         )));
     }
@@ -249,14 +249,14 @@ fn from_tokens_iter(
     tokens: impl IntoIterator<Item = u32>,
     vocab_size: u32,
     prob_bits: u8,
-) -> Result<FreqModel, TokzipError> {
+) -> Result<FreqModel, TokpackError> {
     validate_prob_bits(prob_bits)?;
     check_vocab_len(vocab_size)?;
 
     let mut counts = vec![0u64; vocab_size as usize];
     for tok in tokens {
         let slot = counts.get_mut(tok as usize).ok_or_else(|| {
-            TokzipError::InvalidModel(format!(
+            TokpackError::InvalidModel(format!(
                 "token {tok} out of bounds for vocab_size {vocab_size}"
             ))
         })?;
@@ -550,9 +550,9 @@ mod tests {
         // 1. Bad prob_bits (< 8 or > 14)
         for bad_bits in [7u8, 15, 16] {
             let err = FreqModel::from_counts(&[10, 20], bad_bits).unwrap_err();
-            assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+            assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
             let err = FreqModel::read_from(&mut Cursor::new(&[0u8; 4]), 2, bad_bits).unwrap_err();
-            assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+            assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
         }
 
         // 2. sym > vocab_size
@@ -562,7 +562,7 @@ mod tests {
         bad_sym.extend_from_slice(&256u32.to_le_bytes());
         let err =
             FreqModel::read_from(&mut Cursor::new(&bad_sym), vocab_size, prob_bits).unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // 3. Duplicate symbols
         let mut dup_sym = Vec::new();
@@ -573,7 +573,7 @@ mod tests {
         dup_sym.extend_from_slice(&128u32.to_le_bytes());
         let err =
             FreqModel::read_from(&mut Cursor::new(&dup_sym), vocab_size, prob_bits).unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // 4. Out-of-order symbols
         let mut ooo_sym = Vec::new();
@@ -584,7 +584,7 @@ mod tests {
         ooo_sym.extend_from_slice(&128u32.to_le_bytes());
         let err =
             FreqModel::read_from(&mut Cursor::new(&ooo_sym), vocab_size, prob_bits).unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // 5. Wrong frequency sum (255 != 256)
         let mut bad_sum = Vec::new();
@@ -593,7 +593,7 @@ mod tests {
         bad_sum.extend_from_slice(&255u32.to_le_bytes());
         let err =
             FreqModel::read_from(&mut Cursor::new(&bad_sum), vocab_size, prob_bits).unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // 6. Zero frequency entry in active list
         let mut zero_freq = Vec::new();
@@ -604,7 +604,7 @@ mod tests {
         zero_freq.extend_from_slice(&256u32.to_le_bytes());
         let err =
             FreqModel::read_from(&mut Cursor::new(&zero_freq), vocab_size, prob_bits).unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // 7. Sum overflow / num_active > scale / vocab_size == 0 with non-zero active
         let mut overflow_freq = Vec::new();
@@ -615,12 +615,12 @@ mod tests {
         overflow_freq.extend_from_slice(&257u32.to_le_bytes());
         let err = FreqModel::read_from(&mut Cursor::new(&overflow_freq), vocab_size, prob_bits)
             .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         let mut too_many = Vec::new();
         too_many.extend_from_slice(&257u32.to_le_bytes());
         let err = FreqModel::read_from(&mut Cursor::new(&too_many), 500, prob_bits).unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         let mut non_empty_zero_vocab = Vec::new();
         non_empty_zero_vocab.extend_from_slice(&1u32.to_le_bytes());
@@ -628,7 +628,7 @@ mod tests {
         non_empty_zero_vocab.extend_from_slice(&256u32.to_le_bytes());
         let err = FreqModel::read_from(&mut Cursor::new(&non_empty_zero_vocab), 0, prob_bits)
             .unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         // 8. Truncated stream returns Io error
         let mut truncated = Vec::new();
@@ -636,16 +636,16 @@ mod tests {
         truncated.extend_from_slice(&0u32.to_le_bytes());
         let err =
             FreqModel::read_from(&mut Cursor::new(&truncated), vocab_size, prob_bits).unwrap_err();
-        assert!(matches!(err, TokzipError::Io(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::Io(_)), "got {err:?}");
     }
 
     #[test]
     fn test_from_tokens_rejects_out_of_vocab() {
         let err = FreqModel::from_tokens_u16(&[0, 5, 10], 10, 12).unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
         let err = FreqModel::from_tokens_u32(&[1, 100], 100, 12).unwrap_err();
-        assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
     }
 
     #[test]
@@ -677,11 +677,11 @@ mod tests {
     fn test_rejects_oversized_vocab_size() {
         for bad_vocab in [MAX_VOCAB_SIZE + 1, u32::MAX] {
             let err = FreqModel::from_tokens_u32(&[0], bad_vocab, 12).unwrap_err();
-            assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+            assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
 
             let err = FreqModel::read_from(&mut Cursor::new(&0u32.to_le_bytes()), bad_vocab, 12)
                 .unwrap_err();
-            assert!(matches!(err, TokzipError::InvalidModel(_)), "got {err:?}");
+            assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
         }
     }
 

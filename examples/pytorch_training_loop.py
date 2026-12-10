@@ -1,4 +1,4 @@
-"""Minimal end-to-end example: encode token shards with tokzip and train in PyTorch."""
+"""Minimal end-to-end example: encode token shards with tokpack and train in PyTorch."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-import tokzip
-from tokzip import TzpDataset
+import tokpack
+from tokpack import TpkDataset
 
 
 def main() -> None:
@@ -24,9 +24,9 @@ def main() -> None:
     ranks = rng.zipf(1.2, size=num_tokens)
     tokens = np.clip(ranks - 1, 0, vocab_size - 1).astype(np.uint16)
 
-    with tempfile.TemporaryDirectory(prefix="tokzip_example_") as tmp:
-        shard_path = Path(tmp) / "train_000.tzp"
-        meta = tokzip.encode_array(
+    with tempfile.TemporaryDirectory(prefix="tokpack_example_") as tmp:
+        shard_path = Path(tmp) / "train_000.tpk"
+        meta = tokpack.encode_array(
             tokens,
             str(shard_path),
             vocab_size=vocab_size,
@@ -40,7 +40,7 @@ def main() -> None:
             f"{raw_bytes:,} B -> {meta['compressed_bytes']:,} B ({pct:.1f}% of raw)"
         )
 
-        dataset = TzpDataset([str(shard_path)], seq_len=seq_len + 1)
+        dataset = TpkDataset([str(shard_path)], seq_len=seq_len + 1)
         loader = DataLoader(dataset, batch_size=16, shuffle=True, num_workers=0)
 
         model = nn.Sequential(

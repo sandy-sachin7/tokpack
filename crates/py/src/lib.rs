@@ -7,9 +7,9 @@ use pyo3::buffer::{PyBuffer, ReadOnlyCell};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyDict};
-use tokzip_core::{
-    write_u16_file_with_codec, write_u32_file_with_codec, CodecId, Dtype, Header, TokzipError,
-    TzpReader,
+use tokpack_core::{
+    write_u16_file_with_codec, write_u32_file_with_codec, CodecId, Dtype, Header, TokpackError,
+    TpkReader,
 };
 
 trait TokenElem: Copy + Default + Sized {
@@ -22,15 +22,15 @@ trait TokenElem: Copy + Default + Sized {
         vocab_size: u32,
         block_tokens: u32,
         codec: CodecId,
-    ) -> Result<Header, TokzipError>;
-    fn read_block(reader: &TzpReader, idx: u64, out: &mut Vec<Self>) -> Result<(), TokzipError>;
+    ) -> Result<Header, TokpackError>;
+    fn read_block(reader: &TpkReader, idx: u64, out: &mut Vec<Self>) -> Result<(), TokpackError>;
     fn read_range(
-        reader: &TzpReader,
+        reader: &TpkReader,
         start: u64,
         len: usize,
         out: &mut Vec<Self>,
-    ) -> Result<(), TokzipError>;
-    fn read_all(reader: &TzpReader) -> Result<Vec<Self>, TokzipError>;
+    ) -> Result<(), TokpackError>;
+    fn read_all(reader: &TpkReader) -> Result<Vec<Self>, TokpackError>;
 }
 
 impl TokenElem for u16 {
@@ -50,24 +50,24 @@ impl TokenElem for u16 {
         vocab_size: u32,
         block_tokens: u32,
         codec: CodecId,
-    ) -> Result<Header, TokzipError> {
+    ) -> Result<Header, TokpackError> {
         write_u16_file_with_codec(path, tokens, vocab_size, block_tokens, codec)
     }
 
-    fn read_block(reader: &TzpReader, idx: u64, out: &mut Vec<Self>) -> Result<(), TokzipError> {
+    fn read_block(reader: &TpkReader, idx: u64, out: &mut Vec<Self>) -> Result<(), TokpackError> {
         reader.read_block_u16(idx, out)
     }
 
     fn read_range(
-        reader: &TzpReader,
+        reader: &TpkReader,
         start: u64,
         len: usize,
         out: &mut Vec<Self>,
-    ) -> Result<(), TokzipError> {
+    ) -> Result<(), TokpackError> {
         reader.read_range_u16(start, len, out)
     }
 
-    fn read_all(reader: &TzpReader) -> Result<Vec<Self>, TokzipError> {
+    fn read_all(reader: &TpkReader) -> Result<Vec<Self>, TokpackError> {
         reader.read_all_u16()
     }
 }
@@ -89,24 +89,24 @@ impl TokenElem for u32 {
         vocab_size: u32,
         block_tokens: u32,
         codec: CodecId,
-    ) -> Result<Header, TokzipError> {
+    ) -> Result<Header, TokpackError> {
         write_u32_file_with_codec(path, tokens, vocab_size, block_tokens, codec)
     }
 
-    fn read_block(reader: &TzpReader, idx: u64, out: &mut Vec<Self>) -> Result<(), TokzipError> {
+    fn read_block(reader: &TpkReader, idx: u64, out: &mut Vec<Self>) -> Result<(), TokpackError> {
         reader.read_block_u32(idx, out)
     }
 
     fn read_range(
-        reader: &TzpReader,
+        reader: &TpkReader,
         start: u64,
         len: usize,
         out: &mut Vec<Self>,
-    ) -> Result<(), TokzipError> {
+    ) -> Result<(), TokpackError> {
         reader.read_range_u32(start, len, out)
     }
 
-    fn read_all(reader: &TzpReader) -> Result<Vec<Self>, TokzipError> {
+    fn read_all(reader: &TpkReader) -> Result<Vec<Self>, TokpackError> {
         reader.read_all_u32()
     }
 }
@@ -141,10 +141,10 @@ fn tokens_to_py_bytearray<'py, T: TokenElem>(
     })
 }
 
-fn map_tokzip_err(err: TokzipError) -> PyErr {
+fn map_tokpack_err(err: TokpackError) -> PyErr {
     match err {
-        TokzipError::OutOfBounds { .. } => PyIndexError::new_err(err.to_string()),
-        TokzipError::Io(io_err) => PyErr::from(io_err),
+        TokpackError::OutOfBounds { .. } => PyIndexError::new_err(err.to_string()),
+        TokpackError::Io(io_err) => PyErr::from(io_err),
         other => PyValueError::new_err(other.to_string()),
     }
 }
@@ -234,7 +234,7 @@ fn read_bin_tokens<T: TokenElem>(src: &Path) -> PyResult<Vec<T>> {
         )));
     }
     let num_tokens = usize::try_from(file_len / (T::BYTES as u64)).map_err(|_| {
-        map_tokzip_err(TokzipError::OutOfBounds {
+        map_tokpack_err(TokpackError::OutOfBounds {
             requested: file_len,
             total: usize::MAX as u64,
         })
@@ -267,15 +267,15 @@ fn read_bin_tokens<T: TokenElem>(src: &Path) -> PyResult<Vec<T>> {
 
 fn encode_bin_typed<T: TokenElem>(
     src_bin: &Path,
-    dst_tzp: &Path,
+    dst_tpk: &Path,
     vocab_size: u32,
     block_tokens: u32,
     codec: CodecId,
 ) -> PyResult<(Header, u64)> {
     let tokens = read_bin_tokens::<T>(src_bin)?;
-    let header =
-        T::write_file(dst_tzp, &tokens, vocab_size, block_tokens, codec).map_err(map_tokzip_err)?;
-    let compressed_bytes = std::fs::metadata(dst_tzp)?.len();
+    let header = T::write_file(dst_tpk, &tokens, vocab_size, block_tokens, codec)
+        .map_err(map_tokpack_err)?;
+    let compressed_bytes = std::fs::metadata(dst_tpk)?.len();
     Ok((header, compressed_bytes))
 }
 
@@ -309,11 +309,11 @@ fn read_buffer_tokens<T: TokenElem>(py: Python<'_>, buf: &PyBuffer<u8>) -> PyRes
 }
 
 #[pyfunction]
-#[pyo3(signature = (src_bin, dst_tzp, dtype, vocab_size, block_tokens=4096, codec="bigram_lz"))]
+#[pyo3(signature = (src_bin, dst_tpk, dtype, vocab_size, block_tokens=4096, codec="bigram_lz"))]
 fn encode_bin(
     py: Python<'_>,
     src_bin: &str,
-    dst_tzp: &str,
+    dst_tpk: &str,
     dtype: &str,
     vocab_size: u32,
     block_tokens: u32,
@@ -323,21 +323,21 @@ fn encode_bin(
     let parsed_codec = parse_codec(codec)?;
     let (header, compressed_bytes) = py.allow_threads(|| {
         let src = Path::new(src_bin);
-        let dst = Path::new(dst_tzp);
+        let dst = Path::new(dst_tpk);
         match parsed_dtype {
             Dtype::U16 => encode_bin_typed::<u16>(src, dst, vocab_size, block_tokens, parsed_codec),
             Dtype::U32 => encode_bin_typed::<u32>(src, dst, vocab_size, block_tokens, parsed_codec),
         }
     })?;
-    header_to_pydict(py, dst_tzp, &header, compressed_bytes)
+    header_to_pydict(py, dst_tpk, &header, compressed_bytes)
 }
 
 #[pyfunction]
-#[pyo3(signature = (data, dst_tzp, dtype, vocab_size, block_tokens=4096, codec="bigram_lz"))]
+#[pyo3(signature = (data, dst_tpk, dtype, vocab_size, block_tokens=4096, codec="bigram_lz"))]
 fn encode_bytes(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
-    dst_tzp: &str,
+    dst_tpk: &str,
     dtype: &str,
     vocab_size: u32,
     block_tokens: u32,
@@ -355,36 +355,36 @@ fn encode_bytes(
             let tokens = read_buffer_tokens::<u16>(py, &buf)?;
             drop(buf);
             py.allow_threads(|| {
-                let dst = Path::new(dst_tzp);
+                let dst = Path::new(dst_tpk);
                 let header = u16::write_file(dst, &tokens, vocab_size, block_tokens, parsed_codec)?;
                 let compressed_bytes = std::fs::metadata(dst)?.len();
-                Ok::<_, TokzipError>((header, compressed_bytes))
+                Ok::<_, TokpackError>((header, compressed_bytes))
             })
-            .map_err(map_tokzip_err)?
+            .map_err(map_tokpack_err)?
         }
         Dtype::U32 => {
             let tokens = read_buffer_tokens::<u32>(py, &buf)?;
             drop(buf);
             py.allow_threads(|| {
-                let dst = Path::new(dst_tzp);
+                let dst = Path::new(dst_tpk);
                 let header = u32::write_file(dst, &tokens, vocab_size, block_tokens, parsed_codec)?;
                 let compressed_bytes = std::fs::metadata(dst)?.len();
-                Ok::<_, TokzipError>((header, compressed_bytes))
+                Ok::<_, TokpackError>((header, compressed_bytes))
             })
-            .map_err(map_tokzip_err)?
+            .map_err(map_tokpack_err)?
         }
     };
 
-    header_to_pydict(py, dst_tzp, &header, compressed_bytes)
+    header_to_pydict(py, dst_tpk, &header, compressed_bytes)
 }
 
-#[pyclass(frozen, name = "_TzpReader")]
-struct PyTzpReader {
-    inner: TzpReader,
+#[pyclass(frozen, name = "_TpkReader")]
+struct PyTpkReader {
+    inner: TpkReader,
 }
 
-impl PyTzpReader {
-    fn decode_block(&self, idx: u64) -> Result<DecodedTokens, TokzipError> {
+impl PyTpkReader {
+    fn decode_block(&self, idx: u64) -> Result<DecodedTokens, TokpackError> {
         match self.inner.header().dtype {
             Dtype::U16 => {
                 let mut out = Vec::new();
@@ -399,7 +399,7 @@ impl PyTzpReader {
         }
     }
 
-    fn decode_range(&self, start: u64, length: usize) -> Result<DecodedTokens, TokzipError> {
+    fn decode_range(&self, start: u64, length: usize) -> Result<DecodedTokens, TokpackError> {
         match self.inner.header().dtype {
             Dtype::U16 => {
                 let mut out = Vec::new();
@@ -414,7 +414,7 @@ impl PyTzpReader {
         }
     }
 
-    fn decode_all(&self) -> Result<DecodedTokens, TokzipError> {
+    fn decode_all(&self) -> Result<DecodedTokens, TokpackError> {
         match self.inner.header().dtype {
             Dtype::U16 => Ok(DecodedTokens::U16(u16::read_all(&self.inner)?)),
             Dtype::U32 => Ok(DecodedTokens::U32(u32::read_all(&self.inner)?)),
@@ -423,12 +423,12 @@ impl PyTzpReader {
 }
 
 #[pymethods]
-impl PyTzpReader {
+impl PyTpkReader {
     #[new]
     fn open(py: Python<'_>, path: &str) -> PyResult<Self> {
         let reader = py
-            .allow_threads(|| TzpReader::open(Path::new(path)))
-            .map_err(map_tokzip_err)?;
+            .allow_threads(|| TpkReader::open(Path::new(path)))
+            .map_err(map_tokpack_err)?;
         Ok(Self { inner: reader })
     }
 
@@ -479,7 +479,7 @@ impl PyTzpReader {
     ) -> PyResult<Bound<'py, PyByteArray>> {
         let decoded = py
             .allow_threads(|| self.decode_block(idx))
-            .map_err(map_tokzip_err)?;
+            .map_err(map_tokpack_err)?;
         decoded.into_py_bytearray(py)
     }
 
@@ -491,14 +491,14 @@ impl PyTzpReader {
     ) -> PyResult<Bound<'py, PyByteArray>> {
         let decoded = py
             .allow_threads(|| self.decode_range(start, length))
-            .map_err(map_tokzip_err)?;
+            .map_err(map_tokpack_err)?;
         decoded.into_py_bytearray(py)
     }
 
     fn read_all_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyByteArray>> {
         let decoded = py
             .allow_threads(|| self.decode_all())
-            .map_err(map_tokzip_err)?;
+            .map_err(map_tokpack_err)?;
         decoded.into_py_bytearray(py)
     }
 
@@ -506,16 +506,16 @@ impl PyTzpReader {
         let res = py.allow_threads(|| self.inner.verify_sha256());
         match res {
             Ok(()) => Ok(true),
-            Err(TokzipError::ChecksumMismatch | TokzipError::CorruptBlock(_)) => Ok(false),
-            Err(err) => Err(map_tokzip_err(err)),
+            Err(TokpackError::ChecksumMismatch | TokpackError::CorruptBlock(_)) => Ok(false),
+            Err(err) => Err(map_tokpack_err(err)),
         }
     }
 }
 
 #[pymodule]
-fn _tokzip(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _tokpack(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode_bin, m)?)?;
     m.add_function(wrap_pyfunction!(encode_bytes, m)?)?;
-    m.add_class::<PyTzpReader>()?;
+    m.add_class::<PyTpkReader>()?;
     Ok(())
 }

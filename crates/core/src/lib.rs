@@ -17,7 +17,7 @@ pub use format::{
 };
 pub use model::FreqModel;
 pub use rans::{decode_block_u16, decode_block_u32, encode_block_u16, encode_block_u32};
-pub use reader::TzpReader;
+pub use reader::TpkReader;
 pub use writer::{
     write_u16_file, write_u16_file_with_codec, write_u32_file, write_u32_file_with_codec,
     DEFAULT_PROB_BITS,
@@ -25,13 +25,13 @@ pub use writer::{
 
 use thiserror::Error;
 
-/// Errors returned by `tokzip-core` container parsing, encoding, and decoding.
+/// Errors returned by `tokpack-core` container parsing, encoding, and decoding.
 #[derive(Debug, Error)]
-pub enum TokzipError {
+pub enum TokpackError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("invalid magic bytes (expected TZP1)")]
+    #[error("invalid magic bytes (expected TPK1)")]
     InvalidMagic,
 
     #[error("unsupported format version: {0}")]

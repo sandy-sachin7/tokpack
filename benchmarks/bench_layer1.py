@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""5-metric Layer 1 benchmark harness for tokzip vs raw, lz4, snappy, and zstd baselines."""
+"""5-metric Layer 1 benchmark harness for tokpack vs raw, lz4, snappy, and zstd baselines."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable
 if TYPE_CHECKING:
     import numpy as np
     import requests
-    import tokzip
+    import tokpack
     import zstandard as zstd
 
 CODEC_ORDER_TEMPLATE = (
@@ -35,8 +35,8 @@ CODEC_ORDER_TEMPLATE = (
     "zstd_block_4k",
     "zstd_whole_l3",
     "zstd_whole_l19",
-    "tokzip_v1",
-    "tokzip_v2",
+    "tokpack_v1",
+    "tokpack_v2",
 )
 
 HOSTILE_CODEC_ORDER_TEMPLATE = (
@@ -53,8 +53,8 @@ HOSTILE_CODEC_ORDER_TEMPLATE = (
     "zstd_whole_l3",
     "zstd_whole_l19",
     "xz_whole",
-    "tokzip_v1",
-    "tokzip_v2",
+    "tokpack_v1",
+    "tokpack_v2",
 )
 
 
@@ -470,7 +470,7 @@ def _seek_bitpack(
     return decoded[off : off + length]
 
 
-def _read_tzp_model_bytes(path: Path) -> int:
+def _read_tpk_model_bytes(path: Path) -> int:
     size = path.stat().st_size
     if size < 65 + 16:
         return 0
@@ -487,6 +487,8 @@ def _benchmark_raw_text_baselines(
     total_tokens: int,
     elem_bytes: int,
     *,
+    block_tokens: int,
+    zstd_dict_kb: int,
     include_xz: bool,
     retokenize_encoding: str | None,
 ) -> dict[str, Any]:
@@ -494,8 +496,11 @@ def _benchmark_raw_text_baselines(
 
     raw_text_bytes = raw_text_path.stat().st_size
     raw_text_sha256 = _sha256_file(raw_text_path)
+    num_token_blocks = max(1, (total_tokens + block_tokens - 1) // block_tokens)
+    utf8_block_bytes = max(1024, (raw_text_bytes + num_token_blocks - 1) // num_token_blocks)
     out: dict[str, Any] = {
         "raw_text_bytes": raw_text_bytes,
+        "utf8_block_bytes": utf8_block_bytes,
         "codecs": {},
     }
 
@@ -504,6 +509,77 @@ def _benchmark_raw_text_baselines(
     ) as tmm:
         tmv = memoryview(tmm)
         try:
+            # 1. Seekable block-framed UTF-8 baselines (matched block count to token blocks)
+            t0 = time.perf_counter()
+            utf8_blk_l3_path = work_dir / "text_blk.zst3"
+            _encode_block_framed(
+                tmv,
+                utf8_blk_l3_path,
+                utf8_block_bytes,
+                1,
+                zstd.ZstdCompressor(level=3).compress,
+            )
+            blk_l3_enc_s = time.perf_counter() - t0
+
+            t0 = time.perf_counter()
+            utf8_dict_bytes = _train_zstd_block_dict(
+                tmv,
+                utf8_block_bytes,
+                1,
+                target_dict_bytes=zstd_dict_kb * 1024,
+            )
+            utf8_dict_obj = (
+                zstd.ZstdCompressionDict(utf8_dict_bytes) if utf8_dict_bytes else None
+            )
+            utf8_dict_blk_l19_path = work_dir / "text_dict_blk.zst19"
+            _encode_block_framed(
+                tmv,
+                utf8_dict_blk_l19_path,
+                utf8_block_bytes,
+                1,
+                zstd.ZstdCompressor(level=19, dict_data=utf8_dict_obj).compress,
+                dict_bytes=utf8_dict_bytes,
+                write_dict_header=True,
+            )
+            dict_blk_l19_enc_s = time.perf_counter() - t0
+
+            for name, cpath, enc_s, has_dict in (
+                ("utf8_zstd_block_l3", utf8_blk_l3_path, blk_l3_enc_s, False),
+                ("utf8_zstd_dict_block_l19", utf8_dict_blk_l19_path, dict_blk_l19_enc_s, True),
+            ):
+                cbytes = cpath.stat().st_size
+                with cpath.open("rb") as cf, mmap.mmap(
+                    cf.fileno(), 0, access=mmap.ACCESS_READ
+                ) as cmm:
+                    end_offsets, n_blk, frames_start, dbytes = _load_block_index(
+                        cmm, has_dict_header=has_dict
+                    )
+                    dobj = zstd.ZstdCompressionDict(dbytes) if dbytes else None
+                    dec_fn = zstd.ZstdDecompressor(dict_data=dobj).decompress
+                    sha_ok = _verify_block_framed(
+                        cmm, end_offsets, n_blk, frames_start, dec_fn, raw_text_sha256
+                    )
+                    dec_utf8_mb_s = _measure_throughput(
+                        lambda m=cmm, eo=end_offsets, nb=n_blk, fs=frames_start, fn=dec_fn: _decode_block_framed_1t(
+                            m, eo, nb, fs, fn
+                        ),
+                        raw_text_bytes,
+                    )
+                out["codecs"][name] = {
+                    "compressed_bytes": cbytes,
+                    "bits_per_token": round((cbytes * 8.0) / total_tokens, 3)
+                    if total_tokens > 0
+                    else 0.0,
+                    "bits_per_utf8_byte": round((cbytes * 8.0) / raw_text_bytes, 3)
+                    if raw_text_bytes > 0
+                    else 0.0,
+                    "encode_s": round(enc_s, 3),
+                    "decode_1t_utf8_mb_s": round(dec_utf8_mb_s, 1),
+                    "seekable": True,
+                    "sha256_ok": sha_ok,
+                }
+
+            # 2. Whole-file non-seekable UTF-8 baselines
             specs: list[tuple[str, Path, Callable[[memoryview], bytes], Callable[[memoryview], bytes]]] = [
                 (
                     "utf8_zstd_l3",
@@ -554,6 +630,7 @@ def _benchmark_raw_text_baselines(
                     else 0.0,
                     "encode_s": round(enc_s, 3),
                     "decode_1t_utf8_mb_s": round(dec_utf8_mb_s, 1),
+                    "seekable": False,
                     "sha256_ok": sha_ok,
                 }
         finally:
@@ -753,9 +830,9 @@ def _decode_block_framed_mt(
     return _decode_blocks_mt(pool, num_blocks, workers, _worker)
 
 
-def _decode_tokzip_mt(
+def _decode_tokpack_mt(
     pool: ThreadPoolExecutor,
-    shard: tokzip.TzpShard,
+    shard: tokpack.TpkShard,
     workers: int,
 ) -> int:
     def _worker(start_b: int, end_b: int) -> int:
@@ -900,7 +977,7 @@ def _decode_raw_1t(mm: mmap.mmap, total_bytes: int, block_bytes: int) -> int:
     return total
 
 
-def _decode_tokzip_1t(shard: tokzip.TzpShard) -> int:
+def _decode_tokpack_1t(shard: tokpack.TpkShard) -> int:
     total = 0
     for i in range(shard.num_blocks):
         arr = shard.read_block(i)
@@ -908,7 +985,7 @@ def _decode_tokzip_1t(shard: tokzip.TzpShard) -> int:
     return total
 
 
-def _verify_tokzip(shard: tokzip.TzpShard, expected_sha256: str) -> bool:
+def _verify_tokpack(shard: tokpack.TpkShard, expected_sha256: str) -> bool:
     if not shard.verify():
         return False
     h_blocks = hashlib.sha256()
@@ -1145,12 +1222,12 @@ def _run_rss_worker(
                 _ = dctx.decompress(mv)
             finally:
                 mv.release()
-    elif codec in ("tokzip_v1", "tokzip_v2"):
-        import tokzip
+    elif codec in ("tokpack_v1", "tokpack_v2"):
+        import tokpack
 
         cleared, pre_mem = _begin_measure()
-        shard = tokzip.TzpShard(artifact_path)
-        _decode_tokzip_1t(shard)
+        shard = tokpack.TpkShard(artifact_path)
+        _decode_tokpack_1t(shard)
     else:
         raise ValueError(f"unknown codec for rss worker: {codec}")
 
@@ -1432,7 +1509,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     import numpy as np
     import zstandard as zstd
 
-    import tokzip
+    import tokpack
 
     if args.block_tokens <= 0:
         raise ValueError("--block-tokens must be > 0")
@@ -1452,7 +1529,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     )
     codec_names = [c.format(raw_name=raw_name) for c in template]
 
-    with tempfile.TemporaryDirectory(prefix="tokzip_bench_") as tmp_dir_str:
+    with tempfile.TemporaryDirectory(prefix="tokpack_bench_") as tmp_dir_str:
         work_dir = Path(args.work_dir) if args.work_dir else Path(tmp_dir_str)
         work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1516,9 +1593,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         zstd_dict_blk_l19_path = work_dir / "shard.zst_dict_blk19"
         brotli_blk_l6_path = work_dir / "shard.br_blk6"
         xz_path = work_dir / "shard.xz"
-        tzp_specs = (
-            ("tokzip_v1", "rans_order0", work_dir / "shard_v1.tzp"),
-            ("tokzip_v2", "bigram_lz", work_dir / "shard_v2.tzp"),
+        tpk_specs = (
+            ("tokpack_v1", "rans_order0", work_dir / "shard_v1.tpk"),
+            ("tokpack_v2", "bigram_lz", work_dir / "shard_v2.tpk"),
         )
         encode_times_s: dict[str, float] = {}
         zstd_dict_bytes_len: int | None = None
@@ -1612,9 +1689,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             finally:
                 raw_mv.release()
 
-            for tz_name, tz_codec, tz_path in tzp_specs:
+            for tz_name, tz_codec, tz_path in tpk_specs:
                 t0 = time.perf_counter()
-                tokzip.encode_bin(
+                tokpack.encode_bin(
                     raw_path,
                     tz_path,
                     args.dtype,
@@ -1801,17 +1878,17 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     sha256_ok=True,
                 )
 
-            # 7-8. tokzip_v1 (rans_order0) & tokzip_v2 (bigram_lz)
-            for tz_name, _tz_codec, tz_path in tzp_specs:
-                shard = tokzip.TzpShard(tz_path)
-                tsha_ok = _verify_tokzip(shard, raw_sha256)
+            # 7-8. tokpack_v1 (rans_order0) & tokpack_v2 (bigram_lz)
+            for tz_name, _tz_codec, tz_path in tpk_specs:
+                shard = tokpack.TpkShard(tz_path)
+                tsha_ok = _verify_tokpack(shard, raw_sha256)
                 tdec_1t = _measure_throughput(
-                    lambda s=shard: _decode_tokzip_1t(s), raw_bytes
+                    lambda s=shard: _decode_tokpack_1t(s), raw_bytes
                 )
                 mt_workers = max(1, min(cpu_count, shard.num_blocks))
                 with ThreadPoolExecutor(max_workers=mt_workers) as pool:
                     tdec_mt = _measure_throughput(
-                        lambda p=pool, s=shard, w=mt_workers: _decode_tokzip_mt(
+                        lambda p=pool, s=shard, w=mt_workers: _decode_tokpack_mt(
                             p, s, w
                         ),
                         raw_bytes,
@@ -1845,8 +1922,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     block_tokens=args.block_tokens,
                 )
 
-        tzp_model_bytes = {
-            tz_name: _read_tzp_model_bytes(tz_path) for tz_name, _, tz_path in tzp_specs
+        tpk_model_bytes = {
+            tz_name: _read_tpk_model_bytes(tz_path) for tz_name, _, tz_path in tpk_specs
         }
         raw_text_baselines = (
             _benchmark_raw_text_baselines(
@@ -1854,6 +1931,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 work_dir,
                 total_tokens,
                 elem_bytes,
+                block_tokens=args.block_tokens,
+                zstd_dict_kb=args.zstd_dict_kb,
                 include_xz=args.include_hostile,
                 retokenize_encoding=args.retokenize_encoding,
             )
@@ -1882,7 +1961,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "cpu_count": cpu_count,
             "zstd_dict_kb": args.zstd_dict_kb,
             "zstd_dict_bytes": zstd_dict_bytes_len,
-            "tzp_model_bytes": tzp_model_bytes,
+            "tpk_model_bytes": tpk_model_bytes,
             "encode_times_s": {k: round(v, 3) for k, v in encode_times_s.items()},
             "encode_mb_s": encode_mb_s,
         },
@@ -1902,7 +1981,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     print(table)
     read_all_parts = [
         f"{tz_name}={ordered_results[tz_name].decode_read_all_mb_s:.1f} MB/s"
-        for tz_name in ("tokzip_v1", "tokzip_v2")
+        for tz_name in ("tokpack_v1", "tokpack_v2")
         if ordered_results[tz_name].decode_read_all_mb_s is not None
     ]
     if read_all_parts:
@@ -1912,24 +1991,28 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         )
     encode_parts = [
         f"{name}={encode_times_s[name]:.2f}s ({encode_mb_s[name]:.1f} MB/s)"
-        for name in ("tokzip_v1", "tokzip_v2", "zstd_whole_l19")
+        for name in ("tokpack_v1", "tokpack_v2", "zstd_whole_l19")
         if name in encode_times_s
     ]
     if encode_parts:
         print(f"Note: Encode time (MT): {', '.join(encode_parts)}.")
-    model_parts = [f"{k}={v:,} B" for k, v in tzp_model_bytes.items()]
+    model_parts = [f"{k}={v:,} B" for k, v in tpk_model_bytes.items()]
     if zstd_dict_bytes_len is not None:
         model_parts.append(f"zstd_dict={zstd_dict_bytes_len:,} B")
     print(f"Note: Stored model/dict overhead: {', '.join(model_parts)}.")
     if raw_text_baselines is not None:
-        print("\nRaw UTF-8 text compression baselines:")
-        print("| Codec | Size (MB) | bits/tok | bits/UTF8-B | Encode (s) | 1T Dec UTF8 (MB/s) | SHA-256 |")
-        print("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
+        print(
+            f"\nRaw UTF-8 text compression baselines "
+            f"(seekable chunk={raw_text_baselines['utf8_block_bytes']:,} B):"
+        )
+        print("| Codec | Size (MB) | bits/tok | bits/UTF8-B | Encode (s) | 1T Dec UTF8 (MB/s) | Seekable | SHA-256 |")
+        print("| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |")
         for cname, cm in raw_text_baselines["codecs"].items():
             print(
                 f"| `{cname}` | {cm['compressed_bytes'] / 1e6:.2f} | "
                 f"{cm['bits_per_token']:.2f} | {cm['bits_per_utf8_byte']:.3f} | "
                 f"{cm['encode_s']:.2f} | {cm['decode_1t_utf8_mb_s']:.1f} | "
+                f"{'Yes' if cm.get('seekable') else 'No'} | "
                 f"{'PASS' if cm['sha256_ok'] else 'FAIL'} |"
             )
         if "retokenize_1t" in raw_text_baselines:
@@ -1949,7 +2032,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="5-metric Layer 1 benchmark harness for tokzip."
+        description="5-metric Layer 1 benchmark harness for tokpack."
     )
     src = parser.add_mutually_exclusive_group(required=False)
     src.add_argument("--input", type=Path, help="Input raw little-endian .bin token shard")

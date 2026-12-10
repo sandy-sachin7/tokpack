@@ -1,4 +1,4 @@
-"""Read-only NumPy ``memmap``-compatible view over a compressed ``.tzp`` shard."""
+"""Read-only NumPy ``memmap``-compatible view over a compressed ``.tpk`` shard."""
 
 from __future__ import annotations
 
@@ -7,11 +7,11 @@ from typing import Any, overload
 
 import numpy as np
 
-from . import TzpShard
+from . import TpkShard
 
 
-class TzpMemmap:
-    """Drop-in read-only replacement for ``np.memmap`` over a ``.tzp`` token shard.
+class TpkMemmap:
+    """Drop-in read-only replacement for ``np.memmap`` over a ``.tpk`` token shard.
 
     Supports ``len()``, ``.dtype``, ``.shape``, integer indexing, and slice indexing
     by decoding only the blocks intersecting each requested slice.
@@ -19,18 +19,18 @@ class TzpMemmap:
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self._path = os.fspath(path)
-        shard = TzpShard(self._path)
+        shard = TpkShard(self._path)
         self._total_tokens = shard.total_tokens
         self._np_dtype = (
             np.dtype("<u2") if shard.dtype == "uint16" else np.dtype("<u4")
         )
-        self._shard: TzpShard | None = shard
+        self._shard: TpkShard | None = shard
         self._pid = os.getpid()
 
-    def _get_shard(self) -> TzpShard:
+    def _get_shard(self) -> TpkShard:
         pid = os.getpid()
         if pid != self._pid or self._shard is None:
-            self._shard = TzpShard(self._path)
+            self._shard = TpkShard(self._path)
             self._pid = pid
         return self._shard
 
@@ -69,7 +69,7 @@ class TzpMemmap:
         return self._total_tokens * self._np_dtype.itemsize
 
     @property
-    def shard(self) -> TzpShard:
+    def shard(self) -> TpkShard:
         return self._get_shard()
 
     def verify(self) -> bool:
@@ -89,7 +89,7 @@ class TzpMemmap:
         self, key: int | np.integer[Any] | slice
     ) -> np.unsignedinteger[Any] | np.ndarray:
         if isinstance(key, bool):
-            raise TypeError("boolean indexing is not supported on TzpMemmap")
+            raise TypeError("boolean indexing is not supported on TpkMemmap")
 
         n = self._total_tokens
         if isinstance(key, (int, np.integer)):
@@ -121,7 +121,7 @@ class TzpMemmap:
             return span[::-1][:: -step]
 
         raise TypeError(
-            f"TzpMemmap indices must be integers or slices, not {type(key).__name__}"
+            f"TpkMemmap indices must be integers or slices, not {type(key).__name__}"
         )
 
     def __array__(
@@ -134,7 +134,7 @@ class TzpMemmap:
             return arr.astype(dtype, copy=bool(copy))
         return arr
 
-    def __enter__(self) -> TzpMemmap:
+    def __enter__(self) -> TpkMemmap:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -142,11 +142,11 @@ class TzpMemmap:
 
     def __repr__(self) -> str:
         return (
-            f"TzpMemmap(path={self._path!r}, dtype={self._np_dtype!r}, "
+            f"TpkMemmap(path={self._path!r}, dtype={self._np_dtype!r}, "
             f"shape={self.shape!r})"
         )
 
 
-def open_memmap(path: str | os.PathLike[str]) -> TzpMemmap:
-    """Open a ``.tzp`` shard as a read-only ``np.memmap``-compatible array."""
-    return TzpMemmap(path)
+def open_memmap(path: str | os.PathLike[str]) -> TpkMemmap:
+    """Open a ``.tpk`` shard as a read-only ``np.memmap``-compatible array."""
+    return TpkMemmap(path)

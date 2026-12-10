@@ -8,8 +8,8 @@ import pytest
 import torch
 from torch.utils.data import DataLoader
 
-import tokzip
-from tokzip.dataset import TzpDataset
+import tokpack
+from tokpack.dataset import TpkDataset
 
 
 def _sample_u16(n: int, vocab_size: int = 50257, seed: int = 42) -> np.ndarray:
@@ -29,14 +29,14 @@ def _sample_u32(n: int, vocab_size: int = 131072, seed: int = 99) -> np.ndarray:
 
 def test_encode_and_random_read_u16(tmp_path: Path) -> None:
     arr = _sample_u16(10_000, vocab_size=50257)
-    tzp_path = tmp_path / "u16.tzp"
+    tpk_path = tmp_path / "u16.tpk"
 
-    meta = tokzip.encode_array(arr, str(tzp_path), vocab_size=50257, block_tokens=4096)
+    meta = tokpack.encode_array(arr, str(tpk_path), vocab_size=50257, block_tokens=4096)
     assert meta["total_tokens"] == 10_000
     assert meta["num_blocks"] == 3
     assert meta["dtype"] == "uint16"
 
-    shard = tokzip.TzpShard(str(tzp_path))
+    shard = tokpack.TpkShard(str(tpk_path))
     assert shard.total_tokens == 10_000
     assert shard.num_blocks == 3
     assert shard.block_tokens == 4096
@@ -59,12 +59,12 @@ def test_encode_and_random_read_u16(tmp_path: Path) -> None:
 
 def test_encode_and_read_u32(tmp_path: Path) -> None:
     arr = _sample_u32(10_000, vocab_size=131072)
-    tzp_path = tmp_path / "u32.tzp"
+    tpk_path = tmp_path / "u32.tpk"
 
-    meta = tokzip.encode_array(arr, str(tzp_path), vocab_size=131072, block_tokens=4096)
+    meta = tokpack.encode_array(arr, str(tpk_path), vocab_size=131072, block_tokens=4096)
     assert meta["dtype"] == "uint32"
 
-    shard = tokzip.TzpShard(str(tzp_path))
+    shard = tokpack.TpkShard(str(tpk_path))
     assert shard.dtype == "uint32"
     assert shard.vocab_size == 131072
     assert shard.verify() is True
@@ -76,18 +76,18 @@ def test_encode_and_read_u32(tmp_path: Path) -> None:
 
 def test_read_all(tmp_path: Path) -> None:
     arr16 = _sample_u16(9_000, vocab_size=32000, seed=7)
-    tzp16 = tmp_path / "all16.tzp"
-    tokzip.encode_array(arr16, str(tzp16), vocab_size=32000, block_tokens=2048)
-    shard16 = tokzip.TzpShard(str(tzp16))
+    tpk16 = tmp_path / "all16.tpk"
+    tokpack.encode_array(arr16, str(tpk16), vocab_size=32000, block_tokens=2048)
+    shard16 = tokpack.TpkShard(str(tpk16))
     got16 = shard16.read_all()
     assert got16.dtype == np.uint16
     assert got16.flags.writeable
     np.testing.assert_array_equal(got16, arr16)
 
     empty = np.empty(0, dtype=np.uint16)
-    tzp_empty = tmp_path / "empty.tzp"
-    tokzip.encode_array(empty, str(tzp_empty), vocab_size=32000, block_tokens=2048)
-    shard_empty = tokzip.TzpShard(str(tzp_empty))
+    tpk_empty = tmp_path / "empty.tpk"
+    tokpack.encode_array(empty, str(tpk_empty), vocab_size=32000, block_tokens=2048)
+    shard_empty = tokpack.TpkShard(str(tpk_empty))
     assert shard_empty.total_tokens == 0
     assert shard_empty.verify() is True
     assert len(shard_empty.read_all()) == 0
@@ -95,9 +95,9 @@ def test_read_all(tmp_path: Path) -> None:
 
 def test_out_of_bounds_raises_index_error(tmp_path: Path) -> None:
     arr = _sample_u16(5_000, vocab_size=1024)
-    tzp_path = tmp_path / "oob.tzp"
-    tokzip.encode_array(arr, str(tzp_path), vocab_size=1024, block_tokens=4096)
-    shard = tokzip.TzpShard(str(tzp_path))
+    tpk_path = tmp_path / "oob.tpk"
+    tokpack.encode_array(arr, str(tpk_path), vocab_size=1024, block_tokens=4096)
+    shard = tokpack.TpkShard(str(tpk_path))
 
     with pytest.raises(IndexError):
         shard.read_block(shard.num_blocks)
@@ -115,29 +115,29 @@ def test_out_of_bounds_raises_index_error(tmp_path: Path) -> None:
 
 def test_corrupted_file_verify_returns_false(tmp_path: Path) -> None:
     arr = _sample_u16(10_000, vocab_size=4096)
-    tzp_path = tmp_path / "good.tzp"
-    tokzip.encode_array(arr, str(tzp_path), vocab_size=4096, block_tokens=4096)
+    tpk_path = tmp_path / "good.tpk"
+    tokpack.encode_array(arr, str(tpk_path), vocab_size=4096, block_tokens=4096)
 
-    raw = bytearray(tzp_path.read_bytes())
+    raw = bytearray(tpk_path.read_bytes())
     footer_offset = int.from_bytes(raw[-8:], "little")
     # Flip a byte inside the compressed block payload just before the index
     raw[footer_offset - 10] ^= 0xFF
-    corrupt_path = tmp_path / "corrupt.tzp"
+    corrupt_path = tmp_path / "corrupt.tpk"
     corrupt_path.write_bytes(raw)
 
-    shard = tokzip.TzpShard(str(corrupt_path))
+    shard = tokpack.TpkShard(str(corrupt_path))
     assert shard.verify() is False
 
 
 def test_pytorch_dataset_and_dataloader(tmp_path: Path) -> None:
     arr1 = _sample_u16(1024, vocab_size=4096, seed=1)  # 8 samples of 128
     arr2 = _sample_u16(512, vocab_size=4096, seed=2)   # 4 samples of 128
-    p1 = tmp_path / "shard1.tzp"
-    p2 = tmp_path / "shard2.tzp"
-    tokzip.encode_array(arr1, str(p1), vocab_size=4096, block_tokens=256)
-    tokzip.encode_array(arr2, str(p2), vocab_size=4096, block_tokens=256)
+    p1 = tmp_path / "shard1.tpk"
+    p2 = tmp_path / "shard2.tpk"
+    tokpack.encode_array(arr1, str(p1), vocab_size=4096, block_tokens=256)
+    tokpack.encode_array(arr2, str(p2), vocab_size=4096, block_tokens=256)
 
-    ds = TzpDataset([str(p1), str(p2)], seq_len=128)
+    ds = TpkDataset([str(p1), str(p2)], seq_len=128)
     assert len(ds) == 12
 
     loader = DataLoader(ds, batch_size=4, shuffle=True)
@@ -175,7 +175,7 @@ def test_pytorch_dataset_and_dataloader(tmp_path: Path) -> None:
 def test_cli_encode_verify_decode(tmp_path: Path) -> None:
     arr = _sample_u16(8_500, vocab_size=50257, seed=11)
     src_bin = tmp_path / "tokens.bin"
-    tzp_path = tmp_path / "tokens.tzp"
+    tpk_path = tmp_path / "tokens.tpk"
     out_bin = tmp_path / "decoded.bin"
     src_bin.write_bytes(arr.astype("<u2").tobytes())
 
@@ -183,10 +183,10 @@ def test_cli_encode_verify_decode(tmp_path: Path) -> None:
         [
             sys.executable,
             "-m",
-            "tokzip.cli",
+            "tokpack.cli",
             "encode",
             str(src_bin),
-            str(tzp_path),
+            str(tpk_path),
             "--dtype",
             "uint16",
             "--vocab-size",
@@ -201,7 +201,7 @@ def test_cli_encode_verify_decode(tmp_path: Path) -> None:
     assert enc.returncode == 0, enc.stderr
 
     insp = subprocess.run(
-        [sys.executable, "-m", "tokzip.cli", "inspect", str(tzp_path)],
+        [sys.executable, "-m", "tokpack.cli", "inspect", str(tpk_path)],
         capture_output=True,
         text=True,
         check=False,
@@ -211,7 +211,7 @@ def test_cli_encode_verify_decode(tmp_path: Path) -> None:
     assert "uint16" in insp.stdout
 
     ver = subprocess.run(
-        [sys.executable, "-m", "tokzip.cli", "verify", str(tzp_path)],
+        [sys.executable, "-m", "tokpack.cli", "verify", str(tpk_path)],
         capture_output=True,
         text=True,
         check=False,
@@ -219,7 +219,7 @@ def test_cli_encode_verify_decode(tmp_path: Path) -> None:
     assert ver.returncode == 0, ver.stderr
 
     dec = subprocess.run(
-        [sys.executable, "-m", "tokzip.cli", "decode", str(tzp_path), str(out_bin)],
+        [sys.executable, "-m", "tokpack.cli", "decode", str(tpk_path), str(out_bin)],
         capture_output=True,
         text=True,
         check=False,
@@ -228,13 +228,13 @@ def test_cli_encode_verify_decode(tmp_path: Path) -> None:
     assert out_bin.read_bytes() == src_bin.read_bytes()
 
     # Corrupt file fails verify with non-zero exit code
-    raw = bytearray(tzp_path.read_bytes())
+    raw = bytearray(tpk_path.read_bytes())
     footer_offset = int.from_bytes(raw[-8:], "little")
     raw[footer_offset - 10] ^= 0xFF
-    corrupt_tzp = tmp_path / "corrupt.tzp"
-    corrupt_tzp.write_bytes(raw)
+    corrupt_tpk = tmp_path / "corrupt.tpk"
+    corrupt_tpk.write_bytes(raw)
     ver_bad = subprocess.run(
-        [sys.executable, "-m", "tokzip.cli", "verify", str(corrupt_tzp)],
+        [sys.executable, "-m", "tokpack.cli", "verify", str(corrupt_tpk)],
         capture_output=True,
         text=True,
         check=False,
@@ -246,85 +246,85 @@ def test_encode_bin_and_validation(tmp_path: Path) -> None:
     arr = _sample_u16(2000, vocab_size=2048)
     src_bin = tmp_path / "raw.bin"
     src_bin.write_bytes(arr.astype("<u2").tobytes())
-    tzp_path = tmp_path / "from_bin.tzp"
+    tpk_path = tmp_path / "from_bin.tpk"
 
-    meta = tokzip.encode_bin(str(src_bin), str(tzp_path), "uint16", vocab_size=2048, block_tokens=1024)
+    meta = tokpack.encode_bin(str(src_bin), str(tpk_path), "uint16", vocab_size=2048, block_tokens=1024)
     assert meta["total_tokens"] == 2000
     assert meta["num_blocks"] == 2
 
-    shard = tokzip.TzpShard(str(tzp_path))
+    shard = tokpack.TpkShard(str(tpk_path))
     np.testing.assert_array_equal(shard.read_all(), arr)
 
     with pytest.raises(ValueError):
-        tokzip.encode_array(np.zeros((2, 4), dtype=np.uint16), str(tmp_path / "bad2d.tzp"), vocab_size=16)
+        tokpack.encode_array(np.zeros((2, 4), dtype=np.uint16), str(tmp_path / "bad2d.tpk"), vocab_size=16)
 
     with pytest.raises(ValueError):
-        tokzip.encode_array(np.zeros(8, dtype=np.int64), str(tmp_path / "bad_dtype.tzp"), vocab_size=16)
+        tokpack.encode_array(np.zeros(8, dtype=np.int64), str(tmp_path / "bad_dtype.tpk"), vocab_size=16)
 
 
 def test_unaligned_bin_and_param_overflow_raise_value_error(tmp_path: Path) -> None:
     bin5 = tmp_path / "odd5.bin"
     bin5.write_bytes(b"\x01\x02\x03\x04\x05")
     with pytest.raises(ValueError) as exc5:
-        tokzip.encode_bin(str(bin5), str(tmp_path / "odd5.tzp"), "uint16", vocab_size=65536)
+        tokpack.encode_bin(str(bin5), str(tmp_path / "odd5.tpk"), "uint16", vocab_size=65536)
     assert "corrupt header" not in str(exc5.value).lower()
 
     bin6 = tmp_path / "odd6.bin"
     bin6.write_bytes(b"\x01\x02\x03\x04\x05\x06")
     with pytest.raises(ValueError) as exc6:
-        tokzip.encode_bin(str(bin6), str(tmp_path / "odd6.tzp"), "uint32", vocab_size=131072)
+        tokpack.encode_bin(str(bin6), str(tmp_path / "odd6.tpk"), "uint32", vocab_size=131072)
     assert "corrupt header" not in str(exc6.value).lower()
 
     arr = np.arange(16, dtype=np.uint16)
     for bad_val in (-1, 1 << 32, True):
         with pytest.raises(ValueError):
-            tokzip.encode_array(arr, str(tmp_path / "bad_v.tzp"), vocab_size=bad_val)
+            tokpack.encode_array(arr, str(tmp_path / "bad_v.tpk"), vocab_size=bad_val)
         with pytest.raises(ValueError):
-            tokzip.encode_bin(str(bin5), str(tmp_path / "bad_bv.tzp"), "uint16", vocab_size=bad_val)
+            tokpack.encode_bin(str(bin5), str(tmp_path / "bad_bv.tpk"), "uint16", vocab_size=bad_val)
     for bad_bt in (0, -1, 1 << 32, False):
         with pytest.raises(ValueError):
-            tokzip.encode_array(arr, str(tmp_path / "bad_bt.tzp"), vocab_size=32, block_tokens=bad_bt)
+            tokpack.encode_array(arr, str(tmp_path / "bad_bt.tpk"), vocab_size=32, block_tokens=bad_bt)
         with pytest.raises(ValueError):
-            tokzip.encode_bin(str(bin5), str(tmp_path / "bad_bbt.tzp"), "uint16", vocab_size=32, block_tokens=bad_bt)
+            tokpack.encode_bin(str(bin5), str(tmp_path / "bad_bbt.tpk"), "uint16", vocab_size=32, block_tokens=bad_bt)
 
 
 def test_encode_array_non_contiguous_and_big_endian(tmp_path: Path) -> None:
     base16 = _sample_u16(4096, vocab_size=4096, seed=17)
     strided = base16[::2]
     assert not strided.flags.c_contiguous
-    tzp_strided = tmp_path / "strided.tzp"
-    tokzip.encode_array(strided, str(tzp_strided), vocab_size=4096, block_tokens=512)
-    np.testing.assert_array_equal(tokzip.TzpShard(str(tzp_strided)).read_all(), strided)
+    tpk_strided = tmp_path / "strided.tpk"
+    tokpack.encode_array(strided, str(tpk_strided), vocab_size=4096, block_tokens=512)
+    np.testing.assert_array_equal(tokpack.TpkShard(str(tpk_strided)).read_all(), strided)
 
     be16 = base16.astype(">u2")
-    tzp_be16 = tmp_path / "be16.tzp"
-    tokzip.encode_array(be16, str(tzp_be16), vocab_size=4096, block_tokens=512)
-    np.testing.assert_array_equal(tokzip.TzpShard(str(tzp_be16)).read_all(), base16)
+    tpk_be16 = tmp_path / "be16.tpk"
+    tokpack.encode_array(be16, str(tpk_be16), vocab_size=4096, block_tokens=512)
+    np.testing.assert_array_equal(tokpack.TpkShard(str(tpk_be16)).read_all(), base16)
 
     base32 = _sample_u32(1024, vocab_size=131072, seed=23)
     be32 = base32.astype(">u4")
-    tzp_be32 = tmp_path / "be32.tzp"
-    tokzip.encode_array(be32, str(tzp_be32), vocab_size=131072, block_tokens=512)
-    np.testing.assert_array_equal(tokzip.TzpShard(str(tzp_be32)).read_all(), base32)
+    tpk_be32 = tmp_path / "be32.tpk"
+    tokpack.encode_array(be32, str(tpk_be32), vocab_size=131072, block_tokens=512)
+    np.testing.assert_array_equal(tokpack.TpkShard(str(tpk_be32)).read_all(), base32)
 
 
 def test_pytorch_dataset_edge_cases(tmp_path: Path) -> None:
     # Single path string or PathLike must raise TypeError instead of iterating chars
-    empty_tzp = tmp_path / "empty.tzp"
-    short_tzp = tmp_path / "short.tzp"
-    u32_tzp = tmp_path / "u32_ds.tzp"
+    empty_tpk = tmp_path / "empty.tpk"
+    short_tpk = tmp_path / "short.tpk"
+    u32_tpk = tmp_path / "u32_ds.tpk"
 
-    tokzip.encode_array(np.empty(0, dtype=np.uint16), str(empty_tzp), vocab_size=1024, block_tokens=256)
-    tokzip.encode_array(_sample_u16(50, vocab_size=1024, seed=3), str(short_tzp), vocab_size=1024, block_tokens=256)
+    tokpack.encode_array(np.empty(0, dtype=np.uint16), str(empty_tpk), vocab_size=1024, block_tokens=256)
+    tokpack.encode_array(_sample_u16(50, vocab_size=1024, seed=3), str(short_tpk), vocab_size=1024, block_tokens=256)
     arr32 = _sample_u32(300, vocab_size=131072, seed=5)  # 2 samples of 128
-    tokzip.encode_array(arr32, str(u32_tzp), vocab_size=131072, block_tokens=128)
+    tokpack.encode_array(arr32, str(u32_tpk), vocab_size=131072, block_tokens=128)
 
     with pytest.raises(TypeError):
-        TzpDataset(str(u32_tzp), seq_len=128)  # type: ignore[arg-type]
+        TpkDataset(str(u32_tpk), seq_len=128)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
-        TzpDataset(u32_tzp, seq_len=128)  # type: ignore[arg-type]
+        TpkDataset(u32_tpk, seq_len=128)  # type: ignore[arg-type]
 
-    ds = TzpDataset([empty_tzp, short_tzp, u32_tzp], seq_len=128)
+    ds = TpkDataset([empty_tpk, short_tpk, u32_tpk], seq_len=128)
     assert len(ds) == 2
 
     t0 = ds[0]
@@ -344,13 +344,13 @@ def test_pytorch_dataset_edge_cases(tmp_path: Path) -> None:
 def test_cli_inspect_json_overflow_and_corrupt_decode(tmp_path: Path) -> None:
     arr = _sample_u16(8_500, vocab_size=50257, seed=19)
     src_bin = tmp_path / "cli_src.bin"
-    tzp_path = tmp_path / "cli_src.tzp"
+    tpk_path = tmp_path / "cli_src.tpk"
     src_bin.write_bytes(arr.astype("<u2").tobytes())
 
-    tokzip.encode_bin(str(src_bin), str(tzp_path), "uint16", vocab_size=50257, block_tokens=4096)
+    tokpack.encode_bin(str(src_bin), str(tpk_path), "uint16", vocab_size=50257, block_tokens=4096)
 
     insp_json = subprocess.run(
-        [sys.executable, "-m", "tokzip.cli", "inspect", str(tzp_path), "--json"],
+        [sys.executable, "-m", "tokpack.cli", "inspect", str(tpk_path), "--json"],
         capture_output=True,
         text=True,
         check=False,
@@ -367,10 +367,10 @@ def test_cli_inspect_json_overflow_and_corrupt_decode(tmp_path: Path) -> None:
         [
             sys.executable,
             "-m",
-            "tokzip.cli",
+            "tokpack.cli",
             "encode",
             str(src_bin),
-            str(tmp_path / "nope.tzp"),
+            str(tmp_path / "nope.tpk"),
             "--dtype",
             "uint16",
             "--vocab-size",
@@ -384,18 +384,18 @@ def test_cli_inspect_json_overflow_and_corrupt_decode(tmp_path: Path) -> None:
     assert "Traceback" not in bad_cli.stderr
 
     # Corrupt compressed block payload (block 2) so decode fails mid-stream and leaves no partial file
-    raw = bytearray(tzp_path.read_bytes())
+    raw = bytearray(tpk_path.read_bytes())
     footer_offset = int.from_bytes(raw[-8:], "little")
     # Overwrite trailing bytes of block 2 payload to guarantee CorruptBlock
     raw[footer_offset - 8 : footer_offset - 2] = b"\xff" * 6
-    corrupt_tzp = tmp_path / "corrupt_decode.tzp"
-    corrupt_tzp.write_bytes(raw)
+    corrupt_tpk = tmp_path / "corrupt_decode.tpk"
+    corrupt_tpk.write_bytes(raw)
 
     out_dir = tmp_path / "decode_out"
     out_dir.mkdir()
     out_bin = out_dir / "partial.bin"
     dec_bad = subprocess.run(
-        [sys.executable, "-m", "tokzip.cli", "decode", str(corrupt_tzp), str(out_bin)],
+        [sys.executable, "-m", "tokpack.cli", "decode", str(corrupt_tpk), str(out_bin)],
         capture_output=True,
         text=True,
         check=False,
@@ -408,21 +408,21 @@ def test_cli_inspect_json_overflow_and_corrupt_decode(tmp_path: Path) -> None:
 
 def test_cli_decode_rejects_sha256_mismatch(tmp_path: Path) -> None:
     arr = _sample_u16(8_500, vocab_size=50257, seed=29)
-    tzp_path = tmp_path / "valid.tzp"
-    tokzip.encode_array(arr, str(tzp_path), vocab_size=50257, block_tokens=4096)
+    tpk_path = tmp_path / "valid.tpk"
+    tokpack.encode_array(arr, str(tpk_path), vocab_size=50257, block_tokens=4096)
 
     # Flip a byte inside the stored header SHA-256 (bytes 33..65) so block decoding
-    # succeeds and the streaming SHA-256 check in `tokzip decode` is isolated.
-    raw = bytearray(tzp_path.read_bytes())
+    # succeeds and the streaming SHA-256 check in `tokpack decode` is isolated.
+    raw = bytearray(tpk_path.read_bytes())
     raw[33] ^= 0xFF
-    bad_sha_tzp = tmp_path / "bad_sha.tzp"
-    bad_sha_tzp.write_bytes(raw)
+    bad_sha_tpk = tmp_path / "bad_sha.tpk"
+    bad_sha_tpk.write_bytes(raw)
 
     out_dir = tmp_path / "decode_sha_out"
     out_dir.mkdir()
     out_bin = out_dir / "decoded.bin"
     proc = subprocess.run(
-        [sys.executable, "-m", "tokzip.cli", "decode", str(bad_sha_tzp), str(out_bin)],
+        [sys.executable, "-m", "tokpack.cli", "decode", str(bad_sha_tpk), str(out_bin)],
         capture_output=True,
         text=True,
         check=False,
@@ -466,8 +466,8 @@ def test_benchmark_harness_smoke(tmp_path: Path) -> None:
         "zstd_block_4k",
         "zstd_whole_l3",
         "zstd_whole_l19",
-        "tokzip_v1",
-        "tokzip_v2",
+        "tokpack_v1",
+        "tokpack_v2",
     ]
     assert list(codecs.keys()) == expected_codecs
 
@@ -477,7 +477,7 @@ def test_benchmark_harness_smoke(tmp_path: Path) -> None:
         assert entry["compressed_bytes"] > 0
         assert entry["decode_1t_mb_s"] > 0
 
-    for tz_name in ("tokzip_v1", "tokzip_v2"):
+    for tz_name in ("tokpack_v1", "tokpack_v2"):
         assert codecs[tz_name]["compressed_bytes"] < codecs["raw_u16"]["compressed_bytes"]
         assert codecs[tz_name]["compressed_bytes"] < codecs["zstd_block_4k"]["compressed_bytes"]
         assert codecs[tz_name]["decode_mt_mb_s"] > 0
@@ -534,8 +534,8 @@ def test_benchmark_harness_include_hostile_smoke(tmp_path: Path) -> None:
     assert codecs["bitpack_raw"]["decode_1t_mb_s"] > 0
     assert codecs["bitpack_raw"]["decode_1t_mtok_s"] > 0
     assert codecs["bitpack_raw"]["seek_p50_ms"] is not None
-    assert codecs["tokzip_v2"]["decode_1t_mtok_s"] > 0
-    assert report["metadata"]["tzp_model_bytes"]["tokzip_v2"] > 0
+    assert codecs["tokpack_v2"]["decode_1t_mtok_s"] > 0
+    assert report["metadata"]["tpk_model_bytes"]["tokpack_v2"] > 0
     assert report["metadata"]["zstd_dict_bytes"] > 0
 
     shannon = codecs["order0_shannon_bound"]
@@ -584,6 +584,8 @@ def test_benchmark_harness_include_hostile_smoke(tmp_path: Path) -> None:
     assert rep_u32["codecs"]["bitpack_raw"]["sha256_ok"] is True
     assert 55.0 < rep_u32["codecs"]["bitpack_raw"]["pct_of_raw"] < 57.5
     assert "raw_text_baselines" in rep_u32
+    assert rep_u32["raw_text_baselines"]["codecs"]["utf8_zstd_block_l3"]["sha256_ok"] is True
+    assert rep_u32["raw_text_baselines"]["codecs"]["utf8_zstd_dict_block_l19"]["sha256_ok"] is True
     assert rep_u32["raw_text_baselines"]["codecs"]["utf8_zstd_l19"]["sha256_ok"] is True
 
     for seekable_hostile in (
@@ -753,14 +755,14 @@ def test_benchmark_fineweb_download_validation_and_retry(
         sys.modules.pop("bench_layer1_fw", None)
 
 
-def test_import_tokzip_does_not_import_torch() -> None:
+def test_import_tokpack_does_not_import_torch() -> None:
     proc = subprocess.run(
         [
             sys.executable,
             "-c",
             (
-                "import sys, tokzip; "
-                "from tokzip import TzpShard; "
+                "import sys, tokpack; "
+                "from tokpack import TpkShard; "
                 "assert 'torch' not in sys.modules, 'torch was imported eagerly'"
             ),
         ],
@@ -770,17 +772,17 @@ def test_import_tokzip_does_not_import_torch() -> None:
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
 
-    # Lazy access via `tokzip.TzpDataset` and `from tokzip import TzpDataset` still works.
+    # Lazy access via `tokpack.TpkDataset` and `from tokpack import TpkDataset` still works.
     lazy_proc = subprocess.run(
         [
             sys.executable,
             "-c",
             (
-                "import sys, tokzip; "
+                "import sys, tokpack; "
                 "assert 'torch' not in sys.modules; "
-                "ds_cls = tokzip.TzpDataset; "
-                "from tokzip import TzpDataset; "
-                "assert ds_cls is TzpDataset; "
+                "ds_cls = tokpack.TpkDataset; "
+                "from tokpack import TpkDataset; "
+                "assert ds_cls is TpkDataset; "
                 "assert 'torch' in sys.modules"
             ),
         ],
@@ -791,21 +793,21 @@ def test_import_tokzip_does_not_import_torch() -> None:
     assert lazy_proc.returncode == 0, lazy_proc.stderr + lazy_proc.stdout
 
     with pytest.raises(AttributeError):
-        _ = getattr(tokzip, "nonexistent_attribute_for_pep562")
+        _ = getattr(tokpack, "nonexistent_attribute_for_pep562")
 
 
-def test_import_tokzip_when_torch_blocked() -> None:
+def test_import_tokpack_when_torch_blocked() -> None:
     script = """
 import sys
 sys.modules["torch"] = None
-import tokzip
-from tokzip import TzpShard
-assert TzpShard is tokzip.TzpShard
-assert "TzpDataset" not in tokzip.__all__
-assert hasattr(tokzip, "TzpDataset") is False
-assert getattr(tokzip, "TzpDataset", None) is None
+import tokpack
+from tokpack import TpkShard
+assert TpkShard is tokpack.TpkShard
+assert "TpkDataset" not in tokpack.__all__
+assert hasattr(tokpack, "TpkDataset") is False
+assert getattr(tokpack, "TpkDataset", None) is None
 try:
-    from tokzip import TzpDataset
+    from tokpack import TpkDataset
     raise AssertionError("expected ImportError")
 except ImportError:
     pass
@@ -826,12 +828,12 @@ def test_pytorch_dataset_pid_guard_resets_shards(
 
     arr1 = _sample_u16(512, vocab_size=4096, seed=31)  # 4 samples of 128
     arr2 = _sample_u16(512, vocab_size=4096, seed=32)  # 4 samples of 128
-    p1 = tmp_path / "pid_shard1.tzp"
-    p2 = tmp_path / "pid_shard2.tzp"
-    tokzip.encode_array(arr1, str(p1), vocab_size=4096, block_tokens=256)
-    tokzip.encode_array(arr2, str(p2), vocab_size=4096, block_tokens=256)
+    p1 = tmp_path / "pid_shard1.tpk"
+    p2 = tmp_path / "pid_shard2.tpk"
+    tokpack.encode_array(arr1, str(p1), vocab_size=4096, block_tokens=256)
+    tokpack.encode_array(arr2, str(p2), vocab_size=4096, block_tokens=256)
 
-    ds = TzpDataset([str(p1), str(p2)], seq_len=128)
+    ds = TpkDataset([str(p1), str(p2)], seq_len=128)
     s0 = ds[0]
     s4 = ds[4]
     np.testing.assert_array_equal(s0.numpy(), arr1[:128].astype(np.int64))
@@ -859,16 +861,16 @@ def test_pytorch_dataset_fork_pid_guard(tmp_path: Path) -> None:
         pytest.skip("fork start method not available on this platform")
 
     arr = _sample_u16(1024, vocab_size=4096, seed=31)  # 8 samples of 128
-    shard_path = tmp_path / "fork_shard.tzp"
-    tokzip.encode_array(arr, str(shard_path), vocab_size=4096, block_tokens=256)
+    shard_path = tmp_path / "fork_shard.tpk"
+    tokpack.encode_array(arr, str(shard_path), vocab_size=4096, block_tokens=256)
 
     script = """
 import os
 import sys
 import numpy as np
-from tokzip import TzpDataset
+from tokpack import TpkDataset
 
-ds = TzpDataset([sys.argv[1]], seq_len=128)
+ds = TpkDataset([sys.argv[1]], seq_len=128)
 parent_sample = ds[0].numpy().copy()
 parent_pid = os.getpid()
 assert ds._shards[0] is not None
@@ -916,35 +918,35 @@ def test_codec_bigram_lz_roundtrip_u16_u32_and_cli(tmp_path: Path) -> None:
 
     arr_u32 = _sample_u32(9_500, vocab_size=131_072, seed=456)
 
-    # 1. Both codecs via encode_array + TzpShard.codec + TzpDataset
+    # 1. Both codecs via encode_array + TpkShard.codec + TpkDataset
     for codec_name, expected_prob_bits in (("bigram_lz", 13), ("rans_order0", 14)):
-        tzp_u16 = tmp_path / f"u16_{codec_name}.tzp"
-        meta16 = tokzip.encode_array(
-            arr_u16, str(tzp_u16), vocab_size=4096, block_tokens=4096, codec=codec_name
+        tpk_u16 = tmp_path / f"u16_{codec_name}.tpk"
+        meta16 = tokpack.encode_array(
+            arr_u16, str(tpk_u16), vocab_size=4096, block_tokens=4096, codec=codec_name
         )
         assert meta16["codec"] == codec_name
         assert meta16["prob_bits"] == expected_prob_bits
 
-        shard16 = tokzip.TzpShard(str(tzp_u16))
+        shard16 = tokpack.TpkShard(str(tpk_u16))
         assert shard16.codec == codec_name
         assert shard16.prob_bits == expected_prob_bits
         assert shard16.verify() is True
         np.testing.assert_array_equal(shard16.read_all(), arr_u16)
         np.testing.assert_array_equal(shard16.read_range(4090, 20), arr_u16[4090:4110])
 
-        tzp_u32 = tmp_path / f"u32_{codec_name}.tzp"
-        meta32 = tokzip.encode_array(
-            arr_u32, str(tzp_u32), vocab_size=131_072, block_tokens=4096, codec=codec_name
+        tpk_u32 = tmp_path / f"u32_{codec_name}.tpk"
+        meta32 = tokpack.encode_array(
+            arr_u32, str(tpk_u32), vocab_size=131_072, block_tokens=4096, codec=codec_name
         )
         assert meta32["codec"] == codec_name
-        shard32 = tokzip.TzpShard(str(tzp_u32))
+        shard32 = tokpack.TpkShard(str(tpk_u32))
         assert shard32.codec == codec_name
         assert shard32.verify() is True
         np.testing.assert_array_equal(shard32.read_all(), arr_u32)
 
-    # Mixed v1 + v2 shards in one TzpDataset
-    ds = TzpDataset(
-        [str(tmp_path / "u16_rans_order0.tzp"), str(tmp_path / "u16_bigram_lz.tzp")],
+    # Mixed v1 + v2 shards in one TpkDataset
+    ds = TpkDataset(
+        [str(tmp_path / "u16_rans_order0.tpk"), str(tmp_path / "u16_bigram_lz.tpk")],
         seq_len=128,
     )
     assert len(ds) == 2 * (10_000 // 128)
@@ -955,25 +957,25 @@ def test_codec_bigram_lz_roundtrip_u16_u32_and_cli(tmp_path: Path) -> None:
 
     # 2. Invalid codec raises ValueError
     with pytest.raises(ValueError, match="codec"):
-        tokzip.encode_array(arr_u16, str(tmp_path / "bad.tzp"), vocab_size=4096, codec="nope")  # type: ignore[arg-type]
+        tokpack.encode_array(arr_u16, str(tmp_path / "bad.tpk"), vocab_size=4096, codec="nope")  # type: ignore[arg-type]
 
     src_bin = tmp_path / "cli_v2.bin"
     src_bin.write_bytes(arr_u16.astype("<u2").tobytes())
     with pytest.raises(ValueError, match="codec"):
-        tokzip.encode_bin(
-            str(src_bin), str(tmp_path / "bad_bin.tzp"), "uint16", vocab_size=4096, codec="nope"  # type: ignore[arg-type]
+        tokpack.encode_bin(
+            str(src_bin), str(tmp_path / "bad_bin.tpk"), "uint16", vocab_size=4096, codec="nope"  # type: ignore[arg-type]
         )
 
     # 3. CLI --codec bigram_lz / rans_order0 + default + inspect
     for cli_codec in (None, "bigram_lz", "rans_order0"):
-        out_tzp = tmp_path / f"cli_{cli_codec or 'default'}.tzp"
+        out_tpk = tmp_path / f"cli_{cli_codec or 'default'}.tpk"
         cmd = [
             sys.executable,
             "-m",
-            "tokzip.cli",
+            "tokpack.cli",
             "encode",
             str(src_bin),
-            str(out_tzp),
+            str(out_tpk),
             "--dtype",
             "uint16",
             "--vocab-size",
@@ -988,7 +990,7 @@ def test_codec_bigram_lz_roundtrip_u16_u32_and_cli(tmp_path: Path) -> None:
 
         expected_codec = cli_codec or "bigram_lz"
         insp = subprocess.run(
-            [sys.executable, "-m", "tokzip.cli", "inspect", str(out_tzp), "--json"],
+            [sys.executable, "-m", "tokpack.cli", "inspect", str(out_tpk), "--json"],
             capture_output=True,
             text=True,
             check=False,
@@ -998,7 +1000,7 @@ def test_codec_bigram_lz_roundtrip_u16_u32_and_cli(tmp_path: Path) -> None:
         assert parsed["codec"] == expected_codec
 
         insp_human = subprocess.run(
-            [sys.executable, "-m", "tokzip.cli", "inspect", str(out_tzp)],
+            [sys.executable, "-m", "tokpack.cli", "inspect", str(out_tpk)],
             capture_output=True,
             text=True,
             check=False,
@@ -1007,14 +1009,14 @@ def test_codec_bigram_lz_roundtrip_u16_u32_and_cli(tmp_path: Path) -> None:
         assert f"codec: {expected_codec}" in insp_human.stdout
 
 
-def test_tzp_memmap_indexing_slicing_pickle_and_fork(tmp_path: Path) -> None:
+def test_tpk_memmap_indexing_slicing_pickle_and_fork(tmp_path: Path) -> None:
     import pickle
 
     arr = _sample_u32(10_000, vocab_size=131_072, seed=91)
-    shard_path = tmp_path / "mm_u32.tzp"
-    tokzip.encode_array(arr, shard_path, vocab_size=131_072, block_tokens=4096)
+    shard_path = tmp_path / "mm_u32.tpk"
+    tokpack.encode_array(arr, shard_path, vocab_size=131_072, block_tokens=4096)
 
-    with tokzip.open_memmap(shard_path) as mm:
+    with tokpack.open_memmap(shard_path) as mm:
         assert len(mm) == len(arr)
         assert mm.shape == (len(arr),)
         assert mm.ndim == 1
@@ -1071,10 +1073,10 @@ def test_encode_hf_dataset_and_trainer_dict_mode(tmp_path: Path) -> None:
         {"input_ids": np.array([50, 60, 70], dtype=np.int64), "text": "b"},
         {"input_ids": [80, 90, 100, 110, 120], "text": "c"},
     ]
-    out_tzp = tmp_path / "hf_packed.tzp"
-    meta = tokzip.encode_hf_dataset(
+    out_tpk = tmp_path / "hf_packed.tpk"
+    meta = tokpack.encode_hf_dataset(
         rows,
-        out_tzp,
+        out_tpk,
         vocab_size=200_019,
         column="input_ids",
         eos_token_id=199_999,
@@ -1085,12 +1087,12 @@ def test_encode_hf_dataset_and_trainer_dict_mode(tmp_path: Path) -> None:
         [10, 20, 30, 40, 199_999, 50, 60, 70, 199_999, 80, 90, 100, 110, 120, 199_999],
         dtype=np.uint32,
     )
-    shard = tokzip.TzpShard(out_tzp)
+    shard = tokpack.TpkShard(out_tpk)
     assert shard.verify() is True
     np.testing.assert_array_equal(shard.read_all(), expected)
 
-    # TzpDataset return_dict=True for Hugging Face Trainer compatibility
-    ds = TzpDataset([out_tzp], seq_len=5, return_dict=True)
+    # TpkDataset return_dict=True for Hugging Face Trainer compatibility
+    ds = TpkDataset([out_tpk], seq_len=5, return_dict=True)
     assert len(ds) == 3
     sample0 = ds[0]
     assert isinstance(sample0, dict)
@@ -1100,15 +1102,15 @@ def test_encode_hf_dataset_and_trainer_dict_mode(tmp_path: Path) -> None:
 
     # Validation edge cases
     with pytest.raises(KeyError, match="missing_col"):
-        tokzip.encode_hf_dataset(rows, tmp_path / "bad_col.tzp", vocab_size=1000, column="missing_col")
+        tokpack.encode_hf_dataset(rows, tmp_path / "bad_col.tpk", vocab_size=1000, column="missing_col")
     with pytest.raises(ValueError, match="out of range"):
-        tokzip.encode_hf_dataset([{"input_ids": [1000]}], tmp_path / "bad_tok.tzp", vocab_size=1000)
+        tokpack.encode_hf_dataset([{"input_ids": [1000]}], tmp_path / "bad_tok.tpk", vocab_size=1000)
     with pytest.raises(ValueError, match="eos_token_id"):
-        tokzip.encode_hf_dataset(rows, tmp_path / "bad_eos.tzp", vocab_size=1000, eos_token_id=1000)
+        tokpack.encode_hf_dataset(rows, tmp_path / "bad_eos.tpk", vocab_size=1000, eos_token_id=1000)
 
     # Empty iterable produces valid empty shard
-    empty_tzp = tmp_path / "hf_empty.tzp"
-    empty_meta = tokzip.encode_hf_dataset([], empty_tzp, vocab_size=50257)
+    empty_tpk = tmp_path / "hf_empty.tpk"
+    empty_meta = tokpack.encode_hf_dataset([], empty_tpk, vocab_size=50257)
     assert empty_meta["total_tokens"] == 0
     assert empty_meta["dtype"] == "uint16"
-    assert tokzip.TzpShard(empty_tzp).verify() is True
+    assert tokpack.TpkShard(empty_tpk).verify() is True

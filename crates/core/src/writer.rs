@@ -9,7 +9,7 @@ use crate::bigram_model::{DIST_VOCAB_SIZE, EVENT_VOCAB_SIZE, V2_DIST_PROB_BITS, 
 use crate::{
     analyze_block_u16, analyze_block_u32, encode_analyzed_block, encode_block_u16,
     encode_block_u32, AnalyzedBlock, BigramLzModel, BigramTable, BlockIndex, CodecId, Dtype,
-    FreqModel, Header, TokzipError, FORMAT_VERSION, HEADER_SIZE,
+    FreqModel, Header, TokpackError, FORMAT_VERSION, HEADER_SIZE,
 };
 
 /// Default frequency quantization precision in bits (`1 << 14 = 16384` entries, 64 KB `cum2sym`).
@@ -29,18 +29,18 @@ trait WriterToken: Copy + Sync + private::Sealed {
         tokens: &[Self],
         vocab_size: u32,
         prob_bits: u8,
-    ) -> Result<FreqModel, TokzipError>;
-    fn encode_block(tokens: &[Self], model: &FreqModel) -> Result<Vec<u8>, TokzipError>;
+    ) -> Result<FreqModel, TokpackError>;
+    fn encode_block(tokens: &[Self], model: &FreqModel) -> Result<Vec<u8>, TokpackError>;
     fn build_bigram(
         tokens: &[Self],
         rank_to_tok: &[u32],
         vocab_size: u32,
-    ) -> Result<BigramTable, TokzipError>;
+    ) -> Result<BigramTable, TokpackError>;
     fn analyze_block(
         tokens: &[Self],
         tok_to_rank: &[u32],
         bigram: &BigramTable,
-    ) -> Result<AnalyzedBlock, TokzipError>;
+    ) -> Result<AnalyzedBlock, TokpackError>;
 }
 
 impl WriterToken for u16 {
@@ -61,11 +61,11 @@ impl WriterToken for u16 {
         tokens: &[Self],
         vocab_size: u32,
         prob_bits: u8,
-    ) -> Result<FreqModel, TokzipError> {
+    ) -> Result<FreqModel, TokpackError> {
         FreqModel::from_tokens_u16(tokens, vocab_size, prob_bits)
     }
 
-    fn encode_block(tokens: &[Self], model: &FreqModel) -> Result<Vec<u8>, TokzipError> {
+    fn encode_block(tokens: &[Self], model: &FreqModel) -> Result<Vec<u8>, TokpackError> {
         encode_block_u16(tokens, model)
     }
 
@@ -73,7 +73,7 @@ impl WriterToken for u16 {
         tokens: &[Self],
         rank_to_tok: &[u32],
         vocab_size: u32,
-    ) -> Result<BigramTable, TokzipError> {
+    ) -> Result<BigramTable, TokpackError> {
         BigramTable::build_u16(tokens, rank_to_tok, vocab_size)
     }
 
@@ -81,7 +81,7 @@ impl WriterToken for u16 {
         tokens: &[Self],
         tok_to_rank: &[u32],
         bigram: &BigramTable,
-    ) -> Result<AnalyzedBlock, TokzipError> {
+    ) -> Result<AnalyzedBlock, TokpackError> {
         analyze_block_u16(tokens, tok_to_rank, bigram)
     }
 }
@@ -104,11 +104,11 @@ impl WriterToken for u32 {
         tokens: &[Self],
         vocab_size: u32,
         prob_bits: u8,
-    ) -> Result<FreqModel, TokzipError> {
+    ) -> Result<FreqModel, TokpackError> {
         FreqModel::from_tokens_u32(tokens, vocab_size, prob_bits)
     }
 
-    fn encode_block(tokens: &[Self], model: &FreqModel) -> Result<Vec<u8>, TokzipError> {
+    fn encode_block(tokens: &[Self], model: &FreqModel) -> Result<Vec<u8>, TokpackError> {
         encode_block_u32(tokens, model)
     }
 
@@ -116,7 +116,7 @@ impl WriterToken for u32 {
         tokens: &[Self],
         rank_to_tok: &[u32],
         vocab_size: u32,
-    ) -> Result<BigramTable, TokzipError> {
+    ) -> Result<BigramTable, TokpackError> {
         BigramTable::build_u32(tokens, rank_to_tok, vocab_size)
     }
 
@@ -124,7 +124,7 @@ impl WriterToken for u32 {
         tokens: &[Self],
         tok_to_rank: &[u32],
         bigram: &BigramTable,
-    ) -> Result<AnalyzedBlock, TokzipError> {
+    ) -> Result<AnalyzedBlock, TokpackError> {
         analyze_block_u32(tokens, tok_to_rank, bigram)
     }
 }
@@ -146,57 +146,57 @@ pub(crate) fn update_sha256_le<T: Copy, const N: usize>(
     }
 }
 
-/// Encodes `tokens` (`u16`) into a `.tzp` container file at `path` using `CodecId::RansOrder0`.
+/// Encodes `tokens` (`u16`) into a `.tpk` container file at `path` using `CodecId::RansOrder0`.
 pub fn write_u16_file(
     path: &Path,
     tokens: &[u16],
     vocab_size: u32,
     block_tokens: u32,
-) -> Result<Header, TokzipError> {
+) -> Result<Header, TokpackError> {
     write_u16_file_with_codec(path, tokens, vocab_size, block_tokens, CodecId::RansOrder0)
 }
 
-/// Encodes `tokens` (`u16`) into a `.tzp` container file at `path` using the specified `codec`.
+/// Encodes `tokens` (`u16`) into a `.tpk` container file at `path` using the specified `codec`.
 pub fn write_u16_file_with_codec(
     path: &Path,
     tokens: &[u16],
     vocab_size: u32,
     block_tokens: u32,
     codec: CodecId,
-) -> Result<Header, TokzipError> {
+) -> Result<Header, TokpackError> {
     write_file_impl(path, tokens, vocab_size, block_tokens, codec)
 }
 
-/// Encodes `tokens` (`u32`) into a `.tzp` container file at `path` using `CodecId::RansOrder0`.
+/// Encodes `tokens` (`u32`) into a `.tpk` container file at `path` using `CodecId::RansOrder0`.
 pub fn write_u32_file(
     path: &Path,
     tokens: &[u32],
     vocab_size: u32,
     block_tokens: u32,
-) -> Result<Header, TokzipError> {
+) -> Result<Header, TokpackError> {
     write_u32_file_with_codec(path, tokens, vocab_size, block_tokens, CodecId::RansOrder0)
 }
 
-/// Encodes `tokens` (`u32`) into a `.tzp` container file at `path` using the specified `codec`.
+/// Encodes `tokens` (`u32`) into a `.tpk` container file at `path` using the specified `codec`.
 pub fn write_u32_file_with_codec(
     path: &Path,
     tokens: &[u32],
     vocab_size: u32,
     block_tokens: u32,
     codec: CodecId,
-) -> Result<Header, TokzipError> {
+) -> Result<Header, TokpackError> {
     write_file_impl(path, tokens, vocab_size, block_tokens, codec)
 }
 
 fn build_unigram_ranks<T: WriterToken>(
     tokens: &[T],
     vocab_size: u32,
-) -> Result<(Vec<u32>, Vec<u32>), TokzipError> {
+) -> Result<(Vec<u32>, Vec<u32>), TokpackError> {
     let mut counts = vec![0u64; vocab_size as usize];
     for &tok in tokens {
         let idx = tok.to_u32() as usize;
         let slot = counts.get_mut(idx).ok_or_else(|| {
-            TokzipError::InvalidModel(format!(
+            TokpackError::InvalidModel(format!(
                 "token {idx} out of bounds for vocab_size {vocab_size}"
             ))
         })?;
@@ -223,14 +223,14 @@ fn write_container(
     header: &Header,
     model_bytes: &[u8],
     blocks: &[Vec<u8>],
-) -> Result<(), TokzipError> {
+) -> Result<(), TokpackError> {
     let mut offsets = Vec::with_capacity(blocks.len() + 1);
     offsets.push(0u64);
     let mut payload_len: u64 = 0;
     for block in blocks {
         payload_len = payload_len
             .checked_add(block.len() as u64)
-            .ok_or_else(|| TokzipError::CorruptIndex("payload size overflow".to_string()))?;
+            .ok_or_else(|| TokpackError::CorruptIndex("payload size overflow".to_string()))?;
         offsets.push(payload_len);
     }
     let index = BlockIndex { offsets };
@@ -238,7 +238,7 @@ fn write_container(
     let footer_offset = (HEADER_SIZE as u64)
         .checked_add(model_bytes.len() as u64)
         .and_then(|v| v.checked_add(payload_len))
-        .ok_or_else(|| TokzipError::CorruptIndex("footer offset overflow".to_string()))?;
+        .ok_or_else(|| TokpackError::CorruptIndex("footer offset overflow".to_string()))?;
 
     let file = File::create(path)?;
     let mut writer = BufWriter::new(file);
@@ -259,15 +259,15 @@ fn write_file_impl<T: WriterToken>(
     vocab_size: u32,
     block_tokens: u32,
     codec: CodecId,
-) -> Result<Header, TokzipError> {
+) -> Result<Header, TokpackError> {
     if block_tokens == 0 {
-        return Err(TokzipError::CorruptHeader(
+        return Err(TokpackError::CorruptHeader(
             "block_tokens must be > 0".to_string(),
         ));
     }
 
     let total_tokens = u64::try_from(tokens.len())
-        .map_err(|_| TokzipError::CorruptHeader("token count exceeds u64::MAX".to_string()))?;
+        .map_err(|_| TokpackError::CorruptHeader("token count exceeds u64::MAX".to_string()))?;
     let num_blocks = total_tokens.div_ceil(u64::from(block_tokens));
     let prob_bits = match codec {
         CodecId::RansOrder0 => DEFAULT_PROB_BITS,
@@ -338,7 +338,7 @@ fn write_file_impl<T: WriterToken>(
                 write_container(path, &header, &model_bytes, &[])?;
             } else {
                 let (prep_res, sha256) = rayon::join(
-                    || -> Result<_, TokzipError> {
+                    || -> Result<_, TokpackError> {
                         let (rank_to_tok, tok_to_rank) = build_unigram_ranks(tokens, vocab_size)?;
                         let bigram = T::build_bigram(tokens, &rank_to_tok, vocab_size)?;
                         Ok((rank_to_tok, tok_to_rank, bigram))

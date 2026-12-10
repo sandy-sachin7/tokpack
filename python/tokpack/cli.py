@@ -1,4 +1,4 @@
-"""Command-line interface for encoding, decoding, inspecting, and verifying .tzp shards."""
+"""Command-line interface for encoding, decoding, inspecting, and verifying .tpk shards."""
 
 from __future__ import annotations
 
@@ -10,19 +10,19 @@ import sys
 import tempfile
 from collections.abc import Sequence
 
-from . import TzpShard, encode_bin
+from . import TpkShard, encode_bin
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="tokzip",
+        prog="tokpack",
         description="Block-indexed token-native lossless compression CLI.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    enc = sub.add_parser("encode", help="Encode a raw .bin token file into .tzp")
+    enc = sub.add_parser("encode", help="Encode a raw .bin token file into .tpk")
     enc.add_argument("src_bin", help="Input little-endian token .bin file")
-    enc.add_argument("dst_tzp", help="Output .tzp file path")
+    enc.add_argument("dst_tpk", help="Output .tpk file path")
     enc.add_argument(
         "--dtype",
         choices=("uint16", "uint32"),
@@ -43,16 +43,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Compression codec (default: bigram_lz)",
     )
 
-    dec = sub.add_parser("decode", help="Decode a .tzp file back to raw little-endian .bin")
-    dec.add_argument("src_tzp", help="Input .tzp file path")
+    dec = sub.add_parser("decode", help="Decode a .tpk file back to raw little-endian .bin")
+    dec.add_argument("src_tpk", help="Input .tpk file path")
     dec.add_argument("dst_bin", help="Output raw .bin file path")
 
-    insp = sub.add_parser("inspect", help="Print .tzp shard header metadata")
-    insp.add_argument("path", help="Path to .tzp shard")
+    insp = sub.add_parser("inspect", help="Print .tpk shard header metadata")
+    insp.add_argument("path", help="Path to .tpk shard")
     insp.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    ver = sub.add_parser("verify", help="Verify .tzp blocks and SHA-256 checksum")
-    ver.add_argument("path", help="Path to .tzp shard")
+    ver = sub.add_parser("verify", help="Verify .tpk blocks and SHA-256 checksum")
+    ver.add_argument("path", help="Path to .tpk shard")
 
     return parser
 
@@ -60,7 +60,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def _cmd_encode(args: argparse.Namespace) -> int:
     meta = encode_bin(
         args.src_bin,
-        args.dst_tzp,
+        args.dst_tpk,
         args.dtype,
         vocab_size=args.vocab_size,
         block_tokens=args.block_tokens,
@@ -75,7 +75,7 @@ def _cmd_encode(args: argparse.Namespace) -> int:
 
 
 def _cmd_decode(args: argparse.Namespace) -> int:
-    shard = TzpShard(args.src_tzp)
+    shard = TpkShard(args.src_tpk)
     dst_path = os.fspath(args.dst_bin)
     dst_dir = os.path.dirname(os.path.abspath(dst_path)) or "."
     tmp_path: str | None = None
@@ -84,7 +84,7 @@ def _cmd_decode(args: argparse.Namespace) -> int:
         with tempfile.NamedTemporaryFile(
             mode="wb",
             dir=dst_dir,
-            prefix=".tokzip_decode_",
+            prefix=".tokpack_decode_",
             suffix=".tmp",
             delete=False,
         ) as f:
@@ -109,7 +109,7 @@ def _cmd_decode(args: argparse.Namespace) -> int:
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    shard = TzpShard(args.path)
+    shard = TpkShard(args.path)
     elem_bytes = 2 if shard.dtype == "uint16" else 4
     raw_bytes = shard.total_tokens * elem_bytes
     compressed_bytes = os.path.getsize(args.path)
@@ -137,7 +137,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    shard = TzpShard(args.path)
+    shard = TpkShard(args.path)
     if shard.verify():
         print(f"OK {shard.path} ({shard.total_tokens} tokens, sha256={shard.sha256})")
         return 0

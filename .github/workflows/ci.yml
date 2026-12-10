@@ -39,8 +39,8 @@ jobs:
         if: matrix.toolchain == 'stable'
         run: cargo fmt --check
 
-      - name: Run tokzip-core tests
-        run: cargo test -p tokzip-core
+      - name: Run tokpack-core tests
+        run: cargo test -p tokpack-core
 
       - name: Run workspace tests
         env:
@@ -95,7 +95,7 @@ jobs:
         run: maturin develop --release
 
       - name: Run pytest suite
-        run: pytest tests/python/test_tokzip.py -v
+        run: pytest tests/python/test_tokpack.py -v
 
       - name: Run examples
         run: |

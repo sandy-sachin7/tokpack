@@ -3,7 +3,7 @@ requires = ["maturin>=1.0,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "tokzip"
+name = "tokpack"
 version = "0.1.0"
 description = "Block-indexed, token-native lossless compression engine and PyTorch DataLoader for LLM datasets"
 readme = "README.md"
@@ -43,10 +43,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/sandy-sachin7/tokzip"
-Repository = "https://github.com/sandy-sachin7/tokzip"
-Issues = "https://github.com/sandy-sachin7/tokzip/issues"
-Changelog = "https://github.com/sandy-sachin7/tokzip/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/sandy-sachin7/tokpack"
+Repository = "https://github.com/sandy-sachin7/tokpack"
+Issues = "https://github.com/sandy-sachin7/tokpack/issues"
+Changelog = "https://github.com/sandy-sachin7/tokpack/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 torch = ["torch>=2.0"]
@@ -54,10 +54,10 @@ bench = ["zstandard", "lz4", "cramjam", "tiktoken", "requests"]
 dev = ["pytest"]
 
 [project.scripts]
-tokzip = "tokzip.cli:main"
+tokpack = "tokpack.cli:main"
 
 [tool.maturin]
-module-name = "tokzip._tokzip"
+module-name = "tokpack._tokpack"
 python-source = "python"
 manifest-path = "crates/py/Cargo.toml"
 features = ["extension-module"]

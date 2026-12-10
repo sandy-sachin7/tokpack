@@ -1,4 +1,4 @@
-# Contributing to tokzip
+# Contributing to tokpack
 
 We welcome bug reports, benchmarks on new datasets or hardware, format decoders in other languages, and pull requests for the open roadmap items.
 
@@ -7,8 +7,8 @@ We welcome bug reports, benchmarks on new datasets or hardware, format decoders 
 Prerequisites: Rust `1.80+`, Python `3.10+`, and `uv` (or `pip`).
 
 ```bash
-git clone https://github.com/sandy-sachin7/tokzip.git
-cd tokzip
+git clone https://github.com/sandy-sachin7/tokpack.git
+cd tokpack
 uv venv
 source .venv/bin/activate
 uv pip install maturin pytest numpy zstandard lz4 cramjam tiktoken requests
@@ -25,7 +25,7 @@ cargo fmt --check
 PYO3_PYTHON=.venv/bin/python cargo test --workspace
 PYO3_PYTHON=.venv/bin/python cargo clippy --workspace --all-targets -- -D warnings
 maturin develop --release
-pytest tests/python/test_tokzip.py -v
+pytest tests/python/test_tokpack.py -v
 ```
 
 If your system Python matches `.venv/bin/python`, you can omit `PYO3_PYTHON`.
@@ -40,8 +40,8 @@ If your system Python matches `.venv/bin/python`, you can omit `PYO3_PYTHON`.
 
 ## High-impact areas to pick up
 
-1. **Async remote streaming:** Implement an HTTP and S3 range-request reader using the `.tzp` footer `BlockIndex` so training jobs stream individual compressed blocks without downloading full shards.
-2. **Property-based fuzzing:** Add `cargo-fuzz` targets for `TzpReader::open`, `FreqModel::read_from`, `BigramLzModel::read_from`, and block decoders.
+1. **Async remote streaming:** Implement an HTTP and S3 range-request reader using the `.tpk` footer `BlockIndex` so training jobs stream individual compressed blocks without downloading full shards.
+2. **Property-based fuzzing:** Add `cargo-fuzz` targets for `TpkReader::open`, `FreqModel::read_from`, `BigramLzModel::read_from`, and block decoders.
 3. **Additional real-world benchmarks:** Benchmark new 128k to 256k tokenizers (Llama-3, Qwen, Gemma) and code/multilingual corpora at 1 GB+ shard scale.
 4. **Compressed-domain training research (Layer 2):** Controlled FineWeb training experiments comparing Standard BPE, SuperBPE, and Static 16-bit Equal-Info Windows on exact byte-level bits-per-byte.
 
