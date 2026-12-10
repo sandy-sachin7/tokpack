@@ -214,3 +214,95 @@ Ran the full adversarial baseline suite (`order0_shannon_bound`, `byte_shuffle +
 | `xz_whole (preset=6)` | 38.25 | 57.00% | 9.12 | 33.38s | 57.9 | No |
 
 - **Key conclusion:** Byte-plane splitting plus `zstd` degrades `uint16` compression by 8.8% and barely moves `uint32` (-0.4%), because BPE token IDs lack numeric continuity across high/low bytes. On modern 200k-vocab `uint32` shards (`1.15 GB`), `tokzip` (`bigram_lz`) cuts stored size by `35.1%` vs seekable `zstd_block_4k (l=3)`, `24.9%` vs dictionary-trained `zstd_dict_block_4k (l=19)`, and `13.2%` vs non-seekable `zstd_whole (l=19)`, while also beating non-seekable `xz` on the `129.17 MB` `o200k_base` shard.
+
+## 2026-12-10 — Extended Hostile Baselines: 18-bit Packing, Matched Dictionary, Raw UTF-8 Text, Block/Shard Scaling, Code, and Multilingual Corpora
+
+Extended `benchmarks/bench_layer1.py` with `1T Dec (M tok/s)`, `bitpack_raw` (exact `ceil(log2(vocab_size))`-bit seekable packing), `--zstd-dict-kb` (configurable zstd dictionary size), exact stored `.tzp` model-section byte reporting, and `--raw-text` / `--retokenize-encoding` baselines (`utf8_zstd_l3`, `utf8_zstd_l19`, `utf8_xz`, plus single-core `tiktoken` retokenization throughput). All codecs passed full-stream SHA-256 verification.
+
+### 1. FineWeb English `o200k_base` (`129.18 MB` raw `u32`, `32,294,297` tokens, `150.30 MB` raw UTF-8, 4K blocks, 590 KiB zstd dict)
+
+- **Command:** `.venv/bin/python benchmarks/bench_layer1.py --input /tmp/fineweb_o200k_u32.bin --dtype uint32 --vocab-size 200019 --block-tokens 4096 --zstd-dict-kb 590 --raw-text /tmp/fineweb_real_utf8.txt --retokenize-encoding o200k_base --include-hostile`
+- **Stored model/dict overhead (included in file sizes):** `tokzip_v1 = 14,084 B`, `tokzip_v2 = 961,770 B`, `zstd_dict = 604,160 B`.
+- **Encode time (MT):** `tokzip_v1 = 0.24s (540.2 MB/s)`, `tokzip_v2 = 0.84s (152.9 MB/s)`, `zstd_whole_l19 = 23.35s (5.5 MB/s)`.
+- **Rayon `read_all()`:** `tokzip_v1 = 1238.3 MB/s`, `tokzip_v2 = 1079.3 MB/s`.
+
+| Codec | Size (MB) | % Raw | B/tok | bits/tok | bits/UTF8-B | 1T Dec (MB/s) | 1T Dec (M tok/s) | MT Dec (MB/s) | Seek p50 (ms) | Seek p99 (ms) | RSS Δ (MB) | Peak RSS (MB) | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `raw_u32` | 129.18 | 100.00% | 4.000 | 32.00 | 6.876 | 17600.4 | 4400.09 | N/A | 0.0018 | 0.0034 | 129.9 | 155.2 | PASS |
+| `bitpack_raw` (18-bit) | 72.66 | 56.25% | 2.250 | 18.00 | 3.868 | 219.4 | 54.85 | N/A | 0.0756 | 0.0859 | 72.8 | 111.3 | PASS |
+| `order0_shannon_bound` | 45.58 | 35.28% | 1.411 | 11.29 | 2.426 | N/A | N/A | N/A | N/A | N/A | N/A | N/A | PASS |
+| `lz4` | 79.96 | 61.90% | 2.476 | 19.81 | 4.256 | 680.0 | 170.00 | N/A | N/A | N/A | 339.5 | 365.1 | PASS |
+| `snappy` | 79.03 | 61.18% | 2.447 | 19.58 | 4.207 | 725.3 | 181.32 | N/A | N/A | N/A | 209.2 | 236.7 | PASS |
+| `zstd_block_4k` | 59.42 | 46.00% | 1.840 | 14.72 | 3.163 | 807.7 | 201.92 | 3520.3 | 0.0436 | 0.0640 | 60.0 | 98.7 | PASS |
+| `byte_shuffle_zstd_block` | 59.21 | 45.83% | 1.833 | 14.67 | 3.151 | 479.6 | 119.89 | 1256.2 | 0.0703 | 0.1097 | 59.7 | 98.4 | PASS |
+| `zstd_block_l19` | 56.95 | 44.08% | 1.763 | 14.11 | 3.031 | 830.8 | 207.70 | 3549.3 | 0.0429 | 0.0512 | 57.5 | 96.2 | PASS |
+| `zstd_dict_block_l19` (590 KiB) | 49.87 | 38.60% | 1.544 | 12.35 | 2.654 | 712.3 | 178.07 | 3401.2 | 0.0501 | 0.0598 | 51.6 | 90.3 | PASS |
+| `brotli_block_l6` | 54.78 | 42.41% | 1.696 | 13.57 | 2.916 | 175.9 | 43.98 | 1127.2 | 0.1920 | 0.2635 | 55.7 | 95.7 | PASS |
+| `zstd_whole_l3` | 55.76 | 43.17% | 1.727 | 13.81 | 2.968 | 776.0 | 194.00 | N/A | N/A | N/A | 185.8 | 211.6 | PASS |
+| `zstd_whole_l19` | 44.50 | 34.45% | 1.378 | 11.02 | 2.368 | 563.8 | 140.95 | N/A | N/A | N/A | 174.4 | 200.2 | PASS |
+| `xz_whole` | 40.02 | 30.98% | 1.239 | 9.91 | 2.130 | 100.8 | 25.19 | N/A | N/A | N/A | 307.2 | 332.5 | PASS |
+| `tokzip_v1` | 66.79 | 51.70% | 2.068 | 16.55 | 3.555 | 1019.1 | 254.78 | 2710.4 | 0.0313 | 0.0538 | 67.6 | 106.9 | PASS |
+| `tokzip_v2` | 39.34 | 30.46% | 1.218 | 9.75 | 2.094 | 477.4 | 119.36 | 2314.4 | 0.0670 | 0.0779 | 42.6 | 81.8 | PASS |
+
+Raw UTF-8 text compression baselines (`150.30 MB` UTF-8, single-core `o200k_base` retokenization: `5.21 M tok/s`, `20.8 MB/s` raw `u32` equiv):
+
+| Codec | Size (MB) | bits/tok | bits/UTF8-B | Encode (s) | 1T Dec UTF8 (MB/s) | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `utf8_zstd_l3` | 57.95 | 14.36 | 3.085 | 0.28 | 762.3 | PASS |
+| `utf8_zstd_l19` | 44.63 | 11.06 | 2.376 | 28.50 | 579.7 | PASS |
+| `utf8_xz` | 44.04 | 10.91 | 2.344 | 88.16 | 120.0 | PASS |
+
+### 2. Block-size sweep (`4K` to `256K` tokens, `1,024 KiB` zstd dictionary) on `129.18 MB` FineWeb `o200k_base`
+
+| Block tokens | `zstd` l=3 (MB) | `zstd` l=19 (MB) | `zstd` dict 1 MB l=19 (MB) | `tokzip_v2` (MB) | `tokzip` vs `zstd` l=3 | `tokzip` vs `zstd` dict 1 MB | `tokzip` 1T (M tok/s) | `tokzip` Seek p50 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 59.42 | 56.95 | 49.47 | 39.34 | -33.8% | -20.5% | 119.27 | 0.0675 |
+| 16,384 | 57.67 | 54.20 | 48.28 | 38.98 | -32.4% | -19.3% | 128.37 | 0.1263 |
+| 65,536 | 56.59 | 51.98 | 48.01 | 39.02 | -31.1% | -18.7% | 133.82 | 0.4775 |
+| 262,144 | 55.98 | 49.66 | 47.68 | 39.04 | -30.3% | -18.1% | 130.53 | 1.9104 |
+
+### 3. Shard-size scaling (`1M` to `32.3M` tokens) on FineWeb `o200k_base` (4K blocks)
+
+| Tokens | Raw `u32` (MB) | `tokzip_v2` (MB) | bits/tok | Model (KiB) | Model % | `zstd_4k` l=3 (MB) | vs `zstd_4k` l=3 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000,000 | 4.00 | 1.50 | 11.96 | 254.3 | 17.42% | 1.83 | -18.2% |
+| 5,000,000 | 20.00 | 6.69 | 10.71 | 830.9 | 12.71% | 9.18 | -27.1% |
+| 10,000,000 | 40.00 | 12.71 | 10.17 | 876.7 | 7.06% | 18.38 | -30.9% |
+| 32,294,297 | 129.18 | 39.34 | 9.75 | 939.2 | 2.44% | 59.42 | -33.8% |
+
+### 4. Python and C/C++ code corpus (`51.36 MB` raw `u32`, `12,839,080` tokens, `50.02 MB` UTF-8, `5,268` files, 4K blocks)
+
+- **Stored model/dict overhead:** `tokzip_v1 = 17,164 B`, `tokzip_v2 = 856,812 B`, `zstd_dict = 604,160 B`.
+- **Encode time (MT):** `tokzip_v1 = 0.09s (552.4 MB/s)`, `tokzip_v2 = 0.22s (234.2 MB/s)`, `zstd_whole_l19 = 12.28s (4.2 MB/s)`.
+- **Raw UTF-8 text baselines:** `utf8_zstd_l3 = 10.59 MB`, `utf8_zstd_l19 = 7.83 MB`, `utf8_xz = 7.66 MB`. Single-core `o200k_base` retokenization: `5.17 M tok/s` (`20.7 MB/s` raw `u32` equiv).
+
+| Codec | Size (MB) | % Raw | bits/tok | bits/UTF8-B | 1T Dec (MB/s) | 1T Dec (M tok/s) | Seek p50 (ms) | Peak RSS (MB) | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `raw_u32` | 51.36 | 100.00% | 32.00 | 8.214 | 18983.1 | 4745.77 | 0.0017 | 76.9 | PASS |
+| `bitpack_raw` (18-bit) | 28.89 | 56.25% | 18.00 | 4.620 | 217.3 | 54.32 | 0.0742 | 67.3 | PASS |
+| `byte_shuffle_zstd_block` | 15.47 | 30.12% | 9.64 | 2.474 | 491.0 | 122.76 | 0.0725 | 54.5 | PASS |
+| `zstd_block_4k` (l=3) | 13.35 | 25.99% | 8.32 | 2.135 | 1078.3 | 269.57 | 0.0355 | 52.2 | PASS |
+| `zstd_block_l19` | 12.21 | 23.78% | 7.61 | 1.954 | 1107.2 | 276.80 | 0.0345 | 51.3 | PASS |
+| `brotli_block_l6` | 11.96 | 23.28% | 7.45 | 1.913 | 288.7 | 72.16 | 0.1251 | 52.6 | PASS |
+| `zstd_dict_block_l19` (590 KiB) | 10.35 | 20.16% | 6.45 | 1.656 | 1091.7 | 272.92 | 0.0353 | 50.6 | PASS |
+| `tokzip_v2` (4K) | 9.22 | 17.95% | 5.74 | 1.474 | 733.6 | 183.40 | 0.0457 | 51.8 | PASS |
+| `zstd_whole_l19` | 8.39 | 16.34% | 5.23 | 1.342 | 872.4 | 218.09 | N/A | 86.8 | PASS |
+| `xz_whole` | 7.47 | 14.54% | 4.65 | 1.194 | 182.1 | 45.52 | N/A | 144.6 | PASS |
+
+### 5. Multilingual Wikipedia (`28.97 MB` raw `u32`, `7,241,304` tokens, `30.13 MB` UTF-8 across es/de/fr/ja/hi/zh, shuffled paragraphs, 4K blocks)
+
+- **Stored model/dict overhead:** `tokzip_v1 = 19,708 B`, `tokzip_v2 = 979,790 B`, `zstd_dict = 604,160 B`.
+- **Encode time (MT):** `tokzip_v1 = 0.04s (677.0 MB/s)`, `tokzip_v2 = 0.16s (179.0 MB/s)`, `zstd_whole_l19 = 13.63s (2.1 MB/s)`.
+- **Raw UTF-8 text baselines:** `utf8_zstd_l3 = 13.81 MB`, `utf8_zstd_l19 = 9.34 MB`, `utf8_xz = 9.10 MB`. Single-core `o200k_base` retokenization: `3.65 M tok/s` (`14.6 MB/s` raw `u32` equiv).
+
+| Codec | Size (MB) | % Raw | bits/tok | bits/UTF8-B | 1T Dec (MB/s) | 1T Dec (M tok/s) | Seek p50 (ms) | Peak RSS (MB) | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `raw_u32` | 28.97 | 100.00% | 32.00 | 7.691 | 19282.5 | 4820.62 | 0.0016 | 54.9 | PASS |
+| `bitpack_raw` (18-bit) | 16.29 | 56.25% | 18.00 | 4.326 | 214.4 | 53.59 | 0.0736 | 54.5 | PASS |
+| `zstd_block_4k` (l=3) | 14.90 | 51.44% | 16.46 | 3.956 | 817.3 | 204.33 | 0.0433 | 54.0 | PASS |
+| `zstd_block_l19` | 14.67 | 50.63% | 16.20 | 3.894 | 753.7 | 188.44 | 0.0465 | 53.6 | PASS |
+| `brotli_block_l6` | 14.03 | 48.42% | 15.49 | 3.724 | 150.3 | 37.58 | 0.2233 | 54.6 | PASS |
+| `zstd_dict_block_l19` (590 KiB) | 11.87 | 40.98% | 13.11 | 3.152 | 701.5 | 175.37 | 0.0513 | 52.2 | PASS |
+| `zstd_whole_l19` | 9.79 | 33.80% | 10.82 | 2.600 | 888.8 | 222.19 | N/A | 65.5 | PASS |
+| `tokzip_v2` (4K) | 9.45 | 32.61% | 10.44 | 2.508 | 409.8 | 102.46 | 0.0781 | 52.2 | PASS |
+| `xz_whole` | 8.71 | 30.07% | 9.62 | 2.313 | 107.3 | 26.83 | N/A | 100.5 | PASS |

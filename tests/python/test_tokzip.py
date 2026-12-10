@@ -518,6 +518,7 @@ def test_benchmark_harness_include_hostile_smoke(tmp_path: Path) -> None:
     report = json.loads(json_out.read_text(encoding="utf-8"))
     codecs = report["codecs"]
     hostile_codecs = [
+        "bitpack_raw",
         "order0_shannon_bound",
         "byte_shuffle_zstd_block",
         "zstd_block_l19",
@@ -530,8 +531,16 @@ def test_benchmark_harness_include_hostile_smoke(tmp_path: Path) -> None:
         assert codecs[name]["sha256_ok"] is True, f"{name} failed SHA-256"
         assert codecs[name]["compressed_bytes"] > 0
 
+    assert codecs["bitpack_raw"]["decode_1t_mb_s"] > 0
+    assert codecs["bitpack_raw"]["decode_1t_mtok_s"] > 0
+    assert codecs["bitpack_raw"]["seek_p50_ms"] is not None
+    assert codecs["tokzip_v2"]["decode_1t_mtok_s"] > 0
+    assert report["metadata"]["tzp_model_bytes"]["tokzip_v2"] > 0
+    assert report["metadata"]["zstd_dict_bytes"] > 0
+
     shannon = codecs["order0_shannon_bound"]
     assert shannon["decode_1t_mb_s"] is None
+    assert shannon["decode_1t_mtok_s"] is None
     assert shannon["decode_mt_mb_s"] is None
     assert shannon["seek_p50_ms"] is None
     assert shannon["seek_p99_ms"] is None
@@ -539,6 +548,43 @@ def test_benchmark_harness_include_hostile_smoke(tmp_path: Path) -> None:
     assert shannon["peak_rss_mb"] is None
     assert shannon["rss_delta_mb"] is None
     assert "| `order0_shannon_bound` |" in proc.stdout
+    assert "| `bitpack_raw` |" in proc.stdout
+
+    # Also test uint32 (18-bit bitpack), --zstd-dict-kb, and --raw-text
+    raw_text_file = tmp_path / "sample.txt"
+    raw_text_file.write_text("The quick brown fox jumps over the lazy dog.\n" * 4000, encoding="utf-8")
+    json_u32 = tmp_path / "bench_u32_text.json"
+    proc_u32 = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--synthetic-mb",
+            "1",
+            "--dtype",
+            "uint32",
+            "--vocab-size",
+            "200019",
+            "--zstd-dict-kb",
+            "256",
+            "--raw-text",
+            str(raw_text_file),
+            "--seek-iters",
+            "10",
+            "--include-hostile",
+            "--json-out",
+            str(json_u32),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_u32.returncode == 0, proc_u32.stderr
+    rep_u32 = json.loads(json_u32.read_text(encoding="utf-8"))
+    assert rep_u32["metadata"]["bitpack_bits"] == 18
+    assert rep_u32["codecs"]["bitpack_raw"]["sha256_ok"] is True
+    assert 55.0 < rep_u32["codecs"]["bitpack_raw"]["pct_of_raw"] < 57.5
+    assert "raw_text_baselines" in rep_u32
+    assert rep_u32["raw_text_baselines"]["codecs"]["utf8_zstd_l19"]["sha256_ok"] is True
 
     for seekable_hostile in (
         "byte_shuffle_zstd_block",

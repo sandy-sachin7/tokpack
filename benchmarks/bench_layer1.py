@@ -41,6 +41,7 @@ CODEC_ORDER_TEMPLATE = (
 
 HOSTILE_CODEC_ORDER_TEMPLATE = (
     "{raw_name}",
+    "bitpack_raw",
     "order0_shannon_bound",
     "lz4",
     "snappy",
@@ -65,6 +66,7 @@ class CodecMetrics:
     bits_per_token: float
     bits_per_utf8_byte: float | None
     decode_1t_mb_s: float | None
+    decode_1t_mtok_s: float | None
     decode_mt_mb_s: float | None
     decode_read_all_mb_s: float | None
     seek_p50_ms: float | None
@@ -328,6 +330,260 @@ def _load_block_index(
         raise ValueError("corrupt block file: truncated index")
     end_offsets = np.frombuffer(mm[index_start : file_size - 8], dtype="<u8")
     return end_offsets, num_blocks, frames_start, dict_bytes
+
+
+def _bit_width_for_vocab(vocab_size: int) -> int:
+    return max(1, (vocab_size - 1).bit_length())
+
+
+def _pack_u64_groups(arr_u64: np.ndarray, bit_width: int) -> np.ndarray:
+    import numpy as np
+
+    g = arr_u64.shape[0]
+    out = np.zeros((g, bit_width), dtype=np.uint8)
+    for lane in range(8):
+        bit_pos = lane * bit_width
+        byte_idx = bit_pos // 8
+        bit_off = bit_pos % 8
+        shifted = arr_u64[:, lane] << bit_off
+        n_bytes = (bit_width + bit_off + 7) // 8
+        for j in range(n_bytes):
+            out[:, byte_idx + j] |= ((shifted >> (8 * j)) & 0xFF).astype(np.uint8)
+    return out
+
+
+def _unpack_groups(
+    packed: np.ndarray, bit_width: int, np_dtype: np.dtype
+) -> np.ndarray:
+    import numpy as np
+
+    g = packed.shape[0]
+    out = np.empty((g, 8), dtype=np_dtype)
+    mask = np.uint64((1 << bit_width) - 1)
+    for lane in range(8):
+        bit_pos = lane * bit_width
+        byte_idx = bit_pos // 8
+        bit_off = bit_pos % 8
+        n_bytes = (bit_width + bit_off + 7) // 8
+        acc = packed[:, byte_idx].astype(np.uint64)
+        for j in range(1, n_bytes):
+            acc |= packed[:, byte_idx + j].astype(np.uint64) << (8 * j)
+        out[:, lane] = ((acc >> bit_off) & mask).astype(np_dtype)
+    return out.reshape(-1)
+
+
+BITPACK_HEADER_BYTES = 16
+
+
+def _encode_bitpack(
+    raw_mv: memoryview,
+    dst_path: Path,
+    np_dtype: np.dtype,
+    elem_bytes: int,
+    bit_width: int,
+) -> int:
+    import numpy as np
+
+    total_tokens = len(raw_mv) // elem_bytes
+    chunk_tokens = 65536
+    with dst_path.open("wb") as f:
+        f.write(struct.pack("<QBB6x", total_tokens, bit_width, elem_bytes))
+        for start in range(0, total_tokens, chunk_tokens):
+            end = min(total_tokens, start + chunk_tokens)
+            arr = np.frombuffer(
+                raw_mv[start * elem_bytes : end * elem_bytes], dtype=np_dtype
+            )
+            rem = len(arr) % 8
+            if rem != 0:
+                padded = np.zeros(len(arr) + (8 - rem), dtype=np.uint64)
+                padded[: len(arr)] = arr
+                groups = padded.reshape(-1, 8)
+            else:
+                groups = arr.astype(np.uint64, copy=False).reshape(-1, 8)
+            f.write(_pack_u64_groups(groups, bit_width).tobytes())
+    return dst_path.stat().st_size
+
+
+def _read_bitpack_header(mm: mmap.mmap) -> tuple[int, int, int]:
+    if len(mm) < BITPACK_HEADER_BYTES:
+        raise ValueError("corrupt bitpack file: missing header")
+    total_tokens, bit_width, elem_bytes = struct.unpack(
+        "<QBB6x", mm[:BITPACK_HEADER_BYTES]
+    )
+    return int(total_tokens), int(bit_width), int(elem_bytes)
+
+
+def _decode_bitpack_1t(mm: mmap.mmap, np_dtype: np.dtype, block_tokens: int) -> int:
+    import numpy as np
+
+    total_tokens, bit_width, elem_bytes = _read_bitpack_header(mm)
+    chunk_groups = max(1, (block_tokens + 7) // 8)
+    total_groups = (total_tokens + 7) // 8
+    total_out = 0
+    for g0 in range(0, total_groups, chunk_groups):
+        g1 = min(total_groups, g0 + chunk_groups)
+        b0 = BITPACK_HEADER_BYTES + g0 * bit_width
+        b1 = BITPACK_HEADER_BYTES + g1 * bit_width
+        packed = np.frombuffer(mm[b0:b1], dtype=np.uint8).reshape(g1 - g0, bit_width)
+        decoded = _unpack_groups(packed, bit_width, np_dtype)
+        valid = min(len(decoded), total_tokens - g0 * 8)
+        total_out += valid * elem_bytes
+    return total_out
+
+
+def _verify_bitpack(mm: mmap.mmap, np_dtype: np.dtype, expected_sha256: str) -> bool:
+    import numpy as np
+
+    total_tokens, bit_width, _ = _read_bitpack_header(mm)
+    total_groups = (total_tokens + 7) // 8
+    chunk_groups = 8192
+    h = hashlib.sha256()
+    for g0 in range(0, total_groups, chunk_groups):
+        g1 = min(total_groups, g0 + chunk_groups)
+        b0 = BITPACK_HEADER_BYTES + g0 * bit_width
+        b1 = BITPACK_HEADER_BYTES + g1 * bit_width
+        packed = np.frombuffer(mm[b0:b1], dtype=np.uint8).reshape(g1 - g0, bit_width)
+        decoded = _unpack_groups(packed, bit_width, np_dtype)
+        valid = min(len(decoded), total_tokens - g0 * 8)
+        h.update(decoded[:valid].tobytes())
+    return h.hexdigest() == expected_sha256
+
+
+def _seek_bitpack(
+    mm: mmap.mmap,
+    np_dtype: np.dtype,
+    bit_width: int,
+    start: int,
+    length: int,
+) -> np.ndarray:
+    import numpy as np
+
+    if length == 0:
+        return np.empty(0, dtype=np_dtype)
+    g0 = start // 8
+    g1 = (start + length + 7) // 8
+    b0 = BITPACK_HEADER_BYTES + g0 * bit_width
+    b1 = BITPACK_HEADER_BYTES + g1 * bit_width
+    packed = np.frombuffer(mm[b0:b1], dtype=np.uint8).reshape(g1 - g0, bit_width)
+    decoded = _unpack_groups(packed, bit_width, np_dtype)
+    off = start - g0 * 8
+    return decoded[off : off + length]
+
+
+def _read_tzp_model_bytes(path: Path) -> int:
+    size = path.stat().st_size
+    if size < 65 + 16:
+        return 0
+    with path.open("rb") as f:
+        f.seek(size - 16)
+        tail = f.read(16)
+    payload_len, footer_offset = struct.unpack("<QQ", tail)
+    return max(0, int(footer_offset) - int(payload_len) - 65)
+
+
+def _benchmark_raw_text_baselines(
+    raw_text_path: Path,
+    work_dir: Path,
+    total_tokens: int,
+    elem_bytes: int,
+    *,
+    include_xz: bool,
+    retokenize_encoding: str | None,
+) -> dict[str, Any]:
+    import zstandard as zstd
+
+    raw_text_bytes = raw_text_path.stat().st_size
+    raw_text_sha256 = _sha256_file(raw_text_path)
+    out: dict[str, Any] = {
+        "raw_text_bytes": raw_text_bytes,
+        "codecs": {},
+    }
+
+    with raw_text_path.open("rb") as tf, mmap.mmap(
+        tf.fileno(), 0, access=mmap.ACCESS_READ
+    ) as tmm:
+        tmv = memoryview(tmm)
+        try:
+            specs: list[tuple[str, Path, Callable[[memoryview], bytes], Callable[[memoryview], bytes]]] = [
+                (
+                    "utf8_zstd_l3",
+                    work_dir / "text.zst3",
+                    lambda mv: zstd.ZstdCompressor(level=3, threads=-1).compress(mv),
+                    zstd.ZstdDecompressor().decompress,
+                ),
+                (
+                    "utf8_zstd_l19",
+                    work_dir / "text.zst19",
+                    lambda mv: zstd.ZstdCompressor(level=19, threads=-1).compress(mv),
+                    zstd.ZstdDecompressor().decompress,
+                ),
+            ]
+            if include_xz:
+                specs.append(
+                    (
+                        "utf8_xz",
+                        work_dir / "text.xz",
+                        lambda mv: lzma.compress(mv, preset=6),
+                        lzma.decompress,
+                    )
+                )
+
+            for name, cpath, enc_fn, dec_fn in specs:
+                t0 = time.perf_counter()
+                cpath.write_bytes(enc_fn(tmv))
+                enc_s = time.perf_counter() - t0
+                cbytes = cpath.stat().st_size
+                with cpath.open("rb") as cf, mmap.mmap(
+                    cf.fileno(), 0, access=mmap.ACCESS_READ
+                ) as cmm:
+                    cmv = memoryview(cmm)
+                    try:
+                        sha_ok = hashlib.sha256(dec_fn(cmv)).hexdigest() == raw_text_sha256
+                        dec_utf8_mb_s = _measure_throughput(
+                            lambda fn=dec_fn, buf=cmv: len(fn(buf)), raw_text_bytes
+                        )
+                    finally:
+                        cmv.release()
+                out["codecs"][name] = {
+                    "compressed_bytes": cbytes,
+                    "bits_per_token": round((cbytes * 8.0) / total_tokens, 3)
+                    if total_tokens > 0
+                    else 0.0,
+                    "bits_per_utf8_byte": round((cbytes * 8.0) / raw_text_bytes, 3)
+                    if raw_text_bytes > 0
+                    else 0.0,
+                    "encode_s": round(enc_s, 3),
+                    "decode_1t_utf8_mb_s": round(dec_utf8_mb_s, 1),
+                    "sha256_ok": sha_ok,
+                }
+        finally:
+            tmv.release()
+
+    if retokenize_encoding:
+        import tiktoken
+
+        enc = tiktoken.get_encoding(retokenize_encoding)
+        # Measure single-core retokenization on a bounded prefix (up to 16 MB UTF-8)
+        sample_bytes = min(raw_text_bytes, 16 * 1024 * 1024)
+        with raw_text_path.open("rb") as tf:
+            sample_text = tf.read(sample_bytes).decode("utf-8", errors="ignore")
+        chunks = [sample_text[i : i + 65536] for i in range(0, len(sample_text), 65536)]
+        # Warm up
+        _ = [enc.encode_ordinary(c) for c in chunks[:4]]
+        t0 = time.perf_counter()
+        n_toks = sum(len(enc.encode_ordinary(c)) for c in chunks)
+        dt = time.perf_counter() - t0
+        mtok_s = (n_toks / 1e6) / dt if dt > 0 else 0.0
+        out["retokenize_1t"] = {
+            "encoding": retokenize_encoding,
+            "sample_utf8_bytes": len(sample_text.encode("utf-8")),
+            "sample_tokens": n_toks,
+            "elapsed_s": round(dt, 3),
+            "mtok_s": round(mtok_s, 2),
+            "raw_token_mb_s": round(mtok_s * elem_bytes, 1),
+        }
+
+    return out
 
 
 def _shuffle_block(block_mv: memoryview, elem_bytes: int) -> bytes:
@@ -789,6 +1045,11 @@ def _run_rss_worker(
         cleared, pre_mem = _begin_measure()
         with artifact_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             _decode_raw_1t(mm, raw_bytes, block_bytes)
+    elif codec == "bitpack_raw":
+        np_dtype, _, _ = _dtype_info(dtype_name)
+        cleared, pre_mem = _begin_measure()
+        with artifact_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            _decode_bitpack_1t(mm, np_dtype, block_tokens)
     elif codec == "lz4":
         import lz4.frame
 
@@ -965,6 +1226,7 @@ def _build_metrics(
     dtype_name: str,
     block_tokens: int,
 ) -> CodecMetrics:
+    elem_bytes = 2 if dtype_name == "uint16" else 4
     compressed_bytes = artifact_path.stat().st_size
     pct_of_raw = (compressed_bytes / raw_bytes * 100.0) if raw_bytes > 0 else 0.0
     bytes_per_token = (compressed_bytes / total_tokens) if total_tokens > 0 else 0.0
@@ -984,6 +1246,7 @@ def _build_metrics(
         if bits_per_utf8_byte is not None
         else None,
         decode_1t_mb_s=round(decode_1t_mb_s, 1),
+        decode_1t_mtok_s=round(decode_1t_mb_s / elem_bytes, 2),
         decode_mt_mb_s=round(decode_mt_mb_s, 1) if decode_mt_mb_s is not None else None,
         decode_read_all_mb_s=round(decode_read_all_mb_s, 1)
         if decode_read_all_mb_s is not None
@@ -1012,6 +1275,7 @@ def _format_markdown_table(
     headers.extend(
         [
             "1T Dec (MB/s)",
+            "1T Dec (M tok/s)",
             "MT Dec (MB/s)",
             "Seek p50 (ms)",
             "Seek p99 (ms)",
@@ -1041,6 +1305,7 @@ def _format_markdown_table(
         row.extend(
             [
                 f"{m.decode_1t_mb_s:.1f}" if m.decode_1t_mb_s is not None else "N/A",
+                f"{m.decode_1t_mtok_s:.2f}" if m.decode_1t_mtok_s is not None else "N/A",
                 f"{m.decode_mt_mb_s:.1f}" if m.decode_mt_mb_s is not None else "N/A",
                 f"{m.seek_p50_ms:.4f}" if m.seek_p50_ms is not None else "N/A",
                 f"{m.seek_p99_ms:.4f}" if m.seek_p99_ms is not None else "N/A",
@@ -1192,6 +1457,14 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         work_dir.mkdir(parents=True, exist_ok=True)
 
         raw_utf8_bytes = args.raw_utf8_bytes
+        if args.raw_text is not None:
+            raw_text_path = Path(args.raw_text).resolve()
+            if not raw_text_path.exists():
+                raise FileNotFoundError(f"raw text file not found: {raw_text_path}")
+            if raw_utf8_bytes is None:
+                raw_utf8_bytes = raw_text_path.stat().st_size
+        else:
+            raw_text_path = None
         if args.input is not None:
             raw_path = Path(args.input).resolve()
             if not raw_path.exists():
@@ -1232,6 +1505,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         block_bytes = args.block_tokens * elem_bytes
 
         # Artifact paths
+        bitpack_path = work_dir / "shard.bitpack"
         lz4_path = work_dir / "shard.lz4"
         snappy_path = work_dir / "shard.snappy"
         zstd4k_path = work_dir / "shard.zstd4k"
@@ -1247,6 +1521,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             ("tokzip_v2", "bigram_lz", work_dir / "shard_v2.tzp"),
         )
         encode_times_s: dict[str, float] = {}
+        zstd_dict_bytes_len: int | None = None
+        bit_width = _bit_width_for_vocab(args.vocab_size)
 
         # Encode all compressed baselines from raw mmap
         with raw_path.open("rb") as rf, mmap.mmap(
@@ -1274,6 +1550,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
                 if args.include_hostile:
                     t0 = time.perf_counter()
+                    _encode_bitpack(raw_mv, bitpack_path, np_dtype, elem_bytes, bit_width)
+                    encode_times_s["bitpack_raw"] = time.perf_counter() - t0
+
+                    t0 = time.perf_counter()
                     _encode_block_framed(
                         raw_mv,
                         shuffle_zstd_path,
@@ -1296,8 +1576,12 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
                     t0 = time.perf_counter()
                     dict_bytes = _train_zstd_block_dict(
-                        raw_mv, args.block_tokens, elem_bytes
+                        raw_mv,
+                        args.block_tokens,
+                        elem_bytes,
+                        target_dict_bytes=args.zstd_dict_kb * 1024,
                     )
+                    zstd_dict_bytes_len = len(dict_bytes)
                     dict_obj = (
                         zstd.ZstdCompressionDict(dict_bytes) if dict_bytes else None
                     )
@@ -1453,6 +1737,39 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 )
 
             if args.include_hostile:
+                with bitpack_path.open("rb") as bpf, mmap.mmap(
+                    bpf.fileno(), 0, access=mmap.ACCESS_READ
+                ) as bpmm:
+                    bp_sha_ok = _verify_bitpack(bpmm, np_dtype, raw_sha256)
+                    bp_dec_1t = _measure_throughput(
+                        lambda: _decode_bitpack_1t(bpmm, np_dtype, args.block_tokens),
+                        raw_bytes,
+                    )
+                    bp_seek_p50, bp_seek_p99 = _measure_seeks(
+                        lambda s, w: _seek_bitpack(bpmm, np_dtype, bit_width, s, w),
+                        raw_mm,
+                        elem_bytes,
+                        np_dtype,
+                        total_tokens,
+                        seek_window,
+                        args.seed,
+                        args.seek_iters,
+                    )
+                results["bitpack_raw"] = _build_metrics(
+                    codec="bitpack_raw",
+                    artifact_path=bitpack_path,
+                    raw_bytes=raw_bytes,
+                    total_tokens=total_tokens,
+                    raw_utf8_bytes=raw_utf8_bytes,
+                    decode_1t_mb_s=bp_dec_1t,
+                    decode_mt_mb_s=None,
+                    seek_p50_ms=bp_seek_p50,
+                    seek_p99_ms=bp_seek_p99,
+                    sha256_ok=bp_sha_ok,
+                    dtype_name=args.dtype,
+                    block_tokens=args.block_tokens,
+                )
+
                 h0_bits = _compute_order0_shannon_bound(
                     raw_mm, np_dtype, elem_bytes, total_tokens
                 )
@@ -1473,6 +1790,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     if raw_utf8_bytes
                     else None,
                     decode_1t_mb_s=None,
+                    decode_1t_mtok_s=None,
                     decode_mt_mb_s=None,
                     decode_read_all_mb_s=None,
                     seek_p50_ms=None,
@@ -1527,6 +1845,22 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     block_tokens=args.block_tokens,
                 )
 
+        tzp_model_bytes = {
+            tz_name: _read_tzp_model_bytes(tz_path) for tz_name, _, tz_path in tzp_specs
+        }
+        raw_text_baselines = (
+            _benchmark_raw_text_baselines(
+                raw_text_path,
+                work_dir,
+                total_tokens,
+                elem_bytes,
+                include_xz=args.include_hostile,
+                retokenize_encoding=args.retokenize_encoding,
+            )
+            if raw_text_path is not None
+            else None
+        )
+
     ordered_results = {name: results[name] for name in codec_names}
     encode_mb_s = {
         name: round((raw_bytes / 1e6) / dt, 1) if dt > 0 else 0.0
@@ -1537,6 +1871,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "source": source_desc,
             "dtype": args.dtype,
             "vocab_size": args.vocab_size,
+            "bitpack_bits": bit_width,
             "block_tokens": args.block_tokens,
             "total_tokens": total_tokens,
             "raw_bytes": raw_bytes,
@@ -1545,11 +1880,16 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "seed": args.seed,
             "seek_iters": args.seek_iters,
             "cpu_count": cpu_count,
+            "zstd_dict_kb": args.zstd_dict_kb,
+            "zstd_dict_bytes": zstd_dict_bytes_len,
+            "tzp_model_bytes": tzp_model_bytes,
             "encode_times_s": {k: round(v, 3) for k, v in encode_times_s.items()},
             "encode_mb_s": encode_mb_s,
         },
         "codecs": {name: asdict(metrics) for name, metrics in ordered_results.items()},
     }
+    if raw_text_baselines is not None:
+        report["raw_text_baselines"] = raw_text_baselines
 
     table = _format_markdown_table(
         ordered_results, has_utf8=(raw_utf8_bytes is not None)
@@ -1577,6 +1917,27 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     ]
     if encode_parts:
         print(f"Note: Encode time (MT): {', '.join(encode_parts)}.")
+    model_parts = [f"{k}={v:,} B" for k, v in tzp_model_bytes.items()]
+    if zstd_dict_bytes_len is not None:
+        model_parts.append(f"zstd_dict={zstd_dict_bytes_len:,} B")
+    print(f"Note: Stored model/dict overhead: {', '.join(model_parts)}.")
+    if raw_text_baselines is not None:
+        print("\nRaw UTF-8 text compression baselines:")
+        print("| Codec | Size (MB) | bits/tok | bits/UTF8-B | Encode (s) | 1T Dec UTF8 (MB/s) | SHA-256 |")
+        print("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
+        for cname, cm in raw_text_baselines["codecs"].items():
+            print(
+                f"| `{cname}` | {cm['compressed_bytes'] / 1e6:.2f} | "
+                f"{cm['bits_per_token']:.2f} | {cm['bits_per_utf8_byte']:.3f} | "
+                f"{cm['encode_s']:.2f} | {cm['decode_1t_utf8_mb_s']:.1f} | "
+                f"{'PASS' if cm['sha256_ok'] else 'FAIL'} |"
+            )
+        if "retokenize_1t" in raw_text_baselines:
+            rt = raw_text_baselines["retokenize_1t"]
+            print(
+                f"Note: Single-core retokenize ({rt['encoding']}): "
+                f"{rt['mtok_s']:.2f} M tok/s ({rt['raw_token_mb_s']:.1f} MB/s raw token equiv)."
+            )
 
     if args.json_out is not None:
         out_path = Path(args.json_out)
@@ -1639,6 +2000,24 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional original UTF-8 text byte count for bits/UTF-8-byte metric",
     )
     parser.add_argument(
+        "--raw-text",
+        type=Path,
+        default=None,
+        help="Optional raw UTF-8 text file to benchmark compressed-text baselines",
+    )
+    parser.add_argument(
+        "--retokenize-encoding",
+        type=str,
+        default=None,
+        help="Optional tiktoken encoding name (e.g. o200k_base) to time retokenization of --raw-text",
+    )
+    parser.add_argument(
+        "--zstd-dict-kb",
+        type=int,
+        default=112,
+        help="Target zstd dictionary size in KiB for zstd_dict_block_l19 (default: 112)",
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         default=None,
@@ -1676,6 +2055,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--vocab-size must be > 0")
     if args.raw_utf8_bytes is not None and args.raw_utf8_bytes <= 0:
         parser.error("--raw-utf8-bytes must be > 0")
+    if args.zstd_dict_kb <= 0:
+        parser.error("--zstd-dict-kb must be > 0")
     if args.synthetic_mb is not None and args.synthetic_mb <= 0:
         parser.error("--synthetic-mb must be > 0")
     if args.download_fineweb_mb is not None and args.download_fineweb_mb <= 0:
