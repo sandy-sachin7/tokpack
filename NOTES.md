@@ -321,3 +321,31 @@ Raw UTF-8 text compression baselines (`150.30 MB` UTF-8, single-core `o200k_base
 - **End-to-end PyTorch `DataLoader` throughput (`129.18 MB` FineWeb `o200k_base`, `32,276,480` tokens yielded, 4K blocks, `seq_len=2048`, `batch_size=16`, `num_workers=4`):**
   - `shuffle=False`: `0.564s` (`57.19 M tok/s`, `228.8 MB/s` raw `u32` equiv)
   - `shuffle=True`: `0.605s` (`53.32 M tok/s`, `213.3 MB/s` raw `u32` equiv)
+
+## 2026-12-10 — Seekable UTF-8 Chunk Sweep, Reproducible `bench_dataloader.py`, and Pre-v0.1.0 Hardening
+
+- **Seekable UTF-8 chunk-size sweep (`16 KiB` to `256 KiB`, `590 KiB` zstd dictionary, SHA-256 verified) vs matched `tokpack` block sizes:**
+  - Python and C/C++ code (`50.02 MB` UTF-8, `12,839,080` tokens):
+    - `16 KiB` UTF-8: `l3 = 13.29 MB`, `l19 = 12.11 MB`, `dict590_l19 = 9.53 MB` vs `tokpack` 4K `9.22 MB` (`-3.3%`, or `-3.7%` vs 15,955 B chunks `9.58 MB`)
+    - `64 KiB` UTF-8: `l3 = 12.11 MB`, `l19 = 10.63 MB`, `dict590_l19 = 8.94 MB` vs `tokpack` 16K `8.83 MB` (`-1.2%`; `tokpack` 4K `9.22 MB` is `+3.1%` larger)
+    - `256 KiB` UTF-8: `l3 = 11.39 MB`, `l19 = 9.69 MB`, `dict590_l19 = 8.77 MB` vs `tokpack` 64K `8.70 MB` (`-0.8%`; `tokpack` 4K `9.22 MB` is `+5.1%` larger)
+  - FineWeb English (`150.30 MB` UTF-8, `32,294,297` tokens):
+    - `18.6 KiB` (19,062 B) UTF-8: `l3 = 67.28 MB`, `l19 = 63.58 MB`, `dict590_l19 = 49.80 MB` vs `tokpack` 4K `39.34 MB` (`-21.0%`)
+    - `64 KiB` UTF-8: `l3 = 63.58 MB`, `l19 = 58.84 MB`, `dict590_l19 = 49.11 MB` vs `tokpack` 16K `38.98 MB` (`-20.6%`; `tokpack` 4K `-19.9%`)
+    - `256 KiB` UTF-8: `l3 = 61.94 MB`, `l19 = 54.23 MB`, `dict590_l19 = 48.65 MB` vs `tokpack` 64K `39.02 MB` (`-19.8%`; `tokpack` 4K `-19.1%`)
+- **Standalone reproducible DataLoader and nanoGPT `get_batch` benchmark (`benchmarks/bench_dataloader.py`):**
+  - Command: `.venv/bin/python benchmarks/bench_dataloader.py --input /tmp/fineweb_o200k_u32.bin --dtype uint32 --vocab-size 200019 --block-tokens 4096 --seq-len 2048 --batch-size 16 --num-workers 4 --repeats 3 --nanogpt-batches 200 --nanogpt-block-size 1024`
+  - PyTorch `DataLoader` (`32,292,864` tokens/epoch, 1 warm-up + 3 timed epochs, bit-exact verified):
+    - `shuffle=False`: `raw_memmap` (`129.18 MB`) `67.24 M tok/s` (`0.480s`), `zstd_block_4k` (`59.42 MB`) `61.80 M tok/s` (`0.523s`), `tokpack` (`39.34 MB`) `50.75 M tok/s` (`0.636s`).
+    - `shuffle=True`: `raw_memmap` `66.13 M tok/s` (`0.488s`), `zstd_block_4k` `62.96 M tok/s` (`0.513s`), `tokpack` `52.13 M tok/s` (`0.619s`).
+  - nanoGPT `get_batch` (`200 x 3` timed batches + 20 warm-up, `16 x 1024 = 16,384` tokens/step, bit-exact `(x, y)` verified):
+    - `raw_memmap (kept-open)`: `0.294 ms` med (`0.525 ms` p95, `53.24 M tok/s`)
+    - `raw_memmap (open-per-batch)`: `0.509 ms` med (`0.801 ms` p95, `30.15 M tok/s`)
+    - `tokpack.open_memmap (kept-open)`: `1.890 ms` med (`2.257 ms` p95, `8.57 M tok/s`)
+    - `tokpack.open_memmap (open-per-batch, cache=True)`: `1.938 ms` med (`2.309 ms` p95, `8.34 M tok/s`)
+    - `tokpack.open_memmap (open-per-batch, cache=False)`: `4.985 ms` med (`5.934 ms` p95, `3.24 M tok/s`)
+- **Pre-`v0.1.0` hardening:**
+  - Replaced in-memory `np.concatenate` in `encode_hf_dataset` with bounded-RAM disk spooling and added `encode_hf_shards` for bounded-RAM streaming of multi-hundred-GB `IterableDataset` corpora.
+  - Added PID-, lock-, and stat-safe LRU shard caching to `open_memmap` to eliminate the `+3.1 ms/batch` model re-parse penalty in nanoGPT-style `get_batch` loops.
+  - Added `TpkReader::open_bytes`, fallible `try_reserve` untrusted-input bounds checks across header/model/index/block decoders, `fuzz/fuzz_targets/fuzz_tpk_reader.rs`, and 2,000-case deterministic mutation tests in `tokpack-core`.
+  - Pinned Linux manylinux interpreters (`python3.10` to `python3.13`) and added wheel-tag verification in `.github/workflows/release.yml`.

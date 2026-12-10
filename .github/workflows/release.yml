@@ -28,9 +28,19 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --find-interpreter
+          args: --release --out dist -i python3.10 python3.11 python3.12 python3.13
           sccache: "true"
           manylinux: auto
+      - name: Verify Linux wheel matrix
+        shell: bash
+        run: |
+          ls -la dist
+          for tag in cp310 cp311 cp312 cp313; do
+            if ! ls dist/*-"${tag}"-*.whl >/dev/null 2>&1; then
+              echo "Missing expected Linux wheel for ${tag}" >&2
+              exit 1
+            fi
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-linux-${{ matrix.target }}

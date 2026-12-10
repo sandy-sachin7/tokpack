@@ -137,9 +137,26 @@ enum ReaderModel {
     BigramLzU32(Box<BigramLzModel>),
 }
 
-/// Memory-mapped random-access reader for `.tpk` container files.
+const MIN_V1_BLOCK_BYTES: u64 = 20;
+const MIN_V2_BLOCK_BYTES: u64 = 36;
+
+enum ReaderBacking {
+    Mmap(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl ReaderBacking {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Mmap(mmap) => mmap,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+/// Random-access reader for `.tpk` container files (memory-mapped or owned bytes).
 pub struct TpkReader {
-    mmap: Mmap,
+    backing: ReaderBacking,
     header: Header,
     model: ReaderModel,
     index: BlockIndex,
@@ -147,7 +164,7 @@ pub struct TpkReader {
 }
 
 impl TpkReader {
-    /// Opens and validates the `.tpk` container header, frequency model, and block index via `mmap`.
+    /// Opens and validates a `.tpk` container header, frequency model, and block index via `mmap`.
     pub fn open(path: &Path) -> Result<Self, TokpackError> {
         let file = File::open(path)?;
         let meta_len = file.metadata()?.len();
@@ -162,19 +179,29 @@ impl TpkReader {
         // slices derived from `mmap`, assuming the underlying file is not truncated or mutated
         // concurrently while mapped.
         let mmap = unsafe { Mmap::map(&file)? };
-        let file_len = mmap.len();
+        Self::from_backing(ReaderBacking::Mmap(mmap))
+    }
+
+    /// Opens and validates a `.tpk` container from an in-memory byte buffer.
+    pub fn open_bytes(bytes: Vec<u8>) -> Result<Self, TokpackError> {
+        Self::from_backing(ReaderBacking::Owned(bytes))
+    }
+
+    fn from_backing(backing: ReaderBacking) -> Result<Self, TokpackError> {
+        let data = backing.as_slice();
+        let file_len = data.len();
         if file_len < HEADER_SIZE + 8 {
             return Err(TokpackError::CorruptHeader(format!(
-                "mapped file too short ({file_len} bytes, minimum {})",
+                "container too short ({file_len} bytes, minimum {})",
                 HEADER_SIZE + 8
             )));
         }
 
-        let mut header_cursor = Cursor::new(&mmap[..HEADER_SIZE]);
+        let mut header_cursor = Cursor::new(&data[..HEADER_SIZE]);
         let header = Header::read_from(&mut header_cursor)?;
 
         let footer_offset_u64 =
-            u64::from_le_bytes(mmap[file_len - 8..file_len].try_into().unwrap());
+            u64::from_le_bytes(data[file_len - 8..file_len].try_into().unwrap());
         let max_footer_offset = (file_len - 8) as u64;
         if footer_offset_u64 < HEADER_SIZE as u64 || footer_offset_u64 > max_footer_offset {
             return Err(TokpackError::CorruptIndex(format!(
@@ -183,7 +210,7 @@ impl TpkReader {
         }
         let footer_offset = footer_offset_u64 as usize;
 
-        let mut model_cursor = Cursor::new(&mmap[HEADER_SIZE..footer_offset]);
+        let mut model_cursor = Cursor::new(&data[HEADER_SIZE..footer_offset]);
         let model = match header.codec {
             CodecId::RansOrder0 => {
                 let freq_model =
@@ -247,7 +274,7 @@ impl TpkReader {
         let payload_start = model_end;
         let payload_len = (footer_offset - payload_start) as u64;
         let index = BlockIndex::read_from_slice(
-            &mmap[footer_offset..file_len - 8],
+            &data[footer_offset..file_len - 8],
             header.num_blocks,
             payload_len,
         )?;
@@ -260,8 +287,21 @@ impl TpkReader {
             )));
         }
 
+        let min_block_bytes = match header.codec {
+            CodecId::RansOrder0 => MIN_V1_BLOCK_BYTES,
+            CodecId::BigramLzRans => MIN_V2_BLOCK_BYTES,
+        };
+        for (block_idx, pair) in index.offsets.windows(2).enumerate() {
+            let block_bytes = pair[1] - pair[0];
+            if block_bytes < min_block_bytes {
+                return Err(TokpackError::CorruptIndex(format!(
+                    "block {block_idx} payload length {block_bytes} is below minimum {min_block_bytes}"
+                )));
+            }
+        }
+
         Ok(Self {
-            mmap,
+            backing,
             header,
             model,
             index,
@@ -346,7 +386,7 @@ impl TpkReader {
         let idx = block_idx as usize;
         let start = self.payload_start + self.index.offsets[idx] as usize;
         let end = self.payload_start + self.index.offsets[idx + 1] as usize;
-        &self.mmap[start..end]
+        &self.backing.as_slice()[start..end]
     }
 
     fn ensure_nonempty_model(&self) -> Result<&ReaderModel, TokpackError> {
@@ -374,7 +414,7 @@ impl TpkReader {
         let model = self.ensure_nonempty_model()?;
         let count = self.block_token_count(block_idx)?;
         let payload = self.block_payload(block_idx);
-        out.resize(count, T::default());
+        try_resize_zeroed(out, count, self.header.total_tokens)?;
         if let Err(err) = decode_block_indexed::<T>(payload, count, model, out, block_idx as usize)
         {
             out.clear();
@@ -413,12 +453,16 @@ impl TpkReader {
         let first_block = start / bt;
         let last_block = (end - 1) / bt;
 
-        out.reserve(len);
+        out.try_reserve(len)
+            .map_err(|_| TokpackError::OutOfBounds {
+                requested: len as u64,
+                total: self.header.total_tokens,
+            })?;
         let mut block_buf = Vec::new();
         for block_idx in first_block..=last_block {
             let count = self.block_token_count(block_idx)?;
             let payload = self.block_payload(block_idx);
-            block_buf.resize(count, T::default());
+            try_resize_zeroed(&mut block_buf, count, self.header.total_tokens)?;
             if let Err(err) =
                 decode_block_indexed::<T>(payload, count, model, &mut block_buf, block_idx as usize)
             {
@@ -460,7 +504,8 @@ impl TpkReader {
                 requested: u64::from(self.header.block_tokens),
                 total: usize::MAX as u64,
             })?;
-        let mut out = vec![T::default(); total];
+        let mut out = Vec::new();
+        try_resize_zeroed(&mut out, total, self.header.total_tokens)?;
         out.par_chunks_mut(block_tokens)
             .enumerate()
             .try_for_each(|(idx, chunk)| {
@@ -491,7 +536,8 @@ impl TpkReader {
                     .map(|block_idx| {
                         let count = self.block_token_count(block_idx)?;
                         let payload = self.block_payload(block_idx);
-                        let mut buf = vec![T::default(); count];
+                        let mut buf = Vec::new();
+                        try_resize_zeroed(&mut buf, count, self.header.total_tokens)?;
                         decode_block_indexed::<T>(
                             payload,
                             count,
@@ -516,6 +562,22 @@ impl TpkReader {
             Err(TokpackError::ChecksumMismatch)
         }
     }
+}
+
+fn try_resize_zeroed<T: Copy + Default>(
+    buf: &mut Vec<T>,
+    len: usize,
+    total: u64,
+) -> Result<(), TokpackError> {
+    if len > buf.len() {
+        buf.try_reserve(len - buf.len())
+            .map_err(|_| TokpackError::OutOfBounds {
+                requested: len as u64,
+                total,
+            })?;
+    }
+    buf.resize(len, T::default());
+    Ok(())
 }
 
 fn decode_block_indexed<T: ReaderToken>(
@@ -1328,5 +1390,255 @@ mod tests {
             TpkReader::open(tmp.path()).err().unwrap(),
             TokpackError::InvalidModel(_)
         ));
+    }
+
+    fn exercise_reader_safely(reader: &TpkReader) {
+        let header = reader.header();
+        if header.block_tokens <= 65_536 && header.num_blocks <= 64 {
+            match header.dtype {
+                Dtype::U16 => {
+                    let mut blk = Vec::new();
+                    if header.num_blocks > 0 {
+                        for idx in [0, header.num_blocks / 2, header.num_blocks - 1] {
+                            let _ = reader.read_block_u16(idx, &mut blk);
+                        }
+                    }
+                    let mut range = Vec::new();
+                    let _ = reader.read_range_u16(0, 16, &mut range);
+                    let tail_start = header.total_tokens.saturating_sub(16);
+                    let _ = reader.read_range_u16(tail_start, 16, &mut range);
+                }
+                Dtype::U32 => {
+                    let mut blk = Vec::new();
+                    if header.num_blocks > 0 {
+                        for idx in [0, header.num_blocks / 2, header.num_blocks - 1] {
+                            let _ = reader.read_block_u32(idx, &mut blk);
+                        }
+                    }
+                    let mut range = Vec::new();
+                    let _ = reader.read_range_u32(0, 16, &mut range);
+                    let tail_start = header.total_tokens.saturating_sub(16);
+                    let _ = reader.read_range_u32(tail_start, 16, &mut range);
+                }
+            }
+            let _ = reader.verify_sha256();
+        } else {
+            let mut range16 = Vec::new();
+            let mut range32 = Vec::new();
+            let _ = reader.read_range_u16(0, 16, &mut range16);
+            let _ = reader.read_range_u32(0, 16, &mut range32);
+        }
+    }
+
+    #[test]
+    fn test_adversarial_untrusted_inputs_no_panic_or_oom() {
+        // 1. All truncated lengths 0..=128
+        for len in 0..=128usize {
+            assert!(TpkReader::open_bytes(vec![0u8; len]).is_err());
+            assert!(TpkReader::open_bytes(vec![0xFFu8; len]).is_err());
+        }
+
+        // 2. All-zeros and all-0xFF across larger sizes
+        for len in [256usize, 512, 4096] {
+            assert!(TpkReader::open_bytes(vec![0u8; len]).is_err());
+            assert!(TpkReader::open_bytes(vec![0xFFu8; len]).is_err());
+        }
+
+        // 3. Crafted extreme header fields (without calling Header::write_to which validates)
+        let build_raw_header = |dtype: u8,
+                                codec: u8,
+                                prob_bits: u8,
+                                vocab_size: u32,
+                                block_tokens: u32,
+                                total_tokens: u64,
+                                num_blocks: u64,
+                                footer_offset: u64| {
+            let mut buf = vec![0u8; 128];
+            buf[0..4].copy_from_slice(crate::MAGIC);
+            buf[4..6].copy_from_slice(&crate::FORMAT_VERSION.to_le_bytes());
+            buf[6] = dtype;
+            buf[7] = codec;
+            buf[8] = prob_bits;
+            buf[9..13].copy_from_slice(&vocab_size.to_le_bytes());
+            buf[13..17].copy_from_slice(&block_tokens.to_le_bytes());
+            buf[17..25].copy_from_slice(&total_tokens.to_le_bytes());
+            buf[25..33].copy_from_slice(&num_blocks.to_le_bytes());
+            let len = buf.len();
+            buf[len - 8..len].copy_from_slice(&footer_offset.to_le_bytes());
+            buf
+        };
+
+        let extreme_cases = [
+            build_raw_header(1, 1, 12, u32::MAX, 4096, 100, 1, 77),
+            build_raw_header(1, 1, 12, 16, u32::MAX, 100, 1, 77),
+            build_raw_header(1, 1, 12, 16, 4096, u64::MAX, 1, 77),
+            build_raw_header(1, 1, 12, 16, 4096, 100, u64::MAX, 77),
+            build_raw_header(1, 1, 12, 16, 4096, 100, 1, u64::MAX),
+            build_raw_header(1, 0, 12, 16, 4096, 100, 1, 77),
+            build_raw_header(1, 3, 12, 16, 4096, 100, 1, 77),
+            build_raw_header(1, 255, 12, 16, 4096, 100, 1, 77),
+            build_raw_header(0, 1, 12, 16, 4096, 100, 1, 77),
+            build_raw_header(3, 1, 12, 16, 4096, 100, 1, 77),
+            build_raw_header(255, 1, 12, 16, 4096, 100, 1, 77),
+            build_raw_header(1, 1, 0, 16, 4096, 100, 1, 77),
+            build_raw_header(1, 1, 7, 16, 4096, 100, 1, 77),
+            build_raw_header(1, 1, 15, 16, 4096, 100, 1, 77),
+            build_raw_header(1, 1, 255, 16, 4096, 100, 1, 77),
+        ];
+        for raw in extreme_cases {
+            assert!(TpkReader::open_bytes(raw).is_err());
+        }
+
+        // 4. Forged valid-looking header + model with 0-byte block offsets in BlockIndex
+        let forged_header = Header {
+            version: crate::FORMAT_VERSION,
+            dtype: Dtype::U16,
+            codec: crate::CodecId::RansOrder0,
+            prob_bits: 8,
+            vocab_size: 2,
+            block_tokens: crate::MAX_BLOCK_TOKENS,
+            total_tokens: u64::from(crate::MAX_BLOCK_TOKENS) * 16,
+            num_blocks: 16,
+            sha256: [0u8; 32],
+        };
+        let freq_model = FreqModel::from_tokens_u16(&[0u16; 8], 2, 8).unwrap();
+        let mut forged = Vec::new();
+        forged_header.write_to(&mut forged).unwrap();
+        freq_model.write_to(&mut forged).unwrap();
+        let footer_offset = forged.len() as u64;
+        BlockIndex {
+            offsets: vec![0u64; 17],
+        }
+        .write_to(&mut forged)
+        .unwrap();
+        forged.extend_from_slice(&footer_offset.to_le_bytes());
+        assert!(matches!(
+            TpkReader::open_bytes(forged),
+            Err(TokpackError::CorruptIndex(_))
+        ));
+    }
+
+    #[test]
+    fn test_deterministic_mutation_fuzz_2000() {
+        let tmp_u16_v1 = TempFile::new("fuzz_seed_u16_v1");
+        let tmp_u32_v1 = TempFile::new("fuzz_seed_u32_v1");
+        let tmp_u16_v2 = TempFile::new("fuzz_seed_u16_v2");
+        let tmp_u32_v2 = TempFile::new("fuzz_seed_u32_v2");
+
+        let tokens_u16 = text_like_u16_tokens(1_500);
+        let tokens_u32: Vec<u32> = tokens_u16
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                if i % 11 == 0 {
+                    70_000 + u32::from(t)
+                } else {
+                    u32::from(t)
+                }
+            })
+            .collect();
+
+        crate::write_u16_file_with_codec(
+            tmp_u16_v1.path(),
+            &tokens_u16,
+            4096,
+            512,
+            crate::CodecId::RansOrder0,
+        )
+        .unwrap();
+        crate::write_u32_file_with_codec(
+            tmp_u32_v1.path(),
+            &tokens_u32,
+            80_000,
+            512,
+            crate::CodecId::RansOrder0,
+        )
+        .unwrap();
+        crate::write_u16_file_with_codec(
+            tmp_u16_v2.path(),
+            &tokens_u16,
+            4096,
+            512,
+            crate::CodecId::BigramLzRans,
+        )
+        .unwrap();
+        crate::write_u32_file_with_codec(
+            tmp_u32_v2.path(),
+            &tokens_u32,
+            80_000,
+            512,
+            crate::CodecId::BigramLzRans,
+        )
+        .unwrap();
+
+        let seeds = [
+            fs::read(tmp_u16_v1.path()).unwrap(),
+            fs::read(tmp_u32_v1.path()).unwrap(),
+            fs::read(tmp_u16_v2.path()).unwrap(),
+            fs::read(tmp_u32_v2.path()).unwrap(),
+        ];
+
+        for seed in &seeds {
+            let reader = TpkReader::open_bytes(seed.clone()).unwrap();
+            reader.verify_sha256().unwrap();
+        }
+
+        let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+
+        for iter in 0..2_000usize {
+            let base = &seeds[iter % seeds.len()];
+            let mut mutated = base.clone();
+            let ops = 1 + (next_u64() as usize % 4);
+            for _ in 0..ops {
+                let kind = next_u64() % 5;
+                if mutated.is_empty() {
+                    break;
+                }
+                match kind {
+                    // Bit flip
+                    0 => {
+                        let idx = next_u64() as usize % mutated.len();
+                        let bit = (next_u64() % 8) as u8;
+                        mutated[idx] ^= 1 << bit;
+                    }
+                    // Byte overwrite
+                    1 => {
+                        let idx = next_u64() as usize % mutated.len();
+                        mutated[idx] = (next_u64() & 0xFF) as u8;
+                    }
+                    // Truncation
+                    2 => {
+                        let new_len = next_u64() as usize % (mutated.len() + 1);
+                        mutated.truncate(new_len);
+                    }
+                    // Splice / insertion
+                    3 => {
+                        let pos = next_u64() as usize % (mutated.len() + 1);
+                        let extra_len = 1 + (next_u64() as usize % 16);
+                        let mut extra = Vec::with_capacity(extra_len);
+                        for _ in 0..extra_len {
+                            extra.push((next_u64() & 0xFF) as u8);
+                        }
+                        mutated.splice(pos..pos, extra);
+                    }
+                    // Footer / index targeted corruption
+                    _ => {
+                        let tail_span = mutated.len().min(40);
+                        let idx = mutated.len() - 1 - (next_u64() as usize % tail_span);
+                        mutated[idx] ^= ((next_u64() & 0xFF) as u8) | 1;
+                    }
+                }
+            }
+
+            if let Ok(reader) = TpkReader::open_bytes(mutated) {
+                exercise_reader_safely(&reader);
+            }
+        }
     }
 }

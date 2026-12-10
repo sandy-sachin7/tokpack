@@ -45,8 +45,8 @@ impl FreqModel {
         }
 
         if total == 0 {
-            let freqs = vec![0u32; vocab_size as usize + 1];
-            return Ok(build_tables(prob_bits, vocab_size, freqs, true));
+            let freqs = try_vec_zeroed(vocab_size as usize + 1, "freqs")?;
+            return build_tables(prob_bits, vocab_size, freqs, true);
         }
 
         // When active symbols exceed `scale / 4`, keep only symbols with natural quantized weight
@@ -80,12 +80,12 @@ impl FreqModel {
         }
 
         let quantized = quantize_active(&active, total, scale);
-        let mut freqs = vec![0u32; vocab_size as usize + 1];
+        let mut freqs = try_vec_zeroed(vocab_size as usize + 1, "freqs")?;
         for (sym, freq) in quantized {
             freqs[sym as usize] = freq;
         }
 
-        Ok(build_tables(prob_bits, vocab_size, freqs, false))
+        build_tables(prob_bits, vocab_size, freqs, false)
     }
 
     /// Builds a quantized frequency model from `u16` tokens.
@@ -218,12 +218,12 @@ impl FreqModel {
             )));
         }
 
-        let mut freqs = vec![0u32; freqs_len];
+        let mut freqs = try_vec_zeroed(freqs_len, "freqs")?;
         for (sym, freq) in entries {
             freqs[sym as usize] = freq;
         }
 
-        Ok(build_tables(prob_bits, vocab_size, freqs, num_active == 0))
+        build_tables(prob_bits, vocab_size, freqs, num_active == 0)
     }
 }
 
@@ -333,9 +333,25 @@ fn quantize_active(active: &[(u32, u128)], total: u128, scale: u32) -> Vec<(u32,
         .collect()
 }
 
-fn build_tables(prob_bits: u8, vocab_size: u32, freqs: Vec<u32>, is_empty: bool) -> FreqModel {
+fn try_vec_zeroed<T: Copy + Default>(len: usize, label: &str) -> Result<Vec<T>, TokpackError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| {
+        TokpackError::InvalidModel(format!("{label} allocation of {len} elements failed"))
+    })?;
+    v.resize(len, T::default());
+    Ok(v)
+}
+
+fn build_tables(
+    prob_bits: u8,
+    vocab_size: u32,
+    freqs: Vec<u32>,
+    is_empty: bool,
+) -> Result<FreqModel, TokpackError> {
     let scale = 1u32 << prob_bits;
-    let mut cdfs = Vec::with_capacity(vocab_size as usize + 2);
+    let mut cdfs = Vec::new();
+    cdfs.try_reserve_exact(vocab_size as usize + 2)
+        .map_err(|_| TokpackError::InvalidModel("cdfs allocation failed".to_string()))?;
     cdfs.push(0);
     let mut acc: u32 = 0;
     for &f in &freqs {
@@ -343,7 +359,7 @@ fn build_tables(prob_bits: u8, vocab_size: u32, freqs: Vec<u32>, is_empty: bool)
         cdfs.push(acc);
     }
 
-    let mut cum2sym = vec![0u32; scale as usize];
+    let mut cum2sym = try_vec_zeroed(scale as usize, "cum2sym")?;
     if !is_empty {
         debug_assert_eq!(acc, scale);
         for (sym, &freq) in freqs.iter().enumerate() {
@@ -355,13 +371,13 @@ fn build_tables(prob_bits: u8, vocab_size: u32, freqs: Vec<u32>, is_empty: bool)
         }
     }
 
-    FreqModel {
+    Ok(FreqModel {
         prob_bits,
         vocab_size,
         freqs,
         cdfs,
         cum2sym,
-    }
+    })
 }
 
 #[cfg(test)]

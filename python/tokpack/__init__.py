@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 import importlib.util
 import os
+import tempfile
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 DtypeName = Literal["uint16", "uint32"]
 CodecName = Literal["bigram_lz", "rans_order0"]
 _U32_LIMIT = 1 << 32
+_HF_SPOOL_CHUNK_TOKENS = 65_536
 
 
 def _validate_codec(codec: str) -> None:
@@ -95,18 +97,13 @@ def encode_array(
     )
 
 
-def encode_hf_dataset(
-    dataset: Iterable[Mapping[str, Any]],
-    dst_tpk: str | os.PathLike[str],
+def _prepare_hf_encode_params(
     vocab_size: int,
-    *,
-    column: str = "input_ids",
-    dtype: DtypeName | None = None,
-    block_tokens: int = 4096,
-    codec: CodecName = "bigram_lz",
-    eos_token_id: int | None = None,
-) -> dict[str, Any]:
-    """Pack token sequences from a Hugging Face ``Dataset`` (or dict iterable) into a ``.tpk`` shard."""
+    dtype: DtypeName | None,
+    block_tokens: int,
+    codec: CodecName,
+    eos_token_id: int | None,
+) -> tuple[DtypeName, np.dtype[Any], np.ndarray | None]:
     _validate_encode_params(vocab_size, block_tokens)
     _validate_codec(codec)
 
@@ -132,8 +129,16 @@ def encode_hf_dataset(
                 f"eos_token_id {eos_token_id} out of range [0, {vocab_size})"
             )
         eos_arr = np.array([eos_token_id], dtype=np_dtype)
+    return dtype_name, np_dtype, eos_arr
 
-    chunks: list[np.ndarray] = []
+
+def _iter_hf_token_chunks(
+    dataset: Iterable[Mapping[str, Any]],
+    column: str,
+    vocab_size: int,
+    np_dtype: np.dtype[Any],
+    eos_arr: np.ndarray | None,
+) -> Iterable[np.ndarray]:
     for row in dataset:
         if column not in row:
             raise KeyError(f"column {column!r} not found in dataset row")
@@ -154,18 +159,199 @@ def encode_hf_dataset(
             raise ValueError(
                 f"token ID out of range [0, {vocab_size}): min={min_val}, max={max_val}"
             )
-        chunks.append(np.ascontiguousarray(seq, dtype=np_dtype))
+        yield np.ascontiguousarray(seq, dtype=np_dtype)
         if eos_arr is not None:
-            chunks.append(eos_arr)
+            yield eos_arr
 
-    combined = np.concatenate(chunks) if chunks else np.empty(0, dtype=np_dtype)
-    return encode_array(
-        combined,
-        dst_tpk,
-        vocab_size=vocab_size,
-        block_tokens=block_tokens,
-        codec=codec,
+
+def encode_hf_dataset(
+    dataset: Iterable[Mapping[str, Any]],
+    dst_tpk: str | os.PathLike[str],
+    vocab_size: int,
+    *,
+    column: str = "input_ids",
+    dtype: DtypeName | None = None,
+    block_tokens: int = 4096,
+    codec: CodecName = "bigram_lz",
+    eos_token_id: int | None = None,
+    temp_dir: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Pack token sequences from a Hugging Face ``Dataset`` (or dict iterable) into a ``.tpk`` shard.
+
+    Rows are validated and spooled incrementally to a temporary ``.bin`` file in
+    bounded memory (~O(1) Python heap usage during iteration), then encoded via
+    :func:`encode_bin`. Note that :func:`encode_bin` loads the single shard into
+    memory during model construction; for corpora larger than available RAM, use
+    :func:`encode_hf_shards`.
+    """
+    dtype_name, np_dtype, eos_arr = _prepare_hf_encode_params(
+        vocab_size, dtype, block_tokens, codec, eos_token_id
     )
+
+    dst_path = os.fspath(dst_tpk)
+    dst_parent = os.path.dirname(os.path.abspath(dst_path))
+    if not os.path.isdir(dst_parent):
+        raise FileNotFoundError(
+            f"destination parent directory does not exist: {dst_parent}"
+        )
+    if os.path.isdir(dst_path):
+        raise IsADirectoryError(f"destination path is a directory: {dst_path}")
+
+    spool_dir = os.fspath(temp_dir) if temp_dir is not None else dst_parent
+
+    spool_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=".tokpack_spool_",
+            suffix=".bin",
+            dir=spool_dir,
+            delete=False,
+        ) as spool_file:
+            spool_path = spool_file.name
+            buf: list[np.ndarray] = []
+            buf_tokens = 0
+            chunk: np.ndarray | None = None
+            combined: np.ndarray | None = None
+            for chunk in _iter_hf_token_chunks(
+                dataset, column, vocab_size, np_dtype, eos_arr
+            ):
+                buf.append(chunk)
+                buf_tokens += chunk.size
+                if buf_tokens >= _HF_SPOOL_CHUNK_TOKENS:
+                    combined = buf[0] if len(buf) == 1 else np.concatenate(buf)
+                    spool_file.write(memoryview(combined).cast("B"))
+                    combined = None
+                    buf.clear()
+                    buf_tokens = 0
+            if buf:
+                combined = buf[0] if len(buf) == 1 else np.concatenate(buf)
+                spool_file.write(memoryview(combined).cast("B"))
+                combined = None
+                buf.clear()
+            chunk = None
+
+        return encode_bin(
+            spool_path,
+            dst_path,
+            dtype_name,
+            vocab_size,
+            block_tokens=block_tokens,
+            codec=codec,
+        )
+    finally:
+        if spool_path is not None:
+            try:
+                os.unlink(spool_path)
+            except FileNotFoundError:
+                pass
+
+
+def encode_hf_shards(
+    dataset: Iterable[Mapping[str, Any]],
+    output_dir: str | os.PathLike[str],
+    vocab_size: int,
+    *,
+    shard_tokens: int = 100_000_000,
+    prefix: str = "shard",
+    column: str = "input_ids",
+    dtype: DtypeName | None = None,
+    block_tokens: int = 4096,
+    codec: CodecName = "bigram_lz",
+    eos_token_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Stream token sequences into fixed-capacity ``.tpk`` shards under ``output_dir``.
+
+    Buffers at most ``shard_tokens`` tokens in memory at a time, flushing each
+    full shard to ``<prefix>_<index:05d>.tpk`` before continuing. Returns the
+    metadata list for all written shards, or ``[]`` if zero tokens were yielded.
+    """
+    if isinstance(shard_tokens, bool) or not isinstance(shard_tokens, int):
+        raise ValueError(
+            f"shard_tokens must be an integer, got {type(shard_tokens).__name__}"
+        )
+    if shard_tokens < 1:
+        raise ValueError(f"shard_tokens must be >= 1, got {shard_tokens}")
+    if not isinstance(prefix, str) or not prefix or "/" in prefix or "\\" in prefix:
+        raise ValueError(
+            f"prefix must be a non-empty string without path separators, got {prefix!r}"
+        )
+
+    _, np_dtype, eos_arr = _prepare_hf_encode_params(
+        vocab_size, dtype, block_tokens, codec, eos_token_id
+    )
+    out_dir = os.fspath(output_dir)
+    os.makedirs(out_dir, exist_ok=True)
+
+    small_buf: list[np.ndarray] = []
+    small_tokens = 0
+    shard_parts: list[np.ndarray] = []
+    shard_buf_tokens = 0
+    shard_idx = 0
+    metas: list[dict[str, Any]] = []
+    written_paths: list[str] = []
+
+    def _coalesce_small() -> None:
+        nonlocal small_tokens
+        if small_buf:
+            shard_parts.append(
+                small_buf[0] if len(small_buf) == 1 else np.concatenate(small_buf)
+            )
+            small_buf.clear()
+            small_tokens = 0
+
+    def _flush_shard() -> None:
+        nonlocal shard_buf_tokens, shard_idx
+        _coalesce_small()
+        if not shard_parts:
+            return
+        combined = (
+            shard_parts[0] if len(shard_parts) == 1 else np.concatenate(shard_parts)
+        )
+        shard_parts.clear()
+        shard_buf_tokens = 0
+        dst_tpk = os.path.join(out_dir, f"{prefix}_{shard_idx:05d}.tpk")
+        written_paths.append(dst_tpk)
+        metas.append(
+            encode_array(
+                combined,
+                dst_tpk,
+                vocab_size=vocab_size,
+                block_tokens=block_tokens,
+                codec=codec,
+            )
+        )
+        shard_idx += 1
+
+    try:
+        for chunk in _iter_hf_token_chunks(
+            dataset, column, vocab_size, np_dtype, eos_arr
+        ):
+            offset = 0
+            chunk_len = chunk.size
+            while offset < chunk_len:
+                take = min(chunk_len - offset, shard_tokens - shard_buf_tokens)
+                piece = chunk[offset : offset + take]
+                if take < chunk_len:
+                    piece = np.array(piece, copy=True)
+                small_buf.append(piece)
+                small_tokens += take
+                shard_buf_tokens += take
+                offset += take
+                if shard_buf_tokens == shard_tokens:
+                    _flush_shard()
+                elif small_tokens >= _HF_SPOOL_CHUNK_TOKENS:
+                    _coalesce_small()
+
+        _flush_shard()
+        return metas
+    except BaseException:
+        for path in written_paths:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        raise
 
 
 class TpkShard:
@@ -251,15 +437,17 @@ def _torch_available() -> bool:
         return False
 
 
-from .memmap import TpkMemmap, open_memmap
+from .memmap import TpkMemmap, clear_memmap_cache, open_memmap
 
 __all__ = [
     "encode_bin",
     "encode_array",
     "encode_hf_dataset",
+    "encode_hf_shards",
     "TpkShard",
     "TpkMemmap",
     "open_memmap",
+    "clear_memmap_cache",
 ]
 if _torch_available():
     __all__.append("TpkDataset")

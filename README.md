@@ -12,7 +12,7 @@
 - **21.1% smaller** than seekable `zstd -19` with a 590 KiB dictionary (`49.87 MB`), and **18.1% to 20.5% smaller** than 1 MiB-dictionary `zstd -19` across 4K to 256K blocks
 - **21.0% smaller** than seekable chunked UTF-8 text compressed with 590 KiB-dictionary `zstd -19` (`49.80 MB`), and **10.7% smaller** than non-seekable `xz` on raw UTF-8 text (`44.04 MB`)
 
-Every `.tpk` shard supports O(1) block lookup plus single-block decode and full-stream SHA-256 verification. `tokpack` is written in Rust (zero `unsafe` in codec logic, MSRV 1.80) with `PyO3` Python bindings, a drop-in `np.memmap` view (`TpkMemmap`), a fork- and spawn-safe PyTorch `TpkDataset`, and a streaming CLI.
+Every `.tpk` shard supports O(1) block lookup plus single-block decode and full-stream SHA-256 verification. `tokpack` is written in Rust (zero `unsafe` in codec logic, MSRV 1.80) with `PyO3` Python bindings, a read-only 1-D `np.memmap`-compatible view (`TpkMemmap`), a fork- and spawn-safe PyTorch `TpkDataset`, and a streaming CLI.
 
 ## Who this is for
 
@@ -22,7 +22,7 @@ Raw S3 storage costs around `$23` per TB-month, so cloud storage bills alone rar
 - Open-source pretraining workflows (`nanoGPT`, `llm.c`, Hugging Face `datasets`, `MosaicML MDS`) hosting or pulling multi-hundred-GB token shards
 - Pipelines comparing pre-tokenized binary shards against `Parquet+zstd` or `MDS+zstd` text archives while needing exact token-offset seeking and zero runtime tokenizer drift
 
-A GPU training run consumes tens of thousands of tokens per second per GPU (`< 1 MB/s` of `uint32` tokens per GPU). Single-core `tokpack` decoding runs at `119 to 127 M tok/s` (`477 to 509 MB/s` raw `uint32`), and an end-to-end 4-worker PyTorch `DataLoader` with `shuffle=True` (`batch_size=16`, `seq_len=2048`) sustains `53.3 M tok/s` without block caching.
+A GPU training run consumes tens of thousands of tokens per second per GPU (`< 1 MB/s` of `uint32` tokens per GPU). Single-core `tokpack` decoding runs at `119 to 127 M tok/s` (`477 to 509 MB/s` raw `uint32`). In `benchmarks/bench_dataloader.py` (4 workers, `batch_size=16`, `seq_len=2048`, `shuffle=True`), `TpkDataset` sustains `52.13 M tok/s` versus `66.13 M tok/s` for raw `np.memmap` while using `30.5%` of the disk footprint.
 
 ## Benchmarks
 
@@ -69,6 +69,8 @@ UTF-8 text rows decompress UTF-8 bytes and then require a tokenizer pass (single
 | **`tokpack` (`bigram_lz`, 4K blocks)** | **344.60** | **29.86%** | **9.55** | **2.06** | **11.04s** | **481.7** | **120.43** | **Yes** |
 | **`tokpack` (`bigram_lz`, 16K blocks)** | **341.31** | **29.57%** | **9.46** | **2.04** | **11.48s** | **509.2** | **127.30** | **Yes** |
 
+Note: the 1.15 GB run used a `112 KiB` `zstd` dictionary and predates the 18-bit packing (`649.18 MB` exact at 18 bits/tok) and seekable UTF-8 baselines measured on the `129.18 MB` shard above.
+
 ### Block-size sweep (`4K` to `256K` tokens) with a 1 MiB `zstd` dictionary
 
 Measured on the `129.18 MB` FineWeb `o200k_base` shard. `zstd` receives a `1,024 KiB` dictionary (larger than `tokpack`'s `939.2 KiB` stored model).
@@ -88,7 +90,34 @@ Measured on the `129.18 MB` FineWeb `o200k_base` shard. `zstd` receives a `1,024
 | Python and C/C++ code (`12.84M` tok) | 51.36 | 28.89 | 13.35 | 10.35 | 9.58 | 7.83 | **9.22** |
 | Multilingual Wiki (`7.24M` tok, 6 langs) | 28.97 | 16.29 | 14.90 | 11.87 | 11.42 | 9.34 | **9.45** |
 
-`tokpack` beats every seekable baseline (both token-level and seekable chunked UTF-8 text) across English, source code, and 6-language Wikipedia. On repetitive source code, cross-file boilerplate lets non-seekable whole-file `utf8_zstd` l=19 (`7.83 MB`) and `zstd_whole` l=19 (`8.39 MB`) beat 4K-seekable `tokpack` (`9.22 MB`) by 9 to 15%.
+At 4K-token granularity, `tokpack` beats seekable chunked UTF-8 `zstd -19` (590 KiB dictionary) by `21.0%` on FineWeb English, `17.3%` on 6-language Wikipedia, and `3.7%` on Python and C/C++ code (`9.22 MB` versus `9.58 MB`).
+
+Sweeping UTF-8 chunk sizes to `64 KiB` and `256 KiB` (590 KiB dictionary, `zstd -19`, SHA-256 verified) clarifies the code tradeoff:
+
+| Corpus | UTF-8 `16 KiB` / `tokpack` 4K (MB) | UTF-8 `64 KiB` / `tokpack` 16K (MB) | UTF-8 `256 KiB` / `tokpack` 64K (MB) |
+| --- | ---: | ---: | ---: |
+| FineWeb English (`32.29M` tok) | `49.80` / **39.34** (`-21.0%`) | `49.11` / **38.98** (`-20.6%`) | `48.65` / **39.02** (`-19.8%`) |
+| Python and C/C++ code (`12.84M` tok) | `9.53` / **9.22** (`-3.3%`) | `8.94` / **8.83** (`-1.2%`) | `8.77` / **8.70** (`-0.8%`) |
+
+On FineWeb English, 4K-block `tokpack` (`39.34 MB`) beats even `256 KiB` seekable UTF-8 chunks (`48.65 MB`) by `19.1%`. On repetitive source code, `64 KiB` and `256 KiB` UTF-8 chunks beat 4K `tokpack` (`9.22 MB`) by `3.0% to 4.9%` and nearly tie matched `tokpack` block sizes (`0.8% to 1.2%`), while non-seekable whole-file `utf8_zstd` l=19 reaches `7.83 MB`. For code corpora, the practical reason to choose `tokpack` over chunked UTF-8 is exact token-offset seeking and zero runtime retokenization (`183.4 M tok/s` decode versus `5.17 M tok/s` single-core `tiktoken`), not a large size advantage.
+
+### PyTorch `DataLoader` and nanoGPT `get_batch` timing
+
+Measured with [benchmarks/bench_dataloader.py](benchmarks/bench_dataloader.py) on the `129.18 MB` FineWeb `o200k_base` shard (`32,294,297` tokens, 4K blocks, 1 warm-up pass + 3 timed repeats, bit-exact verified against `np.memmap`):
+
+| Workload | `raw_memmap` (`129.18 MB`) | `zstd_block_4k` (`59.42 MB`) | `tokpack` (`39.34 MB`) |
+| --- | ---: | ---: | ---: |
+| `DataLoader` (`shuffle=False`, 4 workers, `16 x 2048`) | `67.24 M tok/s` (`0.480s`) | `61.80 M tok/s` (`0.523s`) | `50.75 M tok/s` (`0.636s`) |
+| `DataLoader` (`shuffle=True`, 4 workers, `16 x 2048`) | `66.13 M tok/s` (`0.488s`) | `62.96 M tok/s` (`0.513s`) | `52.13 M tok/s` (`0.619s`) |
+| nanoGPT `get_batch` kept-open (`16 x 1024`) | `0.294 ms/batch` (`53.24 M tok/s`) | - | `1.890 ms/batch` (`8.57 M tok/s`) |
+| nanoGPT `get_batch` open-per-batch (`16 x 1024`, default cache) | `0.509 ms/batch` (`30.15 M tok/s`) | - | `1.938 ms/batch` (`8.34 M tok/s`) |
+| nanoGPT `get_batch` open-per-batch (`16 x 1024`, `cache=False`) | - | - | `4.985 ms/batch` (`3.24 M tok/s`) |
+
+Calling `tokpack.open_memmap` on every step without caching adds `~3.1 ms/batch` to re-parse the `~960 KB` model section. The built-in PID- and stat-safe LRU shard cache removes that overhead (`1.938 ms/batch` versus `1.890 ms/batch` kept-open). Reproduce:
+
+```bash
+python benchmarks/bench_dataloader.py --synthetic-mb 64 --dtype uint32 --vocab-size 200019
+```
 
 ### Shard-size scaling (FineWeb `o200k_base`, `uint32`, 4K blocks)
 
@@ -191,18 +220,18 @@ block0 = shard.read_block(0)               # zero-copy writable np.ndarray
 window = shard.read_range(4090, 2048)      # crosses block boundaries transparently
 ```
 
-### Drop-in integrations
+### Training integrations
 
-#### nanoGPT `np.memmap` drop-in
+#### nanoGPT `np.memmap`-compatible view
 
-Replace `np.memmap("train.bin", dtype=np.uint16, mode="r")` with `tokpack.open_memmap("train.tpk")`. Slices decode only the blocks they touch and return standard NumPy arrays:
+`TpkMemmap` implements a read-only 1-D subset of `np.memmap` (`len`, `dtype`, `shape`, `ndim`, `size`, `nbytes`, integer and slice indexing, and `__array__`). Slices decode only the blocks they intersect and return standard NumPy arrays. `open_memmap` caches opened `TpkShard` readers by real path and file stat metadata (and clears automatically across `fork()`), so nanoGPT's open-per-batch `get_batch` pattern does not re-parse the shard model on every step:
 
 ```python
 import numpy as np
 import torch
 import tokpack
 
-data = tokpack.open_memmap("train.tpk")  # drop-in for np.memmap(..., mode="r")
+data = tokpack.open_memmap("train.tpk")  # read-only 1-D np.memmap-compatible view
 ix = torch.randint(len(data) - 1024, (16,))
 x = torch.stack([torch.from_numpy((data[int(i) : int(i) + 1024]).astype(np.int64)) for i in ix])
 ```
@@ -211,21 +240,22 @@ See [examples/nanogpt_memmap_dropin.py](examples/nanogpt_memmap_dropin.py) for a
 
 #### Hugging Face `datasets` and `Trainer`
 
-Pack any pre-tokenized Hugging Face `Dataset` or `IterableDataset` into a `.tpk` shard, then pass `TpkDataset(..., return_dict=True)` directly to `Trainer` without creating an uncompressed Arrow cache on disk. `labels` equals `input_ids` (unshifted), matching Hugging Face causal LM models that shift labels internally:
+Stream a pre-tokenized Hugging Face `Dataset` or `IterableDataset` into bounded-RAM shards with `encode_hf_shards` (recommended for multi-hundred-GB corpora), or pack a single shard with `encode_hf_dataset` (spools rows to disk in fixed-size chunks before encoding one shard). Then pass `TpkDataset(..., return_dict=True)` directly to `Trainer`. `labels` equals `input_ids` (unshifted), matching Hugging Face causal LM models that shift labels internally:
 
 ```python
 import tokpack
 from tokpack import TpkDataset
 
-tokpack.encode_hf_dataset(
+shards = tokpack.encode_hf_shards(
     tokenized_hf_dataset,
-    "train_000.tpk",
+    "shards/",
     vocab_size=200_019,
+    shard_tokens=100_000_000,
     column="input_ids",
     eos_token_id=199_999,
 )
 
-train_ds = TpkDataset(["train_000.tpk"], seq_len=2048, return_dict=True)
+train_ds = TpkDataset([s["path"] for s in shards], seq_len=2048, return_dict=True)
 # Each item is {"input_ids": LongTensor(2048), "labels": LongTensor(2048)}
 ```
 
@@ -289,10 +319,16 @@ maturin develop --release
 pytest tests/python/test_tokpack.py -v
 ```
 
+Untrusted `.tpk` parsing is covered in CI by 2,000 deterministic mutation cases (`reader::tests::test_deterministic_mutation_fuzz_2000`) and adversarial header/OOM tests. To run libFuzzer on nightly Rust:
+
+```bash
+cargo +nightly fuzz run fuzz_tpk_reader
+```
+
 ## Roadmap
 
 1. **Publish PyPI wheels (`v0.1.0`):** Tag and publish `tokpack` via PyPI Trusted Publishing so `pip install tokpack` works without a Rust toolchain.
-2. **Decoder fuzzing:** Add `cargo-fuzz` targets for `.tpk` header, model, and block decoders against untrusted inputs.
+2. **Optional block cache and batched `__getitems__`:** Evaluate a per-shard decoded-block cache and batched reads in `TpkDataset` against `benchmarks/bench_dataloader.py`.
 3. **Coalesced HTTP and S3 range reader:** Stream multi-block ranges from object storage using the footer `BlockIndex` (see [docs/FORMAT.md](docs/FORMAT.md)) once external training pipelines adopt `.tpk`.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.

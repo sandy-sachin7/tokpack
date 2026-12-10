@@ -1,25 +1,115 @@
-"""Read-only NumPy ``memmap``-compatible view over a compressed ``.tpk`` shard."""
+"""Read-only 1-D NumPy ``memmap``-compatible view over a compressed ``.tpk`` shard."""
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import os
+import threading
 from typing import Any, overload
 
 import numpy as np
 
 from . import TpkShard
 
+_MAX_CACHED_SHARDS = 16
+_FileSig = tuple[int, int, int, int, int]
+_SHARD_CACHE: OrderedDict[str, tuple[_FileSig, TpkShard]] = OrderedDict()
+_CACHE_LOCK = threading.Lock()
+_CACHE_PID = os.getpid()
+
+
+def _stat_sig(resolved_path: str) -> _FileSig:
+    st = os.stat(resolved_path)
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def clear_memmap_cache() -> None:
+    """Clear the process-local LRU cache of opened :class:`TpkShard` instances."""
+    global _CACHE_PID
+    with _CACHE_LOCK:
+        _SHARD_CACHE.clear()
+        _CACHE_PID = os.getpid()
+
+
+if hasattr(os, "register_at_fork"):
+
+    def _at_fork_before() -> None:
+        _CACHE_LOCK.acquire()
+
+    def _at_fork_after_parent() -> None:
+        _CACHE_LOCK.release()
+
+    def _at_fork_after_child() -> None:
+        global _CACHE_LOCK, _CACHE_PID
+        _SHARD_CACHE.clear()
+        _CACHE_PID = os.getpid()
+        _CACHE_LOCK = threading.Lock()
+
+    os.register_at_fork(
+        before=_at_fork_before,
+        after_in_parent=_at_fork_after_parent,
+        after_in_child=_at_fork_after_child,
+    )
+
+
+def _get_cached_shard(path: str | os.PathLike[str]) -> TpkShard:
+    global _CACHE_PID
+    resolved_path = os.path.realpath(os.fspath(path))
+    sig = _stat_sig(resolved_path)
+    pid = os.getpid()
+    with _CACHE_LOCK:
+        if pid != _CACHE_PID:
+            _SHARD_CACHE.clear()
+            _CACHE_PID = pid
+        entry = _SHARD_CACHE.get(resolved_path)
+        if entry is not None:
+            cached_sig, cached_shard = entry
+            if cached_sig == sig:
+                _SHARD_CACHE.move_to_end(resolved_path)
+                return cached_shard
+            del _SHARD_CACHE[resolved_path]
+
+    shard = TpkShard(resolved_path)
+    post_sig = _stat_sig(resolved_path)
+    if post_sig != sig:
+        return shard
+
+    with _CACHE_LOCK:
+        pid = os.getpid()
+        if pid != _CACHE_PID:
+            _SHARD_CACHE.clear()
+            _CACHE_PID = pid
+        entry = _SHARD_CACHE.get(resolved_path)
+        if entry is not None:
+            cached_sig, cached_shard = entry
+            if cached_sig == post_sig:
+                _SHARD_CACHE.move_to_end(resolved_path)
+                return cached_shard
+        _SHARD_CACHE[resolved_path] = (post_sig, shard)
+        _SHARD_CACHE.move_to_end(resolved_path)
+        while len(_SHARD_CACHE) > _MAX_CACHED_SHARDS:
+            _SHARD_CACHE.popitem(last=False)
+        return shard
+
 
 class TpkMemmap:
-    """Drop-in read-only replacement for ``np.memmap`` over a ``.tpk`` token shard.
+    """Read-only 1-D ``np.memmap``-compatible view over a compressed ``.tpk`` shard.
 
-    Supports ``len()``, ``.dtype``, ``.shape``, integer indexing, and slice indexing
-    by decoding only the blocks intersecting each requested slice.
+    Implements ``len()``, ``.dtype``, ``.shape``, ``.ndim``, ``.size``, ``.nbytes``,
+    ``__array__()``, integer indexing, and slice indexing (decoding only the blocks
+    intersecting each requested slice). Does not implement write operations or the
+    full ``numpy.ndarray`` method surface.
     """
 
-    def __init__(self, path: str | os.PathLike[str]) -> None:
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        cache: bool = True,
+    ) -> None:
         self._path = os.fspath(path)
-        shard = TpkShard(self._path)
+        self._cache = bool(cache)
+        shard = _get_cached_shard(self._path) if self._cache else TpkShard(self._path)
         self._total_tokens = shard.total_tokens
         self._np_dtype = (
             np.dtype("<u2") if shard.dtype == "uint16" else np.dtype("<u4")
@@ -29,10 +119,16 @@ class TpkMemmap:
 
     def _get_shard(self) -> TpkShard:
         pid = os.getpid()
-        if pid != self._pid or self._shard is None:
-            self._shard = TpkShard(self._path)
+        shard = self._shard
+        if pid != self._pid or shard is None:
+            shard = (
+                _get_cached_shard(self._path)
+                if self._cache
+                else TpkShard(self._path)
+            )
+            self._shard = shard
             self._pid = pid
-        return self._shard
+        return shard
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
@@ -41,6 +137,7 @@ class TpkMemmap:
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
+        self._cache = bool(state.get("_cache", True))
         self._shard = None
         self._pid = -1
 
@@ -147,6 +244,14 @@ class TpkMemmap:
         )
 
 
-def open_memmap(path: str | os.PathLike[str]) -> TpkMemmap:
-    """Open a ``.tpk`` shard as a read-only ``np.memmap``-compatible array."""
-    return TpkMemmap(path)
+def open_memmap(
+    path: str | os.PathLike[str],
+    *,
+    cache: bool = True,
+) -> TpkMemmap:
+    """Open a ``.tpk`` shard as a read-only 1-D ``np.memmap``-compatible view.
+
+    When ``cache=True`` (the default), reuses a process-local bounded LRU cache of
+    opened :class:`TpkShard` instances keyed by resolved path and file stat metadata.
+    """
+    return TpkMemmap(path, cache=cache)

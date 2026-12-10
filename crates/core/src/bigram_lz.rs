@@ -496,7 +496,15 @@ fn parse_v2_block_header(
     if num_events == 0 || num_events > num_tokens || num_lz > num_events {
         return Err(corrupt_block());
     }
-    if num_lz == 0 && dist_rans_len != 0 {
+    let min_tokens = num_events.saturating_add(num_lz.saturating_mul(MIN_LZ_LEN - 1));
+    let max_tokens = num_events.saturating_add(num_lz.saturating_mul(MAX_LZ_LEN - 1));
+    if num_tokens < min_tokens || num_tokens > max_tokens {
+        return Err(corrupt_block());
+    }
+    if ev_rans_len < 20 {
+        return Err(corrupt_block());
+    }
+    if (num_lz == 0 && dist_rans_len != 0) || (num_lz > 0 && dist_rans_len < 20) {
         return Err(corrupt_block());
     }
     let ev_end = 16usize.checked_add(ev_rans_len).ok_or_else(corrupt_block)?;
@@ -535,8 +543,16 @@ where
     };
 
     if parsed.num_events > MAX_RETAINED_DECODE_SCRATCH {
-        let mut events = vec![0u16; parsed.num_events];
-        let mut dist_codes = vec![0u16; parsed.num_lz];
+        let mut events = Vec::new();
+        events
+            .try_reserve_exact(parsed.num_events)
+            .map_err(|_| corrupt_block())?;
+        events.resize(parsed.num_events, 0);
+        let mut dist_codes = Vec::new();
+        dist_codes
+            .try_reserve_exact(parsed.num_lz)
+            .map_err(|_| corrupt_block())?;
+        dist_codes.resize(parsed.num_lz, 0);
         return run(&mut events, &mut dist_codes);
     }
 
@@ -686,7 +702,7 @@ fn decode_stage2_u16_fast(
             }
             let extra = br.read_bits(code as u8)?;
             let dist = (1usize << code) | (extra as usize);
-            if dist == 0 || dist > pos || pos + ml > num_tokens {
+            if dist == 0 || dist > pos || ml > num_tokens - pos {
                 return Err(corrupt_block());
             }
             let src = pos - dist;
@@ -742,7 +758,10 @@ fn decode_stage2<T: V2Token>(
                 return Err(corrupt_block());
             }
             let start = *row_start.get(prev).ok_or_else(corrupt_block)? as usize;
-            let &tok = entries.get(start + r).ok_or_else(corrupt_block)?;
+            let &tok = start
+                .checked_add(r)
+                .and_then(|idx| entries.get(idx))
+                .ok_or_else(corrupt_block)?;
             write_checked_tok(tok, vocab_size, out, &mut pos)?;
         } else if ev < BASE_LIT {
             let ml = (ev - BASE_LZ) as usize + MIN_LZ_LEN;
@@ -753,7 +772,7 @@ fn decode_stage2<T: V2Token>(
             }
             let extra = br.read_bits(code as u8)?;
             let dist = (1usize << code) | (extra as usize);
-            if dist == 0 || dist > pos || pos + ml > num_tokens {
+            if dist == 0 || dist > pos || ml > num_tokens - pos {
                 return Err(corrupt_block());
             }
             let src = pos - dist;

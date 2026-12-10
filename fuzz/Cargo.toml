@@ -1,0 +1,19 @@
+[package]
+name = "tokpack-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tokpack-core = { path = "../crates/core" }
+
+[[bin]]
+name = "fuzz_tpk_reader"
+path = "fuzz_targets/fuzz_tpk_reader.rs"
+test = false
+doc = false
+bench = false

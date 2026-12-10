@@ -1114,3 +1114,370 @@ def test_encode_hf_dataset_and_trainer_dict_mode(tmp_path: Path) -> None:
     assert empty_meta["total_tokens"] == 0
     assert empty_meta["dtype"] == "uint16"
     assert tokpack.TpkShard(empty_tpk).verify() is True
+
+
+def test_encode_hf_dataset_streaming_generator_and_cleanup(tmp_path: Path) -> None:
+    # One-shot generator for uint16 without eos_token_id, spanning >1 spool flush chunk
+    rows_u16 = [
+        (np.arange(i * 10_000, (i + 1) * 10_000) % 50000).astype(np.uint16)
+        for i in range(8)
+    ]
+    tpk_u16 = tmp_path / "stream_u16.tpk"
+    meta_u16 = tokpack.encode_hf_dataset(
+        ({"input_ids": r} for r in rows_u16),
+        tpk_u16,
+        vocab_size=50257,
+        block_tokens=4096,
+    )
+    assert meta_u16["dtype"] == "uint16"
+    assert meta_u16["total_tokens"] == 80_000
+    shard_u16 = tokpack.TpkShard(tpk_u16)
+    assert shard_u16.verify() is True
+    np.testing.assert_array_equal(shard_u16.read_all(), np.concatenate(rows_u16))
+
+    # One-shot generator for uint32 with eos_token_id and custom temp_dir
+    spool_dir = tmp_path / "custom_spool"
+    spool_dir.mkdir()
+    rows_u32 = [
+        [70_000, 70_001],
+        [],
+        [70_002, 70_003, 70_004],
+    ]
+    tpk_u32 = tmp_path / "stream_u32.tpk"
+    meta_u32 = tokpack.encode_hf_dataset(
+        ({"toks": r} for r in rows_u32),
+        tpk_u32,
+        vocab_size=131_072,
+        column="toks",
+        eos_token_id=131_071,
+        block_tokens=128,
+        temp_dir=spool_dir,
+    )
+    assert meta_u32["dtype"] == "uint32"
+    expected_u32 = np.array(
+        [70_000, 70_001, 131_071, 70_002, 70_003, 70_004, 131_071], dtype=np.uint32
+    )
+    shard_u32 = tokpack.TpkShard(tpk_u32)
+    assert shard_u32.verify() is True
+    np.testing.assert_array_equal(shard_u32.read_all(), expected_u32)
+    assert list(spool_dir.glob(".tokpack_spool_*")) == []
+
+    # Empty generator produces valid empty shard and cleans up spool file
+    empty_gen_tpk = tmp_path / "stream_empty.tpk"
+    empty_meta = tokpack.encode_hf_dataset(
+        (r for r in ()),
+        empty_gen_tpk,
+        vocab_size=1024,
+    )
+    assert empty_meta["total_tokens"] == 0
+    assert tokpack.TpkShard(empty_gen_tpk).verify() is True
+    assert list(tmp_path.glob(".tokpack_spool_*")) == []
+
+    # Mid-stream error on row 5 cleans up the temporary spool file
+    def _bad_gen():
+        for i in range(5):
+            yield {"input_ids": [1, 2, 3, i]}
+        yield {"input_ids": [1, 1000]}  # out of range for vocab_size=1000
+
+    err_tpk = tmp_path / "err_stream.tpk"
+    with pytest.raises(ValueError, match="out of range"):
+        tokpack.encode_hf_dataset(_bad_gen(), err_tpk, vocab_size=1000)
+    assert not err_tpk.exists()
+    assert list(tmp_path.glob(".tokpack_spool_*")) == []
+
+    # dtype=bool and int64 underflow/overflow rejections
+    with pytest.raises(ValueError, match="integer"):
+        tokpack.encode_hf_dataset(
+            [{"input_ids": np.array([True, False], dtype=bool)}],
+            tmp_path / "bool_rej.tpk",
+            vocab_size=100,
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        tokpack.encode_hf_dataset(
+            [{"input_ids": np.array([-1], dtype=np.int64)}],
+            tmp_path / "neg_rej.tpk",
+            vocab_size=100,
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        tokpack.encode_hf_dataset(
+            [{"input_ids": np.array([65536], dtype=np.int64)}],
+            tmp_path / "u16_over.tpk",
+            vocab_size=65536,
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        tokpack.encode_hf_dataset(
+            [{"input_ids": np.array([1 << 33], dtype=np.int64)}],
+            tmp_path / "u32_over.tpk",
+            vocab_size=131_072,
+        )
+    assert list(tmp_path.glob(".tokpack_spool_*")) == []
+
+    # Fail-fast on non-existent parent dir or directory destination without consuming iterator
+    consumed = False
+
+    def _tracking_gen():
+        nonlocal consumed
+        consumed = True
+        yield {"input_ids": [1, 2, 3]}
+
+    with pytest.raises(FileNotFoundError, match="parent directory"):
+        tokpack.encode_hf_dataset(
+            _tracking_gen(),
+            tmp_path / "missing_parent" / "out.tpk",
+            vocab_size=100,
+        )
+    assert consumed is False
+
+    existing_dir = tmp_path / "existing_dir"
+    existing_dir.mkdir()
+    with pytest.raises(IsADirectoryError):
+        tokpack.encode_hf_dataset(_tracking_gen(), existing_dir, vocab_size=100)
+    assert consumed is False
+
+    # Iterator-raised exception cleans up the temporary spool file
+    def _raising_gen():
+        yield {"input_ids": [1, 2, 3]}
+        yield {"input_ids": [4, 5, 6]}
+        raise RuntimeError("iterator boom")
+
+    iter_err_tpk = tmp_path / "iter_err.tpk"
+    with pytest.raises(RuntimeError, match="iterator boom"):
+        tokpack.encode_hf_dataset(_raising_gen(), iter_err_tpk, vocab_size=100)
+    assert not iter_err_tpk.exists()
+    assert list(tmp_path.glob(".tokpack_spool_*")) == []
+
+
+def test_encode_hf_shards(tmp_path: Path) -> None:
+    eos_id = 999
+    raw_rows = [
+        list(range(0, 120)),
+        [],
+        list(range(120, 420)),
+        [x % 990 for x in range(1250)],  # longer than shard_tokens=500 -> spans multiple shards
+        [10, 20, 30],
+    ]
+    rows_for_expected = [r + [eos_id] for r in raw_rows if r]
+    expected = np.concatenate([np.array(r, dtype=np.uint16) for r in rows_for_expected])
+
+    out_dir = tmp_path / "shards_out"
+    metas = tokpack.encode_hf_shards(
+        ({"input_ids": r} for r in raw_rows),
+        out_dir,
+        vocab_size=1000,
+        shard_tokens=500,
+        prefix="train",
+        block_tokens=128,
+        eos_token_id=eos_id,
+    )
+
+    expected_num_shards = (len(expected) + 499) // 500
+    assert len(metas) == expected_num_shards
+
+    decoded_parts = []
+    for idx, meta in enumerate(metas):
+        shard_path = out_dir / f"train_{idx:05d}.tpk"
+        assert shard_path.exists()
+        shard = tokpack.TpkShard(shard_path)
+        assert shard.verify() is True
+        assert meta["total_tokens"] == shard.total_tokens
+        if idx < len(metas) - 1:
+            assert shard.total_tokens == 500
+        else:
+            assert shard.total_tokens == (len(expected) % 500 or 500)
+        decoded_parts.append(shard.read_all())
+
+    np.testing.assert_array_equal(np.concatenate(decoded_parts), expected)
+
+    # Empty dataset returns [] without writing any shard files
+    empty_dir = tmp_path / "empty_shards"
+    empty_metas = tokpack.encode_hf_shards([], empty_dir, vocab_size=1000, shard_tokens=500)
+    assert empty_metas == []
+    assert list(empty_dir.iterdir()) == []
+
+    # Invalid shard_tokens or prefix raises ValueError
+    for bad_shard_tokens in (0, -5, True):
+        with pytest.raises(ValueError, match="shard_tokens"):
+            tokpack.encode_hf_shards(
+                [], tmp_path / "bad_st", vocab_size=1000, shard_tokens=bad_shard_tokens
+            )
+    for bad_prefix in ("", "sub/shard", "sub\\shard"):
+        with pytest.raises(ValueError, match="prefix"):
+            tokpack.encode_hf_shards(
+                [], tmp_path / "bad_pfx", vocab_size=1000, prefix=bad_prefix
+            )
+
+    # eos_token_id right on shard boundaries (row len shard_tokens - 1 and shard_tokens)
+    # and exact multiple of shard_tokens (no trailing empty shard)
+    boundary_dir = tmp_path / "boundary_shards"
+    boundary_rows = [
+        list(range(9)),   # 9 + eos = 10 -> fills shard 0 exactly
+        list(range(10)),  # 10 -> fills shard 1 exactly, eos starts shard 2
+        list(range(8)),   # 1 (prev eos) + 8 + eos = 10 -> fills shard 2 exactly
+    ]
+    b_metas = tokpack.encode_hf_shards(
+        boundary_rows_gen := ({"input_ids": r} for r in boundary_rows),
+        boundary_dir,
+        vocab_size=100,
+        shard_tokens=10,
+        block_tokens=8,
+        eos_token_id=99,
+    )
+    del boundary_rows_gen
+    assert len(b_metas) == 3
+    assert not (boundary_dir / "shard_00003.tpk").exists()
+    b_expected = np.array(
+        [*range(9), 99, *range(10), 99, *range(8), 99], dtype=np.uint16
+    )
+    b_decoded = np.concatenate(
+        [tokpack.TpkShard(boundary_dir / f"shard_{i:05d}.tpk").read_all() for i in range(3)]
+    )
+    assert all(m["total_tokens"] == 10 for m in b_metas)
+    np.testing.assert_array_equal(b_decoded, b_expected)
+
+    # Mid-iteration flush: shard 0 is written to disk before generator finishes
+    mid_dir = tmp_path / "mid_flush"
+    saw_shard_0 = False
+
+    def _mid_check_gen():
+        nonlocal saw_shard_0
+        yield {"input_ids": list(range(200))}  # fills shard 0 (shard_tokens=200)
+        yield {"input_ids": [1]}  # forces shard 0 flush check on next step
+        saw_shard_0 = (mid_dir / "mid_00000.tpk").exists() and (
+            tokpack.TpkShard(mid_dir / "mid_00000.tpk").total_tokens == 200
+        )
+        yield {"input_ids": [2, 3]}
+
+    mid_metas = tokpack.encode_hf_shards(
+        _mid_check_gen(),
+        mid_dir,
+        vocab_size=500,
+        shard_tokens=200,
+        prefix="mid",
+        block_tokens=64,
+    )
+    assert saw_shard_0 is True
+    assert len(mid_metas) == 2
+
+    # Mid-stream error cleans up previously written shards
+    err_dir = tmp_path / "err_shards"
+
+    def _err_shards_gen():
+        yield {"input_ids": list(range(100))}
+        yield {"input_ids": list(range(100))}
+        yield {"input_ids": [1, 9999]}  # out of range after 2 shards were written
+
+    with pytest.raises(ValueError, match="out of range"):
+        tokpack.encode_hf_shards(
+            _err_shards_gen(),
+            err_dir,
+            vocab_size=500,
+            shard_tokens=100,
+            block_tokens=64,
+        )
+    assert list(err_dir.iterdir()) == []
+
+
+def test_open_memmap_lru_cache_invalidation_and_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from tokpack.memmap import clear_memmap_cache
+
+    clear_memmap_cache()
+    arr1 = _sample_u16(2048, vocab_size=4096, seed=101)
+    shard_path = tmp_path / "cached.tpk"
+    tokpack.encode_array(arr1, shard_path, vocab_size=4096, block_tokens=512)
+
+    mm1 = tokpack.open_memmap(shard_path)
+    mm2 = tokpack.open_memmap(shard_path)
+    assert mm1.shard is mm2.shard
+    np.testing.assert_array_equal(mm1[100:200], arr1[100:200])
+
+    # cache=False bypasses the LRU cache and opens a distinct TpkShard
+    mm_uncached = tokpack.open_memmap(shard_path, cache=False)
+    assert mm_uncached.shard is not mm1.shard
+    np.testing.assert_array_equal(mm_uncached[100:200], arr1[100:200])
+
+    # Overwriting the .tpk file invalidates the cache key (mtime/size) and reads new tokens
+    arr2 = _sample_u16(3072, vocab_size=4096, seed=202)
+    tokpack.encode_array(arr2, shard_path, vocab_size=4096, block_tokens=512)
+    mm3 = tokpack.open_memmap(shard_path)
+    assert mm3.shard is not mm1.shard
+    assert len(mm3) == len(arr2)
+    np.testing.assert_array_equal(np.asarray(mm3), arr2)
+
+    # Existing TpkMemmap reopens its shard on PID change
+    mm_existing = tokpack.open_memmap(shard_path)
+    old_existing_shard = mm_existing.shard
+    orig_pid = os.getpid()
+    monkeypatch.setattr(os, "getpid", lambda: orig_pid + 1)
+    assert mm_existing.shard is not old_existing_shard
+    np.testing.assert_array_equal(mm_existing[10:20], arr2[10:20])
+
+    # Simulated PID change clears the cache so forked workers never reuse parent readers
+    mm_forked = tokpack.open_memmap(shard_path)
+    assert mm_forked.shard is mm_existing.shard
+    assert mm_forked.shard is not old_existing_shard
+    monkeypatch.undo()
+
+    # clear_memmap_cache() forces a fresh TpkShard on next open
+    mm_before_clear = tokpack.open_memmap(shard_path)
+    clear_memmap_cache()
+    mm4 = tokpack.open_memmap(shard_path)
+    assert mm4.shard is not mm_before_clear.shard
+    np.testing.assert_array_equal(mm4[100:200], arr2[100:200])
+
+
+def test_open_memmap_lru_eviction_concurrency_and_pickle_uncached(
+    tmp_path: Path,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import pickle
+
+    from tokpack import memmap
+
+    memmap.clear_memmap_cache()
+    paths: list[Path] = []
+    for i in range(memmap._MAX_CACHED_SHARDS + 1):
+        p = tmp_path / f"lru_{i:02d}.tpk"
+        tokpack.encode_array(
+            _sample_u16(256, vocab_size=1024, seed=300 + i),
+            p,
+            vocab_size=1024,
+            block_tokens=128,
+        )
+        paths.append(p)
+
+    # Fill cache with 0..15; 0 is LRU
+    initial_shards = [tokpack.open_memmap(p).shard for p in paths[:-1]]
+    # Promote 0 to MRU; now 1 is LRU
+    assert tokpack.open_memmap(paths[0]).shard is initial_shards[0]
+    # Insert 16 -> evicts 1, retains 0
+    _ = tokpack.open_memmap(paths[-1])
+    assert tokpack.open_memmap(paths[0]).shard is initial_shards[0]
+    assert tokpack.open_memmap(paths[1]).shard is not initial_shards[1]
+
+    # Concurrent multi-threaded open_memmap shares one cached TpkShard
+    memmap.clear_memmap_cache()
+    target = paths[0]
+    expected = tokpack.TpkShard(target).read_all()
+
+    def _worker(_: int) -> tuple[int, np.ndarray]:
+        mm = tokpack.open_memmap(target)
+        return id(mm.shard), mm[10:50]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(32)))
+
+    shard_ids = {sid for sid, _ in results}
+    assert len(shard_ids) == 1
+    for _, sl in results:
+        np.testing.assert_array_equal(sl, expected[10:50])
+
+    # Pickle roundtrip preserves cache=False
+    memmap.clear_memmap_cache()
+    mm_uncached = tokpack.open_memmap(target, cache=False)
+    mm_rt = pickle.loads(pickle.dumps(mm_uncached))
+    assert mm_rt._cache is False
+    np.testing.assert_array_equal(mm_rt[10:50], expected[10:50])
+    assert len(memmap._SHARD_CACHE) == 0

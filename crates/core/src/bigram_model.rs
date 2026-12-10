@@ -274,7 +274,8 @@ fn validate_rank_to_tok(rank_to_tok: &[u32], vocab_size: u32) -> Result<(), Tokp
     if rank_to_tok.is_empty() {
         return Ok(());
     }
-    let mut seen = vec![0u64; (vocab_size as usize).div_ceil(64)];
+    let mut seen: Vec<u64> =
+        try_vec_zeroed((vocab_size as usize).div_ceil(64), "rank_to_tok seen")?;
     for &tok in rank_to_tok {
         if tok >= vocab_size {
             return Err(TokpackError::InvalidModel(format!(
@@ -780,8 +781,8 @@ impl BigramLzModel {
             )));
         }
 
-        let mut row_start = vec![0u32; vocab_size as usize];
-        let mut row_len = vec![0u8; vocab_size as usize];
+        let mut row_start = try_vec_zeroed(vocab_size as usize, "row_start")?;
+        let mut row_len = try_vec_zeroed(vocab_size as usize, "row_len")?;
         if num_rows > 0 {
             read_active_rows(
                 r,
@@ -803,6 +804,11 @@ impl BigramLzModel {
             }
             let bg_rans_len = read_u32_le(r)? as usize;
             let max_bg_rans_len = 20 + (num_entries as usize) * (token_byte_width(dtype) + 2);
+            if bg_rans_len < 20 {
+                return Err(TokpackError::InvalidModel(format!(
+                    "compressed bigram payload length {bg_rans_len} below minimum 20"
+                )));
+            }
             if bg_rans_len > max_bg_rans_len {
                 return Err(TokpackError::InvalidModel(format!(
                     "compressed bigram payload length {bg_rans_len} exceeds maximum {max_bg_rans_len}"
@@ -817,13 +823,13 @@ impl BigramLzModel {
             };
             let decoded = match dtype {
                 Dtype::U16 => {
-                    let mut out_u16 = vec![0u16; num_entries as usize];
+                    let mut out_u16 = try_vec_zeroed(num_entries as usize, "bigram entries")?;
                     decode_block_u16(&bg_rans, num_entries as usize, &bg_model, &mut out_u16)
                         .map_err(map_decode_err)?;
                     out_u16.into_iter().map(u32::from).collect::<Vec<u32>>()
                 }
                 Dtype::U32 => {
-                    let mut out_u32 = vec![0u32; num_entries as usize];
+                    let mut out_u32 = try_vec_zeroed(num_entries as usize, "bigram entries")?;
                     decode_block_u32(&bg_rans, num_entries as usize, &bg_model, &mut out_u32)
                         .map_err(map_decode_err)?;
                     out_u32
@@ -981,6 +987,15 @@ fn validate_model_parts(
     Ok(())
 }
 
+fn try_vec_zeroed<T: Copy + Default>(len: usize, label: &str) -> Result<Vec<T>, TokpackError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| {
+        TokpackError::InvalidModel(format!("{label} allocation of {len} elements failed"))
+    })?;
+    v.resize(len, T::default());
+    Ok(v)
+}
+
 fn read_u32_le(r: &mut impl Read) -> Result<u32, TokpackError> {
     let mut buf = [0u8; 4];
     r.read_exact(&mut buf)?;
@@ -1066,7 +1081,8 @@ fn read_unique_rank_tokens(
     }
     let tok_bytes = token_byte_width(dtype);
     let mut rank_to_tok = Vec::with_capacity(num_ranks.min(4096));
-    let mut seen = vec![0u64; (vocab_size as usize).div_ceil(64)];
+    let mut seen: Vec<u64> =
+        try_vec_zeroed((vocab_size as usize).div_ceil(64), "rank_to_tok seen")?;
     let mut buf = [0u8; 4096 * 4];
     let mut remaining = num_ranks;
     while remaining > 0 {
