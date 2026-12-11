@@ -304,6 +304,20 @@ megatron_to_tpk("fineweb_text_document", "fineweb.tpk", vocab_size=200_019)
 tpk_to_megatron("fineweb.tpk", "restored_document", src_idx="fineweb_text_document.idx")
 ```
 
+#### `llm.c` / `modded-nanogpt` `.bin` converter and drop-in loader
+
+Convert `llm.c` / `modded-nanogpt` (`fineweb10B`, 1,024-byte header, magic `20240520` `uint16`/`uint32` or Llama-3 `20240801`) shards to `.tpk` and back bit-for-bit, or replace `_load_data_shard` with `load_llmc_tokens` to read either `.bin` or `.tpk` transparently:
+
+```python
+from tokpack.llmc import llmc_to_tpk, tpk_to_llmc, load_llmc_tokens
+
+llmc_to_tpk("fineweb_train_000001.bin", "fineweb_train_000001.tpk")
+tokens = load_llmc_tokens("fineweb_train_000001.tpk")  # TpkMemmap (or np.memmap for .bin)
+tpk_to_llmc("fineweb_train_000001.tpk", "restored.bin")
+```
+
+See [examples/modded_nanogpt_dropin.py](examples/modded_nanogpt_dropin.py).
+
 #### Remote HTTP / S3 / Hugging Face Hub range streaming
 
 Stream random token windows directly from any HTTP `Range`-capable URL (S3 presigned URLs, GCS, R2, or Hugging Face Hub `resolve/main/...`) without downloading the shard first. Adjacent missing blocks coalesce into a single HTTP `Range` request and decode in Rust via `_TpkBlockDecoder` with an optional LRU decoded-block cache:
