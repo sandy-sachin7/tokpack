@@ -83,6 +83,7 @@ class _HttpRangeClient:
         *,
         headers: Mapping[str, str] | None = None,
         timeout: float = 30.0,
+        allow_full_download: bool = False,
     ) -> None:
         _validate_url(url)
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
@@ -90,6 +91,7 @@ class _HttpRangeClient:
 
         self._target_url = url
         self._timeout = float(timeout)
+        self._allow_full_download = bool(allow_full_download)
         self._headers: dict[str, str] = (
             {str(k): str(v) for k, v in headers.items()} if headers is not None else {}
         )
@@ -184,6 +186,13 @@ class _HttpRangeClient:
                     conn.request("GET", target, headers=req_headers)
                     resp = conn.getresponse()
                     self.requests += 1
+                    if resp.status == 200 and not self._allow_full_download:
+                        self._close_conn_locked()
+                        raise OSError(
+                            f"server ignored Range request ({range_header}) and returned "
+                            f"HTTP 200 OK from {current_url}; pass allow_full_download=True "
+                            "to permit full-body fallback"
+                        )
                     body = resp.read()
                     self.bytes_fetched += len(body)
                     break
@@ -325,6 +334,7 @@ class RemoteTpkShard:
         headers: Mapping[str, str] | None = None,
         cache_blocks: int = 64,
         timeout: float = 30.0,
+        allow_full_download: bool = False,
     ) -> None:
         if isinstance(cache_blocks, bool) or not isinstance(cache_blocks, int):
             raise ValueError(
@@ -335,7 +345,12 @@ class RemoteTpkShard:
 
         self._url = url
         self._cache_blocks = cache_blocks
-        self._client = _HttpRangeClient(url, headers=headers, timeout=timeout)
+        self._client = _HttpRangeClient(
+            url,
+            headers=headers,
+            timeout=timeout,
+            allow_full_download=allow_full_download,
+        )
         self._cache_lock = threading.Lock()
         self._cache: OrderedDict[int, np.ndarray] = OrderedDict()
         self._blocks_decoded = 0
@@ -643,6 +658,7 @@ def open_remote(
     headers: Mapping[str, str] | None = None,
     cache_blocks: int = 64,
     timeout: float = 30.0,
+    allow_full_download: bool = False,
 ) -> RemoteTpkShard:
     """Open a remote ``.tpk`` shard over HTTP(S) using coalesced byte-range reads."""
     return RemoteTpkShard(
@@ -650,4 +666,5 @@ def open_remote(
         headers=headers,
         cache_blocks=cache_blocks,
         timeout=timeout,
+        allow_full_download=allow_full_download,
     )

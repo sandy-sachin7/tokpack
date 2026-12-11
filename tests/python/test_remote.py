@@ -391,3 +391,40 @@ def test_remote_gapped_runs_and_model_window_doubling(
             assert s1.cache_misses - s0.cache_misses == 4
             assert s1.blocks_decoded - s0.blocks_decoded == 4
 
+
+def test_remote_rejects_200_ok_by_default_unless_opted_in(tmp_path: Path) -> None:
+    arr = _sample_u16(5_000, vocab_size=1024)
+    tpk_path = tmp_path / "full200.tpk"
+    tokpack.encode_array(arr, tpk_path, vocab_size=1024, block_tokens=4096)
+    payload = tpk_path.read_bytes()
+
+    class _NoRangeHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+            except BrokenPipeError:
+                pass
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _NoRangeHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{port}/full200.tpk"
+        with pytest.raises(OSError, match="ignored Range request"):
+            tokpack.open_remote(url)
+
+        with tokpack.open_remote(url, allow_full_download=True) as remote:
+            np.testing.assert_array_equal(remote[:], arr)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+

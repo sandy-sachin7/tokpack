@@ -5,7 +5,7 @@
 [![Rust MSRV 1.80](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](Cargo.toml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 
-`tokpack` is a block-indexed, lossless compression format for pre-tokenized LLM datasets stored as `uint32` or `uint16` arrays (Python/Rust `.tpk` shards; unrelated to the npm package of the same name). On FineWeb tokenized with `o200k_base` (200k vocabulary, `uint32`, 4K-token blocks), `tokpack` is:
+`tokpack` is a block-indexed, lossless storage and HTTP/S3 range-streaming format for pre-tokenized LLM datasets (`uint32` or `uint16` `.tpk` shards; unrelated to the npm package of the same name). On FineWeb tokenized with `o200k_base` (200k vocabulary, `uint32`, 4K-token blocks), `tokpack` is:
 
 - **21.1% smaller** than seekable `zstd -19` with a 590 KiB dictionary (`39.34 MB` versus `49.87 MB`), and **35.1% smaller** than seekable `zstd -3` at 1.15 GB scale (`344.60 MB` versus `530.83 MB`)
 - **8.7% to 9.3% smaller** than `frequency-rank remap + ULEB128 varint + seekable zstd -19` with a 590 KiB dictionary on FineWeb (`39.34 MB` versus `43.09 MB` on `o200k_base`; `39.30 MB` versus `43.31 MB` on `gpt2`)
@@ -140,7 +140,7 @@ To isolate how much compression comes from frequency-rank remapping alone versus
 
 On natural language (`o200k_base` `u32` and `gpt2` `u16`), frequency-rank remapping plus ULEB128 recovers roughly two-thirds of the gap over plain dictionary `zstd`, and `tokpack`'s bigram + token-LZ + rANS stage cuts another `8.7% to 9.3%` (`-0.93 to -0.96 bits/tok`). On repetitive source code, `rank_remap + ULEB128 + zstd_dict` edges 4K `tokpack` by `1.0%` because zstd matches longer multi-line boilerplate than `tokpack`'s 17-token LZ cap.
 
-Component ablation inside `tokpack` (`benchmarks/bench_ablation.py --components` on `129.18 MB` FineWeb `o200k_base`): `raw` `32.00 b/tok` → `rans_order0` `16.55 b/tok` → log-bucketed literals `11.47 b/tok` (`-5.07`) → `+tiered bigram` (`51.0%` hit rate) `10.36 b/tok` (`-1.11`) → `+intra-block LZ77` (`bigram_lz`) `9.75 b/tok` (`-0.61`).
+Component ablation inside `tokpack` (`benchmarks/bench_ablation.py --components` on `129.18 MB` FineWeb `o200k_base`): `raw` `32.00 b/tok` -> `rans_order0` `16.55 b/tok` -> log-bucketed literals `11.47 b/tok` (`-5.07`) -> `+tiered bigram` (`51.0%` hit rate) `10.36 b/tok` (`-1.11`) -> `+intra-block LZ77` (`bigram_lz`) `9.75 b/tok` (`-0.61`). Note: `rans_order0` (`16.55 b/tok`) sits above the `11.29 b/tok` ideal order-0 bound on 200k-vocab `uint32` because it encodes only a top-`K` rANS table plus raw `uint32` escapes for tail IDs; `bigram_lz` replaces raw escapes with frequency-ranked log-bucketed literals (`11.47 b/tok`), then exploits token bigrams and intra-block repeats to beat the order-0 bound by `1.54 b/tok`.
 
 ### Remote HTTP / S3 coalesced range streaming (`benchmarks/bench_remote_range.py`)
 
