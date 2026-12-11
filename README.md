@@ -311,10 +311,13 @@ Stream random token windows directly from any HTTP `Range`-capable URL (S3 presi
 ```python
 import tokpack
 
-with tokpack.open_remote("https://example.com/fineweb_000.tpk", cache_blocks=64) as shard:
-    window = shard[4090 : 4090 + 2048]   # coalesced HTTP Range + Rust decode
-    print(shard.stats)                    # requests, bytes_fetched, cache_hits
+url = "https://huggingface.co/datasets/SANTHOSHSACHIN/fineweb-tokpack-sample/resolve/main/fineweb_o200k_32m.tpk"
+with tokpack.open_remote(url, cache_blocks=64) as shard:
+    window = shard[1_000_000 : 1_016_384]  # 16K-token slice via coalesced HTTP Range + Rust decode
+    print(window.shape, window.dtype, shard.stats)
 ```
+
+Try it directly against the live [`SANTHOSHSACHIN/fineweb-tokpack-sample`](https://huggingface.co/datasets/SANTHOSHSACHIN/fineweb-tokpack-sample) shard (`32.29M` FineWeb `o200k_base` tokens, `129.18 MB` raw -> `39.34 MB` `.tpk`): 5 random 16K-token slices fetch `121.5 KB` over 5 coalesced Range requests versus `327.7 KB` raw (`-62.9%` steady-state egress).
 
 ### PyTorch `DataLoader`
 
