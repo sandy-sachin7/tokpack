@@ -4,6 +4,18 @@ All notable changes to `tokpack` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-11
+
+### Added
+
+- Coalesced HTTP, S3, GCS, and Hugging Face Hub range reader (`tokpack.open_remote` / `RemoteTpkShard` in `python/tokpack/remote.py`, zero mandatory HTTP dependencies, persistent HTTP/1.1 Keep-Alive, redirect handling, bounded LRU decoded-block cache, and `RemoteStats`), backed by a transport-agnostic Rust `TpkBlockDecoder` (`crates/core/src/reader.rs`) and PyO3 `_TpkBlockDecoder`.
+- Bandwidth-throttled remote streaming crossover benchmark (`benchmarks/bench_remote_range.py`): on `16K`-token random windows over a `50 MB/s` link, `tokpack_remote` fetches `63.0%` fewer bytes than raw HTTP Range (`2.42 MB` vs `6.55 MB`) and runs `1.53x` faster (`13.45` vs `8.81 M tok/s`); on `100 MB/s`, `1.21x` faster (`16.99` vs `14.05 M tok/s`).
+- Parent-directory `fsync` after atomic rename in `crates/core/src/writer.rs` (`sync_parent_dir`) for Unix crash-atomicity.
+- Differential fuzzing suite (`tests/python/test_differential_fuzz.py`) verifying 100% accept/reject and bit-exact agreement between Rust `TpkShard` and pure-Python `reference/tpk_ref_decode.py` across 500 mutated `.tpk` inputs.
+- Component ablation mode (`benchmarks/bench_ablation.py --components`) isolating `rans_order0` (`16.55 b/tok`) -> log-bucketed literals (`11.47 b/tok`) -> `+tiered bigram` (`10.36 b/tok`) -> `+intra-block LZ77` (`9.75 b/tok`).
+- Windows `x86_64` wheel builds and clean-venv install smoke tests (Python `3.10..3.13`) in `.github/workflows/release.yml`.
+- Phase 2 compressed-domain LLM training research scaffold and FLOP-matched 3-arm Colab Pro notebook in `research/layer2_compressed_training/`.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added

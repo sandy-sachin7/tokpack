@@ -140,6 +140,19 @@ To isolate how much compression comes from frequency-rank remapping alone versus
 
 On natural language (`o200k_base` `u32` and `gpt2` `u16`), frequency-rank remapping plus ULEB128 recovers roughly two-thirds of the gap over plain dictionary `zstd`, and `tokpack`'s bigram + token-LZ + rANS stage cuts another `8.7% to 9.3%` (`-0.93 to -0.96 bits/tok`). On repetitive source code, `rank_remap + ULEB128 + zstd_dict` edges 4K `tokpack` by `1.0%` because zstd matches longer multi-line boilerplate than `tokpack`'s 17-token LZ cap.
 
+Component ablation inside `tokpack` (`benchmarks/bench_ablation.py --components` on `129.18 MB` FineWeb `o200k_base`): `raw` `32.00 b/tok` → `rans_order0` `16.55 b/tok` → log-bucketed literals `11.47 b/tok` (`-5.07`) → `+tiered bigram` (`51.0%` hit rate) `10.36 b/tok` (`-1.11`) → `+intra-block LZ77` (`bigram_lz`) `9.75 b/tok` (`-0.61`).
+
+### Remote HTTP / S3 coalesced range streaming (`benchmarks/bench_remote_range.py`)
+
+Measured over a bandwidth-throttled local HTTP/1.1 `Range` server (`cache_blocks=0`, `100` random `16K`-token windows on `129.18 MB` FineWeb `o200k_base`, bit-exact verified):
+
+| Bandwidth Cap | `raw_http_range` (`6.55 MB` fetched) | `zstd_block_4k` (`3.76 MB` fetched) | **`tokpack_remote` (`2.42 MB` fetched, `-63.0%`)** |
+| --- | ---: | ---: | ---: |
+| `50 MB/s` | `8.81 M tok/s` (`0.186s`) | `11.77 M tok/s` (`1.34x`) | **`13.45 M tok/s` (`1.53x` faster than raw)** |
+| `100 MB/s` | `14.05 M tok/s` (`0.117s`) | `15.80 M tok/s` (`1.12x`) | **`16.99 M tok/s` (`1.21x` faster than raw)** |
+
+On small unaligned `2K`-token windows across `4K` blocks (`200` windows), `3x` block read amplification makes `zstd_block_4k` fetch `+37.7%` *more* bytes than raw (`2.26` versus `1.64 MB`), while `tokpack_remote` still fetches `-11.4%` fewer bytes than raw (`1.45 MB`).
+
 ### Shard-size scaling (FineWeb `o200k_base`, `uint32`, 4K blocks)
 
 Each `.tpk` shard embeds its own model section (~`850 to 960 KB` compressed on 200k-vocab `uint32` shards). Use shards of at least `10M` tokens (`40 MB` raw) to amortize model overhead.
@@ -201,7 +214,7 @@ See [docs/FORMAT.md](docs/FORMAT.md) for the exact binary specification.
 
 ## Install
 
-Prebuilt wheels for Linux (`x86_64`, `aarch64`) and macOS (`arm64`) on Python `3.10 to 3.13` are published to PyPI:
+Prebuilt wheels for Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x86_64`) on Python `3.10 to 3.13` are published to PyPI:
 
 ```bash
 pip install tokpack
@@ -291,6 +304,18 @@ megatron_to_tpk("fineweb_text_document", "fineweb.tpk", vocab_size=200_019)
 tpk_to_megatron("fineweb.tpk", "restored_document", src_idx="fineweb_text_document.idx")
 ```
 
+#### Remote HTTP / S3 / Hugging Face Hub range streaming
+
+Stream random token windows directly from any HTTP `Range`-capable URL (S3 presigned URLs, GCS, R2, or Hugging Face Hub `resolve/main/...`) without downloading the shard first. Adjacent missing blocks coalesce into a single HTTP `Range` request and decode in Rust via `_TpkBlockDecoder` with an optional LRU decoded-block cache:
+
+```python
+import tokpack
+
+with tokpack.open_remote("https://example.com/fineweb_000.tpk", cache_blocks=64) as shard:
+    window = shard[4090 : 4090 + 2048]   # coalesced HTTP Range + Rust decode
+    print(shard.stats)                    # requests, bytes_fetched, cache_hits
+```
+
 ### PyTorch `DataLoader`
 
 `TpkDataset` loads PyTorch lazily (so non-PyTorch callers stay under `85 MB` peak RSS), opens shards per worker, and checks `os.getpid()` for both `fork` and `spawn` workers.
@@ -359,9 +384,10 @@ cargo +nightly fuzz run fuzz_tpk_reader
 
 ## Roadmap
 
-1. **Publish PyPI wheels (`v0.1.0`):** Tag and publish `tokpack` via PyPI Trusted Publishing so `pip install tokpack` works without a Rust toolchain.
-2. **Optional block cache and batched `__getitems__`:** Evaluate a per-shard decoded-block cache and batched reads in `TpkDataset` against `benchmarks/bench_dataloader.py`.
-3. **Coalesced HTTP and S3 range reader:** Stream multi-block ranges from object storage using the footer `BlockIndex` (see [docs/FORMAT.md](docs/FORMAT.md)) once external training pipelines adopt `.tpk`.
+Layer 1 (`tokpack` v0.2.0) is published on PyPI with prebuilt wheels, golden vectors, fuzzing, and training integrations. Remaining optional Layer 1 items:
+
+1. **Optional block cache and batched `__getitems__`:** Evaluate a per-shard decoded-block cache and batched reads in `TpkDataset` against `benchmarks/bench_dataloader.py`.
+2. **Coalesced HTTP and S3 range reader:** Stream multi-block ranges from object storage using the footer `BlockIndex` (see [docs/FORMAT.md](docs/FORMAT.md)) once external training pipelines adopt `.tpk`.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
@@ -371,6 +397,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 - Format compatibility and governance policy: [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)
 - Standalone pure-Python reference decoder: [reference/tpk_ref_decode.py](reference/tpk_ref_decode.py) and [tests/vectors/](tests/vectors/)
 - Cold-cache NVMe Google Colab benchmark: [Open in Google Colab](https://colab.research.google.com/github/sandy-sachin7/tokpack/blob/main/benchmarks/colab_cold_cache_nvme.ipynb) ([benchmarks/colab_cold_cache_nvme.ipynb](benchmarks/colab_cold_cache_nvme.ipynb))
+- Phase 2 compressed-domain training research (FLOP-matched 3-arm Colab Pro notebook): [research/layer2_compressed_training/README.md](research/layer2_compressed_training/README.md)
 - Engineering and benchmark log: [NOTES.md](NOTES.md)
 - Contributing guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Security policy: [SECURITY.md](SECURITY.md)

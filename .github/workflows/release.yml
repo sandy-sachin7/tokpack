@@ -81,6 +81,35 @@ jobs:
           name: wheels-macos-aarch64-py${{ matrix.python-version }}
           path: dist
 
+  windows:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build Windows x86_64 wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64-pc-windows-msvc
+          args: --release --out dist -i python
+          sccache: "true"
+      - name: Install and smoke-test Windows wheel
+        shell: pwsh
+        run: |
+          python -m venv C:\wheel-test
+          C:\wheel-test\Scripts\pip.exe install --upgrade pip
+          $whl = (Get-ChildItem dist\*.whl | Select-Object -First 1).FullName
+          C:\wheel-test\Scripts\pip.exe install $whl pytest
+          C:\wheel-test\Scripts\pytest.exe tests/python/test_reference_decoder.py tests/python/test_megatron.py tests/python/test_remote.py -v
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-x86_64-py${{ matrix.python-version }}
+          path: dist
+
   sdist:
     runs-on: ubuntu-latest
     steps:
@@ -108,7 +137,7 @@ jobs:
 
   publish-github-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos, sdist]
+    needs: [linux, macos, windows, sdist]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -123,7 +152,7 @@ jobs:
 
   publish-pypi:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos, sdist]
+    needs: [linux, macos, windows, sdist]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

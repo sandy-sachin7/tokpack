@@ -222,6 +222,31 @@ fn build_unigram_ranks<T: WriterToken>(
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let dir = File::open(parent_dir(path))?;
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        // Ignore EINVAL / EBADF on filesystems that do not support directory fsync.
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput || err.raw_os_error() == Some(9) => {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 fn create_sibling_temp_file(path: &Path) -> io::Result<(PathBuf, File)> {
     let file_name = path.file_name().ok_or_else(|| {
         io::Error::new(
@@ -229,10 +254,7 @@ fn create_sibling_temp_file(path: &Path) -> io::Result<(PathBuf, File)> {
             "destination path has no file name",
         )
     })?;
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    let parent = parent_dir(path);
     let pid = std::process::id();
     loop {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -309,6 +331,7 @@ fn write_container(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
+    sync_parent_dir(path)?;
     Ok(())
 }
 
@@ -535,5 +558,12 @@ mod tests {
             .expect_err("renaming over directory must fail");
         assert!(matches!(err, TokpackError::Io(_)));
         assert_eq!(count_tmp_files(dir.path()), 0);
+    }
+
+    #[test]
+    fn test_sync_parent_dir_and_parent_dir_fallback() {
+        assert_eq!(parent_dir(Path::new("shard.tpk")), Path::new("."));
+        let dir = TempDir::new("sync_parent");
+        sync_parent_dir(&dir.path().join("shard.tpk")).expect("sync_parent_dir should succeed");
     }
 }

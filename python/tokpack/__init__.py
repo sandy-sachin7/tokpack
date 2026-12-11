@@ -438,6 +438,7 @@ def _torch_available() -> bool:
 
 
 from .memmap import TpkMemmap, clear_memmap_cache, open_memmap
+from .remote import RemoteStats, RemoteTpkShard, open_remote
 
 __all__ = [
     "encode_bin",
@@ -448,6 +449,9 @@ __all__ = [
     "TpkMemmap",
     "open_memmap",
     "clear_memmap_cache",
+    "RemoteTpkShard",
+    "RemoteStats",
+    "open_remote",
 ]
 if _torch_available():
     __all__.append("TpkDataset")

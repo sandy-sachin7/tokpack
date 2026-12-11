@@ -392,3 +392,22 @@ Raw UTF-8 text compression baselines (`150.30 MB` UTF-8, single-core `o200k_base
     - `zstd_block_4k`: `14.57 M tok/s` (CPU `2.13s`)
     - `tokpack`: `8.15 M tok/s` (CPU `3.90s`)
 - **Honest conclusion:** On true first-read cold persistent disk (Repeat 1), `tokpack` (`1.13 M tok/s`) beat raw `np.memmap` (`0.96 M tok/s`) by **+17.7%** by reading 70% fewer bytes from storage. Once the cloud hypervisor/host cache warms (Repeats 2–3), a 2-vCPU VM is CPU-bound decoding `tokpack` (`6.17–8.15 M tok/s` vs `12.97–21.57 M tok/s` raw), though `6.17 M tok/s` still gives >100x headroom over GPU training consumption. `tokpack` is primarily a storage, download, and egress format with a modest cold-disk edge, not a warm-cache throughput accelerator.
+
+## 2026-12-11 — `v0.3.0`: Coalesced HTTP/S3 Range Reader, Component Ablation, Differential Fuzzing, and Layer 2 Colab Pro Scaffold
+
+- **Component ablation (`benchmarks/bench_ablation.py --components`):**
+  - FineWeb `o200k_base` (`129.18 MB` `u32`): `raw` `32.000 b/tok` -> `rans_order0` `16.545` -> `v2_literals_only` `11.473` (`-5.071`) -> `+tiered bigram` (`50.96%` hit rate) `10.361` (`-1.113`) -> `bigram_lz` (`+LZ77`) `9.746` (`-0.614`).
+  - FineWeb `gpt2` (`67.11 MB` `u16`): `raw` `16.000` -> `rans_order0` `11.530` -> `v2_literals_only` `11.161` (`-0.369`) -> `+tiered bigram` (`52.37%` hit rate) `9.967` (`-1.193`) -> `bigram_lz` (`+LZ77`) `9.371` (`-0.597`).
+- **Remote HTTP Range crossover (`benchmarks/bench_remote_range.py`, `cache_blocks=0`, `129.18 MB` FineWeb `o200k_base`, bit-exact verified):**
+  - `16K`-token random windows (`100` windows): `raw_http_range` fetches `6.554 MB`, `zstd_block_4k` fetches `3.764 MB`, `tokpack_remote` fetches `2.423 MB` (`-63.0%` vs raw). At `50 MB/s`, `tokpack_remote` hits `13.45 M tok/s` (`1.53x` faster than raw `8.81 M tok/s`); at `100 MB/s`, `16.99 M tok/s` (`1.21x` faster than raw `14.05 M tok/s`).
+  - `2K`-token unaligned windows (`200` windows, `4K` blocks): `zstd_block_4k` fetches `2.255 MB` (`+37.7%` MORE than raw `1.638 MB` due to `3x` read amp), while `tokpack_remote` still fetches `1.451 MB` (`-11.4%` vs raw).
+- **Hardening & Phase 2:**
+  - Added Unix parent-directory `fsync` after atomic rename (`crates/core/src/writer.rs`), transport-agnostic `TpkBlockDecoder` + PyO3 `_TpkBlockDecoder`, `python/tokpack/remote.py` (`open_remote`), Windows `x86_64` wheels in `.github/workflows/release.yml`, 500-case Rust-vs-Python differential fuzzing (`tests/python/test_differential_fuzz.py`, 100% agreement), and the FLOP-matched 3-arm Layer 2 Colab Pro notebook (`research/layer2_compressed_training/colab_layer2_bpb_vs_flops.ipynb`).
+
+## 2026-12-10 — Layer 2 Kickoff (Phase 0 Offline Gate) & Cross-Chat Project Memory
+
+- **Project memory:** Added `AGENTS.md` (and `CLAUDE.md` -> `@AGENTS.md`) at repo root so any agent chat immediately sees Layer 1 (`v0.2.0` done) and Layer 2 status, invariants, and gotchas. Excluded `research/**` from PyPI wheels in `pyproject.toml`.
+- **Layer 2 Phase 0 (`research/layer2/bench_phase0.py`, `20 MB` FineWeb train, `10 MB` disjoint val, SHA-256 bit-exact verified):**
+  - Arm A (`gpt2` BPE, `50,257` vocab): `2,263,983` tokens, `4.417` UTF-8 B/tok, `H0 = 10.98 b/tok`, `info_std = 4.25 bits`, `.tpk = 3.01 MB`.
+  - Arm B (`eiw_65k` static byte-prefix V2F, `65,536` vocab): `2,522,258` tokens (`+11.4%` longer), `3.965` UTF-8 B/tok, `H0 = 14.04 b/tok`, `info_std = 1.84 bits`, `.tpk = 4.04 MB`, `1.241x` implied attention FLOPs.
+- **Decision:** Killed naive unaligned static byte-prefix Tunstall in Phase 0 before any GPU spend. Moving to Phase 1 with matched-65k Standard BPE (Arm A), SuperBPE cross-whitespace BPE (Arm C), and context-conditioned 16-bit Equal-Info Windows (Arm B-v2).

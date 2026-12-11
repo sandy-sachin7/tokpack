@@ -6,10 +6,10 @@ use std::path::Path;
 use pyo3::buffer::{PyBuffer, ReadOnlyCell};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyDict};
+use pyo3::types::{PyByteArray, PyBytes, PyDict};
 use tokpack_core::{
     write_u16_file_with_codec, write_u32_file_with_codec, CodecId, Dtype, Header, TokpackError,
-    TpkReader,
+    TpkBlockDecoder, TpkReader,
 };
 
 trait TokenElem: Copy + Default + Sized {
@@ -512,10 +512,154 @@ impl PyTpkReader {
     }
 }
 
+fn extract_buffer_bytes(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    if let Ok(b) = obj.downcast::<PyBytes>() {
+        return Ok(b.as_bytes().to_vec());
+    }
+    let buf = PyBuffer::<u8>::get(obj)?;
+    buf.to_vec(py)
+}
+
+fn with_buffer_slice<R>(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    f: impl FnOnce(&[u8]) -> PyResult<R>,
+) -> PyResult<R> {
+    if let Ok(b) = obj.downcast::<PyBytes>() {
+        return f(b.as_bytes());
+    }
+    let bytes = extract_buffer_bytes(py, obj)?;
+    f(&bytes)
+}
+
+#[pyclass(frozen, name = "_TpkBlockDecoder")]
+struct PyTpkBlockDecoder {
+    inner: TpkBlockDecoder,
+}
+
+impl PyTpkBlockDecoder {
+    fn decode_block(&self, idx: u64, payload: &[u8]) -> Result<DecodedTokens, TokpackError> {
+        match self.inner.header().dtype {
+            Dtype::U16 => {
+                let mut out = Vec::new();
+                self.inner
+                    .decode_block_payload_u16(idx, payload, &mut out)?;
+                Ok(DecodedTokens::U16(out))
+            }
+            Dtype::U32 => {
+                let mut out = Vec::new();
+                self.inner
+                    .decode_block_payload_u32(idx, payload, &mut out)?;
+                Ok(DecodedTokens::U32(out))
+            }
+        }
+    }
+}
+
+#[pymethods]
+impl PyTpkBlockDecoder {
+    #[staticmethod]
+    fn parse_footer_offset(
+        py: Python<'_>,
+        tail8: &Bound<'_, PyAny>,
+        file_len: u64,
+    ) -> PyResult<u64> {
+        with_buffer_slice(py, tail8, |bytes| {
+            let arr: &[u8; 8] = bytes.try_into().map_err(|_| {
+                PyValueError::new_err(format!(
+                    "tail8 must be exactly 8 bytes, got {}",
+                    bytes.len()
+                ))
+            })?;
+            TpkBlockDecoder::parse_footer_offset(arr, file_len).map_err(map_tokpack_err)
+        })
+    }
+
+    #[new]
+    fn new(
+        py: Python<'_>,
+        header_and_model: &Bound<'_, PyAny>,
+        footer_index_bytes: &Bound<'_, PyAny>,
+        footer_offset: u64,
+        file_len: u64,
+    ) -> PyResult<Self> {
+        let inner = with_buffer_slice(py, header_and_model, |hm| {
+            with_buffer_slice(py, footer_index_bytes, |fi| {
+                TpkBlockDecoder::from_metadata_slices(hm, fi, footer_offset, file_len)
+                    .map_err(map_tokpack_err)
+            })
+        })?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn total_tokens(&self) -> u64 {
+        self.inner.header().total_tokens
+    }
+
+    #[getter]
+    fn num_blocks(&self) -> u64 {
+        self.inner.header().num_blocks
+    }
+
+    #[getter]
+    fn block_tokens(&self) -> u32 {
+        self.inner.header().block_tokens
+    }
+
+    #[getter]
+    fn dtype(&self) -> &'static str {
+        dtype_str(self.inner.header().dtype)
+    }
+
+    #[getter]
+    fn codec(&self) -> &'static str {
+        codec_str(self.inner.header().codec)
+    }
+
+    #[getter]
+    fn vocab_size(&self) -> u32 {
+        self.inner.header().vocab_size
+    }
+
+    #[getter]
+    fn prob_bits(&self) -> u8 {
+        self.inner.header().prob_bits
+    }
+
+    #[getter]
+    fn sha256(&self) -> String {
+        hex_sha256(&self.inner.header().sha256)
+    }
+
+    #[getter]
+    fn payload_start(&self) -> u64 {
+        self.inner.payload_start()
+    }
+
+    fn block_byte_range(&self, idx: u64) -> PyResult<(u64, u64)> {
+        self.inner.block_byte_range(idx).map_err(map_tokpack_err)
+    }
+
+    fn decode_block_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        idx: u64,
+        payload: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyByteArray>> {
+        let payload_vec = extract_buffer_bytes(py, payload)?;
+        let decoded = py
+            .allow_threads(|| self.decode_block(idx, &payload_vec))
+            .map_err(map_tokpack_err)?;
+        decoded.into_py_bytearray(py)
+    }
+}
+
 #[pymodule]
 fn _tokpack(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode_bin, m)?)?;
     m.add_function(wrap_pyfunction!(encode_bytes, m)?)?;
     m.add_class::<PyTpkReader>()?;
+    m.add_class::<PyTpkBlockDecoder>()?;
     Ok(())
 }

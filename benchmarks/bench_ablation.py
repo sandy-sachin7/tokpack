@@ -7,6 +7,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 import hashlib
+import heapq
 import json
 import mmap
 import os
@@ -25,6 +26,17 @@ import zstandard as zstd
 ABL_MAGIC = b"ABL1"
 ABL_HEADER_STRUCT = struct.Struct("<4sBBBBIIQQQ")  # 40 bytes
 TPK_HEADER_SIZE = 65
+RANS_L = 1 << 16
+
+V2_BASE_LIT = 80
+V2_K_DIRECT = 1024
+V2_BASE_BKT = 1104
+V2_EVENT_VOCAB_SIZE = 1160
+V2_EV_PROB_BITS = 13
+V2_COMPACT_TIER_MIN_TOKENS = 200_000
+V2_FULL_TIER_MIN_TOKENS = 2_000_000
+V2_COMPACT_TIERS: tuple[tuple[int, int], ...] = ((256, 32), (1024, 16))
+V2_FULL_TIERS: tuple[tuple[int, int], ...] = ((1024, 64), (3072, 32), (8192, 16))
 
 
 @dataclass
@@ -368,6 +380,505 @@ def _format_block_label(block_tokens: int) -> str:
     if block_tokens % 1024 == 0:
         return f"{block_tokens // 1024}k"
     return str(block_tokens)
+
+
+def _quantize_freq_model(counts: np.ndarray, prob_bits: int) -> tuple[np.ndarray, np.ndarray, int]:
+    """Exact replica of Rust `FreqModel::from_counts` quantization for `active <= scale / 4`."""
+    vocab_size = int(counts.size)
+    scale = 1 << prob_bits
+    active_syms = np.flatnonzero(counts > 0)
+    num_active = int(active_syms.size)
+    if num_active == 0:
+        return np.zeros(vocab_size + 1, dtype=np.uint32), np.zeros(vocab_size + 2, dtype=np.uint32), 0
+    if num_active > (scale // 4):
+        raise ValueError(
+            f"active symbol count {num_active} exceeds scale/4 ({scale // 4}) for prob_bits={prob_bits}"
+        )
+
+    active_counts = [int(counts[s]) for s in active_syms]
+    total = sum(active_counts)
+    raw_q = [(c * scale) // total for c in active_counts]
+    rems = [(c * scale) % total for c in active_counts]
+    freqs = [max(q, 1) for q in raw_q]
+    s_sum = sum(freqs)
+
+    if s_sum < scale:
+        eligible = [i for i, q in enumerate(raw_q) if q >= 1]
+        eligible.sort(key=lambda i: (-rems[i], -active_counts[i], int(active_syms[i])))
+        for i in eligible[: scale - s_sum]:
+            freqs[i] += 1
+    elif s_sum > scale:
+        heap = [(-freqs[i], -active_counts[i], int(active_syms[i]), i) for i in range(num_active) if freqs[i] > 1]
+        heapq.heapify(heap)
+        for _ in range(s_sum - scale):
+            neg_f, neg_c, sym, i = heapq.heappop(heap)
+            new_f = -neg_f - 1
+            freqs[i] = new_f
+            if new_f > 1:
+                heapq.heappush(heap, (-new_f, neg_c, sym, i))
+
+    full_freqs = np.zeros(vocab_size + 1, dtype=np.uint32)
+    full_freqs[active_syms] = np.asarray(freqs, dtype=np.uint32)
+    full_cdfs = np.zeros(vocab_size + 2, dtype=np.uint32)
+    full_cdfs[1:] = np.cumsum(full_freqs, dtype=np.uint32)
+    return full_freqs, full_cdfs, num_active
+
+
+def _encode_literal_events(ranks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Exact Stage-1 literal encoding: direct `< 1024` (`80..1103`) or log-bucketed (`1104..1159`)."""
+    n = int(ranks.size)
+    events = np.empty(n, dtype=np.uint16)
+    eb = np.zeros(n, dtype=np.uint8)
+    direct = ranks < V2_K_DIRECT
+    events[direct] = V2_BASE_LIT + ranks[direct].astype(np.uint16)
+    bkt = ~direct
+    if np.any(bkt):
+        r_b = ranks[bkt]
+        _, exp = np.frexp(r_b.astype(np.float64))
+        bl = exp - 1
+        eb_b = (bl - 2).astype(np.uint8)
+        sub = (r_b >> eb_b) & 3
+        events[bkt] = (V2_BASE_BKT + (bl - 10) * 4 + sub).astype(np.uint16)
+        eb[bkt] = eb_b
+    return events, eb
+
+
+def _simulate_v2_ev_rans_bytes(
+    events: np.ndarray,
+    ev_freqs: np.ndarray,
+    ev_cdfs: np.ndarray,
+    block_tokens: int,
+    prob_bits: int = V2_EV_PROB_BITS,
+) -> int:
+    """Compute exact 4-way 32-bit rANS payload bytes across all blocks for `events`."""
+    total_tokens = int(events.size)
+    if total_tokens == 0:
+        return 0
+
+    num_full = total_tokens // block_tokens
+    rem = total_tokens % block_tokens
+    num_blocks = num_full + (1 if rem > 0 else 0)
+    renorm_base = (RANS_L >> prob_bits) << 16
+    total_renorm_words = 0
+
+    def _scalar_block_words(blk: np.ndarray) -> int:
+        states = [RANS_L, RANS_L, RANS_L, RANS_L]
+        words = 0
+        for i in range(int(blk.size) - 1, -1, -1):
+            sym = int(blk[i])
+            freq = int(ev_freqs[sym])
+            cdf = int(ev_cdfs[sym])
+            lane = i & 3
+            x = states[lane]
+            x_max = renorm_base * freq
+            while x >= x_max:
+                words += 1
+                x >>= 16
+            states[lane] = ((x // freq) << prob_bits) + cdf + (x % freq)
+        return words
+
+    if num_full > 0:
+        if block_tokens % 4 == 0:
+            steps = block_tokens // 4
+            ev_3d = events[: num_full * block_tokens].reshape(num_full, steps, 4)
+            x = np.full((num_full, 4), RANS_L, dtype=np.uint64)
+            renorm_words = np.zeros((num_full, 4), dtype=np.uint64)
+            renorm_base_u64 = np.uint64(renorm_base)
+            for s in range(steps - 1, -1, -1):
+                sym = ev_3d[:, s, :]
+                freq = ev_freqs[sym].astype(np.uint64)
+                cdf = ev_cdfs[sym].astype(np.uint64)
+                x_max = renorm_base_u64 * freq
+                cond = x >= x_max
+                while np.any(cond):
+                    renorm_words += cond
+                    x = np.where(cond, x >> 16, x)
+                    cond = x >= x_max
+                x = ((x // freq) << prob_bits) + cdf + (x % freq)
+            total_renorm_words += int(renorm_words.sum())
+        else:
+            for b in range(num_full):
+                total_renorm_words += _scalar_block_words(events[b * block_tokens : (b + 1) * block_tokens])
+
+    if rem > 0:
+        total_renorm_words += _scalar_block_words(events[num_full * block_tokens :])
+
+    return num_blocks * 20 + total_renorm_words * 2
+
+
+def _build_exact_bigram_table(
+    tokens: np.ndarray,
+    rank_to_tok: np.ndarray,
+    vocab_size: int,
+    np_dtype: np.dtype[Any],
+    work_dir: Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int, int]:
+    """Build exact tiered `BigramTable` and measure exact serialized model bytes."""
+    total_tokens = int(tokens.size)
+    if total_tokens < V2_COMPACT_TIER_MIN_TOKENS or vocab_size == 0 or rank_to_tok.size == 0:
+        empty_i32 = np.full(vocab_size, -1, dtype=np.int32)
+        empty_u64 = np.empty(0, dtype=np.uint64)
+        empty_u8 = np.empty(0, dtype=np.uint8)
+        return empty_i32, empty_u64, empty_u8, 0, 0, 0
+
+    tiers = V2_COMPACT_TIERS if total_tokens < V2_FULL_TIER_MIN_TOKENS else V2_FULL_TIERS
+    tok_to_slot = np.full(vocab_size, -1, dtype=np.int32)
+    slot_k_list: list[int] = []
+    slot_to_prev: list[int] = []
+    rank_off = 0
+    for tier_count, k in tiers:
+        end = min(rank_off + tier_count, int(rank_to_tok.size))
+        for tok in rank_to_tok[rank_off:end]:
+            tok_int = int(tok)
+            tok_to_slot[tok_int] = len(slot_k_list)
+            slot_k_list.append(k)
+            slot_to_prev.append(tok_int)
+        rank_off = end
+        if rank_off >= int(rank_to_tok.size):
+            break
+
+    slot_k_arr = np.asarray(slot_k_list, dtype=np.int32)
+    slot_to_prev_arr = np.asarray(slot_to_prev, dtype=np.uint32)
+
+    prev_slots = tok_to_slot[tokens[:-1]]
+    mask = prev_slots >= 0
+    keys = (prev_slots[mask].astype(np.uint64) << 24) | tokens[1:][mask].astype(np.uint64)
+    uniq_keys, pair_counts = np.unique(keys, return_counts=True)
+    slots = uniq_keys >> 24
+    nexts = uniq_keys & 0xFFFFFF
+    order = np.lexsort((nexts, -pair_counts, slots))
+    s_slots = slots[order]
+    s_nexts = nexts[order]
+
+    change = np.flatnonzero(s_slots[1:] != s_slots[:-1]) + 1
+    starts = np.concatenate(([0], change))
+    ends = np.concatenate((change, [s_slots.size]))
+    group_slots = s_slots[starts]
+
+    rows_by_prev: dict[int, np.ndarray] = {}
+    chosen_key_parts: list[np.ndarray] = []
+    chosen_rank_parts: list[np.ndarray] = []
+    for g_idx in range(int(group_slots.size)):
+        sl = int(group_slots[g_idx])
+        k = int(slot_k_arr[sl])
+        st = int(starts[g_idx])
+        en = min(int(ends[g_idx]), st + k)
+        row_nexts = s_nexts[st:en]
+        prev_tok = int(slot_to_prev_arr[sl])
+        rows_by_prev[prev_tok] = row_nexts.astype(np.uint32)
+        row_len = en - st
+        chosen_key_parts.append((np.uint64(sl) << 24) | row_nexts.astype(np.uint64))
+        chosen_rank_parts.append(np.arange(row_len, dtype=np.uint8))
+
+    if not rows_by_prev:
+        empty_u64 = np.empty(0, dtype=np.uint64)
+        empty_u8 = np.empty(0, dtype=np.uint8)
+        return tok_to_slot, empty_u64, empty_u8, 0, 0, 0
+
+    table_keys = np.concatenate(chosen_key_parts)
+    table_ranks = np.concatenate(chosen_rank_parts)
+    key_order = np.argsort(table_keys, kind="mergesort")
+    table_keys = table_keys[key_order]
+    table_ranks = table_ranks[key_order]
+
+    packed_entries_list: list[np.ndarray] = [rows_by_prev[pt] for pt in sorted(rows_by_prev)]
+    packed_entries = np.concatenate(packed_entries_list).astype(np_dtype, copy=False)
+    num_rows = len(rows_by_prev)
+    num_entries = int(packed_entries.size)
+
+    # `BigramLzModel::write_to` encodes `packed_entries` via `FreqModel(prob_bits=14)` + single-block rANS.
+    bg_tpk = work_dir / "bg_entries_model.tpk"
+    tokpack.encode_array(
+        packed_entries,
+        bg_tpk,
+        vocab_size=vocab_size,
+        block_tokens=num_entries,
+        codec="rans_order0",
+    )
+    # Strip RansOrder0 container framing (65B header + 16B index + 8B footer_offset = 89B) and add 4B `bg_rans_len`.
+    bg_model_rans_bytes = bg_tpk.stat().st_size - (TPK_HEADER_SIZE + 16 + 8) + 4
+    elem_bytes = np_dtype.itemsize
+    bigram_section_bytes = num_rows * (elem_bytes + 1) + bg_model_rans_bytes
+    return tok_to_slot, table_keys, table_ranks, num_rows, num_entries, bigram_section_bytes
+
+
+def _simulate_v2_stage2(
+    *,
+    events: np.ndarray,
+    eb: np.ndarray,
+    num_ranks: int,
+    elem_bytes: int,
+    block_tokens: int,
+    bigram_rows: int,
+    bigram_entries: int,
+    bigram_section_bytes: int,
+) -> dict[str, Any]:
+    """Compute exact `.tpk` v2 container size and breakdown for a simulated Stage-1 event stream."""
+    total_tokens = int(events.size)
+    num_blocks = (total_tokens + block_tokens - 1) // block_tokens
+
+    ev_counts = np.bincount(events, minlength=V2_EVENT_VOCAB_SIZE)
+    ev_freqs, ev_cdfs, num_active_ev = _quantize_freq_model(ev_counts, V2_EV_PROB_BITS)
+    ev_rans_bytes = _simulate_v2_ev_rans_bytes(events, ev_freqs, ev_cdfs, block_tokens, V2_EV_PROB_BITS)
+
+    # Each block flushes `extra_bits` via `BitWriter::finish()` to a byte boundary.
+    num_full = total_tokens // block_tokens
+    rem = total_tokens % block_tokens
+    if num_full > 0:
+        blk_eb = eb[: num_full * block_tokens].reshape(num_full, block_tokens).sum(axis=1, dtype=np.int64)
+        extra_bits_bytes = int(((blk_eb + 7) // 8).sum())
+    else:
+        extra_bits_bytes = 0
+    if rem > 0:
+        extra_bits_bytes += (int(eb[num_full * block_tokens :].sum(dtype=np.int64)) + 7) // 8
+
+    block_headers_bytes = num_blocks * 16
+    payload_bytes = block_headers_bytes + ev_rans_bytes + extra_bits_bytes
+
+    rank_table_bytes = 4 + num_ranks * elem_bytes
+    bigram_header_bytes = 8  # num_rows (u32) + num_entries (u32)
+    ev_model_bytes = 4 + num_active_ev * 8
+    dist_model_bytes = 4  # num_active = 0 when num_lz = 0
+    model_overhead_bytes = (
+        rank_table_bytes + bigram_header_bytes + bigram_section_bytes + ev_model_bytes + dist_model_bytes
+    )
+    index_bytes = (num_blocks + 1) * 8 + 8
+    total_size_bytes = TPK_HEADER_SIZE + model_overhead_bytes + payload_bytes + index_bytes
+
+    bigram_hits = int(np.count_nonzero(events < 64))
+    direct_lits = int(np.count_nonzero((events >= V2_BASE_LIT) & (events < V2_BASE_BKT)))
+    bucketed_lits = int(np.count_nonzero(events >= V2_BASE_BKT))
+
+    return {
+        "size_bytes": total_size_bytes,
+        "overhead_bytes": model_overhead_bytes,
+        "index_bytes": index_bytes,
+        "payload_bytes": payload_bytes,
+        "ev_rans_bytes": ev_rans_bytes,
+        "extra_bits_bytes": extra_bits_bytes,
+        "block_headers_bytes": block_headers_bytes,
+        "rank_table_bytes": rank_table_bytes,
+        "bigram_section_bytes": bigram_section_bytes,
+        "ev_model_bytes": ev_model_bytes,
+        "bigram_rows": bigram_rows,
+        "bigram_entries": bigram_entries,
+        "bigram_hit_pct": (bigram_hits / total_tokens) * 100.0,
+        "direct_lit_pct": (direct_lits / total_tokens) * 100.0,
+        "bucketed_lit_pct": (bucketed_lits / total_tokens) * 100.0,
+    }
+
+
+def run_component_ablation(
+    *,
+    input_path: Path,
+    dtype_name: str,
+    vocab_size: int,
+    block_tokens: int,
+) -> dict[str, Any]:
+    """Run internal `tokpack` component ablation on `--input`."""
+    np_dtype, elem_bytes, _, _ = _dtype_info(dtype_name)
+    raw_bytes = input_path.stat().st_size
+    if raw_bytes == 0:
+        raise ValueError(f"input file is empty: {input_path}")
+    if raw_bytes % elem_bytes != 0:
+        raise ValueError(
+            f"input size ({raw_bytes} B) is not a multiple of {dtype_name} ({elem_bytes} B)"
+        )
+
+    tokens = np.fromfile(input_path, dtype=np_dtype)
+    total_tokens = int(tokens.size)
+    if int(tokens.max()) >= vocab_size:
+        raise ValueError(f"token id {int(tokens.max())} >= --vocab-size {vocab_size}")
+    raw_sha256 = hashlib.sha256(memoryview(tokens).cast("B")).hexdigest()
+    num_blocks = (total_tokens + block_tokens - 1) // block_tokens
+
+    rank_to_tok, _, remapped_ranks = _build_frequency_rank_map(tokens, vocab_size, np_dtype)
+    lit_events, lit_eb = _encode_literal_events(remapped_ranks)
+
+    records: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="tokzip_components_") as tmp_dir_str:
+        work_dir = Path(tmp_dir_str)
+
+        # 1. raw (measured)
+        raw_ok = _verify_raw_file(input_path, raw_sha256)
+        records.append(
+            {
+                "codec": "raw",
+                "kind": "measured (raw)",
+                "size_bytes": raw_bytes,
+                "overhead_bytes": 0,
+                "index_bytes": 0,
+                "encode_s": 0.0,
+                "sha256_ok": raw_ok,
+                "details": {},
+            }
+        )
+
+        # 2. tokpack (rans_order0, CodecId=1) (measured .tpk)
+        v1_path = work_dir / "shard_v1.tpk"
+        t0 = time.perf_counter()
+        tokpack.encode_bin(
+            input_path,
+            v1_path,
+            dtype_name,
+            vocab_size=vocab_size,
+            block_tokens=block_tokens,
+            codec="rans_order0",
+        )
+        v1_enc_s = time.perf_counter() - t0
+        v1_ok, v1_ovh, v1_idx = _verify_tokpack_shard(v1_path, raw_sha256)
+        records.append(
+            {
+                "codec": "tokpack (rans_order0, CodecId=1)",
+                "kind": "measured (.tpk)",
+                "size_bytes": v1_path.stat().st_size,
+                "overhead_bytes": v1_ovh,
+                "index_bytes": v1_idx,
+                "encode_s": v1_enc_s,
+                "sha256_ok": v1_ok,
+                "details": {},
+            }
+        )
+
+        # 3. v2_literals_only (Stage 1+2 simulation, no bigram, no LZ77)
+        t0 = time.perf_counter()
+        lit_sim = _simulate_v2_stage2(
+            events=lit_events,
+            eb=lit_eb,
+            num_ranks=int(rank_to_tok.size),
+            elem_bytes=elem_bytes,
+            block_tokens=block_tokens,
+            bigram_rows=0,
+            bigram_entries=0,
+            bigram_section_bytes=0,
+        )
+        lit_sim_s = time.perf_counter() - t0
+        records.append(
+            {
+                "codec": "v2_literals_only (sim: rank+log-bucket+rANS)",
+                "kind": "simulated (Stage-2)",
+                "size_bytes": int(lit_sim["size_bytes"]),
+                "overhead_bytes": int(lit_sim["overhead_bytes"]),
+                "index_bytes": int(lit_sim["index_bytes"]),
+                "encode_s": lit_sim_s,
+                "sha256_ok": None,
+                "details": lit_sim,
+            }
+        )
+
+        # 4. v2_literals_plus_bigram (Stage 1+2 simulation, tiered bigram enabled, no LZ77)
+        t0 = time.perf_counter()
+        tok_to_slot, table_keys, table_ranks, bg_rows, bg_entries, bg_sec_bytes = _build_exact_bigram_table(
+            tokens, rank_to_tok, vocab_size, np_dtype, work_dir
+        )
+        bg_events = lit_events.copy()
+        bg_eb = lit_eb.copy()
+        if table_keys.size > 0 and total_tokens > 1:
+            prev_slots = tok_to_slot[tokens[:-1]]
+            valid_pos = prev_slots >= 0
+            # Position 0 in each block never uses bigram lookup (`if pos > 0`).
+            pos_indices = np.arange(1, total_tokens, dtype=np.int64)
+            valid_pos &= (pos_indices % block_tokens) != 0
+            if np.any(valid_pos):
+                cand_keys = (prev_slots[valid_pos].astype(np.uint64) << 24) | tokens[1:][valid_pos].astype(np.uint64)
+                idx = np.searchsorted(table_keys, cand_keys)
+                clamped = np.minimum(idx, table_keys.size - 1)
+                hits = (idx < table_keys.size) & (table_keys[clamped] == cand_keys)
+                hit_positions = pos_indices[valid_pos][hits]
+                bg_events[hit_positions] = table_ranks[clamped[hits]].astype(np.uint16)
+                bg_eb[hit_positions] = 0
+
+        bg_sim = _simulate_v2_stage2(
+            events=bg_events,
+            eb=bg_eb,
+            num_ranks=int(rank_to_tok.size),
+            elem_bytes=elem_bytes,
+            block_tokens=block_tokens,
+            bigram_rows=bg_rows,
+            bigram_entries=bg_entries,
+            bigram_section_bytes=bg_sec_bytes,
+        )
+        bg_sim_s = time.perf_counter() - t0
+        records.append(
+            {
+                "codec": "v2_literals_plus_bigram (sim: +tiered bigram)",
+                "kind": "simulated (Stage-2)",
+                "size_bytes": int(bg_sim["size_bytes"]),
+                "overhead_bytes": int(bg_sim["overhead_bytes"]),
+                "index_bytes": int(bg_sim["index_bytes"]),
+                "encode_s": bg_sim_s,
+                "sha256_ok": None,
+                "details": bg_sim,
+            }
+        )
+
+        # 5. tokpack (bigram_lz, CodecId=2) (measured .tpk)
+        v2_path = work_dir / "shard_v2.tpk"
+        t0 = time.perf_counter()
+        tokpack.encode_bin(
+            input_path,
+            v2_path,
+            dtype_name,
+            vocab_size=vocab_size,
+            block_tokens=block_tokens,
+            codec="bigram_lz",
+        )
+        v2_enc_s = time.perf_counter() - t0
+        v2_ok, v2_ovh, v2_idx = _verify_tokpack_shard(v2_path, raw_sha256)
+        v2_bytes = v2_path.stat().st_size
+        records.append(
+            {
+                "codec": "tokpack (bigram_lz, CodecId=2)",
+                "kind": "measured (.tpk)",
+                "size_bytes": v2_bytes,
+                "overhead_bytes": v2_ovh,
+                "index_bytes": v2_idx,
+                "encode_s": v2_enc_s,
+                "sha256_ok": v2_ok,
+                "details": {},
+            }
+        )
+
+    results: list[dict[str, Any]] = []
+    prev_bpt: float | None = None
+    for rec in records:
+        sz = int(rec["size_bytes"])
+        ovh = int(rec["overhead_bytes"])
+        bpt = (sz * 8.0) / total_tokens
+        delta_bpt = None if prev_bpt is None else (bpt - prev_bpt)
+        prev_bpt = bpt
+        results.append(
+            {
+                "codec": str(rec["codec"]),
+                "kind": str(rec["kind"]),
+                "size_bytes": sz,
+                "size_mb": sz / 1e6,
+                "pct_raw": (sz / raw_bytes) * 100.0,
+                "bits_per_token": bpt,
+                "delta_bits_per_token": delta_bpt,
+                "overhead_bytes": ovh,
+                "overhead_kib": ovh / 1024.0,
+                "index_bytes": int(rec["index_bytes"]),
+                "vs_tokpack_pct": ((sz / v2_bytes) - 1.0) * 100.0,
+                "encode_s": float(rec["encode_s"]),
+                "sha256_ok": rec["sha256_ok"],
+                "details": rec["details"],
+            }
+        )
+
+    return {
+        "mode": "components",
+        "input": str(input_path),
+        "dtype": dtype_name,
+        "vocab_size": vocab_size,
+        "active_vocab": int(rank_to_tok.size),
+        "total_tokens": total_tokens,
+        "raw_bytes": raw_bytes,
+        "raw_sha256": raw_sha256,
+        "block_tokens": block_tokens,
+        "num_blocks": num_blocks,
+        "results": results,
+    }
 
 
 def run_ablation(
@@ -734,6 +1245,48 @@ def _print_markdown(payload: dict[str, Any]) -> None:
     print()
 
 
+def _print_components_markdown(payload: dict[str, Any]) -> None:
+    print(
+        f"### Component Ablation: `{payload['input']}` "
+        f"(dtype=`{payload['dtype']}`, vocab={payload['vocab_size']:,}, "
+        f"active={payload['active_vocab']:,}, tokens={payload['total_tokens']:,}, "
+        f"blocks={payload['num_blocks']:,} @ {payload['block_tokens']} tok/blk)"
+    )
+    print(
+        f"- Raw SHA-256: `{payload['raw_sha256']}` | "
+        f"Block index: `{payload['num_blocks'] * 8 + 16:,} B` "
+        f"({(payload['num_blocks'] * 8 + 16) / 1024.0:.1f} KiB)"
+    )
+    print()
+    print(
+        "| Stage / Codec | Kind | Size (MB, 1e6 B) | % Raw | bits/tok | "
+        "Delta (bits/tok) | Model Overhead (KiB) | vs bigram_lz (%) | SHA-256 |"
+    )
+    print("|---|---|---:|---:|---:|---:|---:|---:|:---:|")
+    for r in payload["results"]:
+        sha_val = r["sha256_ok"]
+        sha_str = "N/A (sim)" if sha_val is None else ("PASS" if sha_val else "FAIL")
+        delta_str = "-" if r["delta_bits_per_token"] is None else f"{r['delta_bits_per_token']:+.3f}"
+        vs_tpk = f"{r['vs_tokpack_pct']:+.2f}%"
+        print(
+            f"| {r['codec']} | {r['kind']} | {r['size_mb']:.3f} | {r['pct_raw']:.2f}% | "
+            f"{r['bits_per_token']:.3f} | {delta_str} | {r['overhead_kib']:.1f} | {vs_tpk} | {sha_str} |"
+        )
+    print()
+    for r in payload["results"]:
+        d = r.get("details") or {}
+        if d:
+            print(
+                f"- `{r['codec']}`: direct_lit={d['direct_lit_pct']:.2f}%, "
+                f"bucketed_lit={d['bucketed_lit_pct']:.2f}%, "
+                f"bigram_hit={d['bigram_hit_pct']:.2f}%, "
+                f"ev_rans={d['ev_rans_bytes'] / 1e6:.3f} MB, "
+                f"extra_bits={d['extra_bits_bytes'] / 1e6:.3f} MB, "
+                f"bigram_rows={d['bigram_rows']:,}, bigram_entries={d['bigram_entries']:,}"
+            )
+    print()
+
+
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Council P0 ablation benchmark: frequency-rank remap + ULEB128 + zstd_dict vs tokpack."
@@ -754,6 +1307,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=min(16, os.cpu_count() or 4),
         help="Worker threads for parallel block zstd compression",
     )
+    parser.add_argument(
+        "--components",
+        action="store_true",
+        help="Isolate tokpack's own internal stages (rans_order0 -> v2_literals_only -> v2_literals_plus_bigram -> bigram_lz)",
+    )
     parser.add_argument("--json", type=Path, default=None, help="Optional path to write JSON results")
     return parser.parse_args(argv)
 
@@ -769,21 +1327,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.zstd_dict_kb <= 0:
         raise ValueError("--zstd-dict-kb must be > 0")
 
-    payload = run_ablation(
-        input_path=args.input,
-        dtype_name=args.dtype,
-        vocab_size=args.vocab_size,
-        block_tokens=args.block_tokens,
-        zstd_dict_kb=args.zstd_dict_kb,
-        workers=max(1, args.workers),
-    )
-    _print_markdown(payload)
+    if args.components:
+        payload = run_component_ablation(
+            input_path=args.input,
+            dtype_name=args.dtype,
+            vocab_size=args.vocab_size,
+            block_tokens=args.block_tokens,
+        )
+        _print_components_markdown(payload)
+    else:
+        payload = run_ablation(
+            input_path=args.input,
+            dtype_name=args.dtype,
+            vocab_size=args.vocab_size,
+            block_tokens=args.block_tokens,
+            zstd_dict_kb=args.zstd_dict_kb,
+            workers=max(1, args.workers),
+        )
+        _print_markdown(payload)
 
     if args.json is not None:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
-    if not all(r["sha256_ok"] for r in payload["results"]):
+    if not all(r["sha256_ok"] is not False for r in payload["results"]):
         print("ERROR: one or more baselines failed SHA-256 verification", file=sys.stderr)
         return 1
     return 0
