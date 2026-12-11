@@ -411,3 +411,15 @@ Raw UTF-8 text compression baselines (`150.30 MB` UTF-8, single-core `o200k_base
   - Arm A (`gpt2` BPE, `50,257` vocab): `2,263,983` tokens, `4.417` UTF-8 B/tok, `H0 = 10.98 b/tok`, `info_std = 4.25 bits`, `.tpk = 3.01 MB`.
   - Arm B (`eiw_65k` static byte-prefix V2F, `65,536` vocab): `2,522,258` tokens (`+11.4%` longer), `3.965` UTF-8 B/tok, `H0 = 14.04 b/tok`, `info_std = 1.84 bits`, `.tpk = 4.04 MB`, `1.241x` implied attention FLOPs.
 - **Decision:** Killed naive unaligned static byte-prefix Tunstall in Phase 0 before any GPU spend. Moving to Phase 1 with matched-65k Standard BPE (Arm A), SuperBPE cross-whitespace BPE (Arm C), and context-conditioned 16-bit Equal-Info Windows (Arm B-v2).
+
+### Layer 2 FLOP-matched L4 GPU benchmark (2026-12-11)
+
+Ran [research/layer2_compressed_training/colab_layer2_bpb_vs_flops.ipynb](research/layer2_compressed_training/colab_layer2_bpb_vs_flops.ipynb) on Colab Pro NVIDIA L4 (`bf16`, `50m` scale, `TARGET_FLOPS = 2.00e+16`, FineWeb `.tpk` shards):
+
+| Arm | Params | Seq Reduction | Peak VRAM (GiB) | Wall Time (s) | Bytes/s | Val BPB @ 2e16 FLOPs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Arm A (Baseline BPE) | 51,430,400 | baseline | 7.35 | 1189.3 | 209,752 | **1.5998** |
+| Arm B (Bigram Super-Tokens) | 59,819,008 | -23.9% | 8.98 | 1239.5 | 233,199 | 1.7148 |
+| Arm C (2-Token Patch GPT) | 53,956,096 | -50.0% | 6.70 | 1389.4 | 250,033 | 1.7359 |
+
+- **Conclusion:** Negative result on naive Layer 2 compressed-domain training at 50M scale. Arm B increased VRAM (`+22.2%`) and lost `0.1150` BPB due to `8.39M` under-trained sparse embedding/head parameters; Arm C cut VRAM (`-8.8%`) and raised byte throughput (`+19.2%`) but lost `0.1361` BPB from halving per-token backbone compute with a fixed stride. Keeping product focus on `tokpack` Layer 1 lossless storage and remote range streaming (`0.0000` BPB loss).

@@ -24,3 +24,18 @@ All three arms train from scratch on identical FineWeb (`kjj0/fineweb10B-gpt2`) 
 1. Open [colab_layer2_bpb_vs_flops.ipynb](https://colab.research.google.com/github/sandy-sachin7/tokpack/blob/main/research/layer2_compressed_training/colab_layer2_bpb_vs_flops.ipynb) in Colab Pro.
 2. Select an **L4** (`50m` default) or **A100** (`50m` or set `MODEL_SCALE = "124m"` in Cell 5).
 3. Run all cells to log BPB against FLOPs, peak CUDA VRAM, wall-clock seconds, UTF-8 bytes/sec, and export `/content/layer2_results.json`.
+
+## Measured results (NVIDIA L4, bf16, `50m`, `TARGET_FLOPS = 2.00e+16`)
+
+| Arm | Param Count | Seq Reduction | Peak VRAM (GiB) | Wall Time (s) | Bytes/s | Val BPB @ Matched FLOPs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Arm A (Baseline BPE) | 51,430,400 | baseline | 7.35 | 1189.3 | 209,752 | **1.5998** |
+| Arm B (Bigram Super-Tokens) | 59,819,008 | -23.9% | 8.98 | 1239.5 | 233,199 | 1.7148 |
+| Arm C (2-Token Patch GPT) | 53,956,096 | -50.0% | 6.70 | 1389.4 | 250,033 | 1.7359 |
+
+### Findings
+
+- **Falsified as a lossless training speedup at 50M / `2e16` FLOPs:** Both Arm B (`+0.1150` BPB) and Arm C (`+0.1361` BPB) degraded held-out byte-level BPB substantially relative to standard BPE at matched training FLOPs.
+- **Arm B:** Adding 16,384 super-tokens added 8,388,608 sparse embedding/LM-head parameters (`+16.3%` total params), increasing peak VRAM by `+22.2%` while under-training the new rows at `2e16` FLOPs.
+- **Arm C:** Halving backbone sequence length cut peak VRAM by `-8.8%` (`6.70` vs `7.35 GiB`) and raised raw UTF-8 throughput by `+19.2%` (`250,033` vs `209,752` B/s), but halving per-token backbone compute with a fixed 2-token stride hurt BPB on a capacity-limited 50M model.
+- **Direction:** Keep `tokpack` focused on lossless Layer 1 storage and coalesced remote streaming (`0.0000` BPB loss). Do not build custom compressed-domain trainers on static bigram merges or fixed-stride patching; any future Layer 2 work should test entropy-adaptive patching or 1B+ scale where KV-cache and attention dominate.
