@@ -1,6 +1,8 @@
 # tokpack
 
 [![CI](https://github.com/sandy-sachin7/tokpack/actions/workflows/ci.yml/badge.svg)](https://github.com/sandy-sachin7/tokpack/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/tokpack.svg)](https://pypi.org/project/tokpack/)
+[![crates.io](https://img.shields.io/crates/v/tokpack-core.svg)](https://crates.io/crates/tokpack-core)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust MSRV 1.80](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](Cargo.toml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
