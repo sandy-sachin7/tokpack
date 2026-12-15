@@ -155,6 +155,17 @@ Measured over a bandwidth-throttled local HTTP/1.1 `Range` server (`cache_blocks
 
 On small unaligned `2K`-token windows across `4K` blocks (`200` windows), `3x` block read amplification makes `zstd_block_4k` fetch `+37.7%` *more* bytes than raw (`2.26` versus `1.64 MB`), while `tokpack_remote` still fetches `-11.4%` fewer bytes than raw (`1.45 MB`).
 
+Live internet concurrency test from a Google Cloud Colab VM (`2` vCPUs, `28.9 MB/s` HF Hub link) against [`SANTHOSHSACHIN/fineweb-tokpack-sample`](https://huggingface.co/datasets/SANTHOSHSACHIN/fineweb-tokpack-sample) (`cache_blocks=0`, `16K`-token random windows, `100%` bit-exact verified against local decode):
+
+| Threads | Windows (`16K`) | HTTP Reqs | Egress (MB) | Raw `u32` (MB) | Saved | p50 (ms) | p95 (ms) | p99 (ms) | Agg M tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 10 | 10 | 0.24 | 0.66 | `-63.4%` | 248.7 | 303.5 | 333.0 | 0.05 |
+| 4 | 40 | 40 | 0.97 | 2.62 | `-63.0%` | 228.0 | 494.4 | 597.2 | 0.18 |
+| 8 | 80 | 80 | 1.94 | 5.24 | `-62.9%` | 214.3 | 293.0 | 471.9 | 0.35 |
+| 16 | 160 | 160 | 3.90 | 10.49 | `-62.8%` | 215.4 | 315.6 | 511.3 | 0.65 |
+
+Zero-download time-to-first-16K-batch was `1.42s` (`4` HTTP requests, `2.19 MB` including the 1-time model header), and `16` concurrent readers scaled cleanly to `0.65 M tok/s` with flat `215 ms` p50 latency and exact 1:1 coalesced HTTP requests per window.
+
 ### Shard-size scaling (FineWeb `o200k_base`, `uint32`, 4K blocks)
 
 Each `.tpk` shard embeds its own model section (~`850 to 960 KB` compressed on 200k-vocab `uint32` shards). Use shards of at least `10M` tokens (`40 MB` raw) to amortize model overhead.
