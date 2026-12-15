@@ -10,6 +10,7 @@ import re
 import socket
 import ssl
 import threading
+import time
 from typing import Any, overload
 import urllib.parse
 
@@ -19,6 +20,7 @@ from . import _tokpack
 
 _MAX_REDIRECTS = 5
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
 _INITIAL_SUFFIX_BYTES = 65_536
 _INITIAL_MODEL_WINDOW_BYTES = 2 * 1024 * 1024
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.IGNORECASE)
@@ -84,14 +86,30 @@ class _HttpRangeClient:
         headers: Mapping[str, str] | None = None,
         timeout: float = 30.0,
         allow_full_download: bool = False,
+        max_retries: int = 3,
+        retry_backoff: float = 0.25,
+        verify_etag: bool = True,
     ) -> None:
         _validate_url(url)
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
             raise ValueError(f"timeout must be > 0, got {timeout!r}")
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise ValueError(f"max_retries must be >= 0, got {max_retries!r}")
+        if (
+            isinstance(retry_backoff, bool)
+            or not isinstance(retry_backoff, (int, float))
+            or retry_backoff < 0
+        ):
+            raise ValueError(f"retry_backoff must be >= 0, got {retry_backoff!r}")
 
         self._target_url = url
         self._timeout = float(timeout)
         self._allow_full_download = bool(allow_full_download)
+        self._max_retries = max_retries
+        self._retry_backoff = float(retry_backoff)
+        self._verify_etag = bool(verify_etag)
+        self._etag: str | None = None
+        self._expected_total_len: int | None = None
         self._headers: dict[str, str] = (
             {str(k): str(v) for k, v in headers.items()} if headers is not None else {}
         )
@@ -161,6 +179,13 @@ class _HttpRangeClient:
             merged[k] = v
         merged["Range"] = range_header
         merged["Connection"] = "keep-alive"
+        if (
+            self._verify_etag
+            and self._etag is not None
+            and not self._etag.startswith("W/")
+            and "if-match" not in seen_lower
+        ):
+            merged["If-Match"] = self._etag
         return merged
 
     def _drop_auth_headers_locked(self) -> None:
@@ -180,7 +205,8 @@ class _HttpRangeClient:
 
             resp: http.client.HTTPResponse | None = None
             body = b""
-            for attempt in range(2):
+            max_attempts = self._max_retries + 1
+            for attempt in range(max_attempts):
                 conn = self._ensure_conn_locked(parsed)
                 try:
                     conn.request("GET", target, headers=req_headers)
@@ -195,11 +221,24 @@ class _HttpRangeClient:
                         )
                     body = resp.read()
                     self.bytes_fetched += len(body)
+                    if resp.status in _TRANSIENT_STATUSES and attempt + 1 < max_attempts:
+                        if resp.will_close or (resp.getheader("Connection") or "").lower() == "close":
+                            self._close_conn_locked()
+                        delay = self._retry_backoff * (2**attempt)
+                        ra = resp.getheader("Retry-After")
+                        if ra is not None and ra.isdigit():
+                            delay = min(float(int(ra)), 5.0)
+                        if delay > 0:
+                            time.sleep(delay)
+                        continue
                     break
                 except _RECONNECT_ERRORS:
                     self._close_conn_locked()
-                    if attempt == 1:
+                    if attempt + 1 >= max_attempts:
                         raise
+                    delay = self._retry_backoff * (2**attempt)
+                    if delay > 0:
+                        time.sleep(delay)
                 except Exception:
                     self._close_conn_locked()
                     raise
@@ -230,6 +269,25 @@ class _HttpRangeClient:
                 self._target_url = next_url
                 continue
 
+            if resp.status == 412:
+                raise OSError(
+                    f"remote object changed mid-session (HTTP 412 Precondition Failed "
+                    f"for If-Match {self._etag!r}) from {current_url}"
+                )
+
+            if resp.status in (200, 206) and self._verify_etag:
+                etag_hdr = resp.getheader("ETag")
+                if etag_hdr is not None:
+                    etag_val = etag_hdr.strip()
+                    if etag_val:
+                        if self._etag is None:
+                            self._etag = etag_val
+                        elif etag_val != self._etag:
+                            raise OSError(
+                                f"remote object ETag changed mid-session "
+                                f"({self._etag!r} -> {etag_val!r}) from {current_url}"
+                            )
+
             return resp.status, resp.reason, resp, body, current_url
 
         raise OSError(f"exceeded maximum HTTP redirects ({_MAX_REDIRECTS})")
@@ -239,11 +297,32 @@ class _HttpRangeClient:
             raise ValueError(f"invalid byte range [{start}, {end_inclusive}]")
         expected_len = end_inclusive - start + 1
         with self._lock:
-            status, reason, _, body, req_url = self._send_range_locked(
+            status, reason, resp, body, req_url = self._send_range_locked(
                 f"bytes={start}-{end_inclusive}"
             )
 
         if status == 206:
+            cr = resp.getheader("Content-Range")
+            if cr is not None:
+                match = _CONTENT_RANGE_RE.match(cr.strip())
+                if match is None:
+                    raise OSError(f"unparseable Content-Range {cr!r} from {req_url}")
+                cr_start = int(match.group(1))
+                cr_end = int(match.group(2))
+                cr_total = int(match.group(3))
+                if cr_start != start or cr_end != end_inclusive:
+                    raise OSError(
+                        f"mismatched 206 Content-Range {cr!r} from {req_url}: "
+                        f"expected bytes {start}-{end_inclusive}"
+                    )
+                if (
+                    self._expected_total_len is not None
+                    and cr_total != self._expected_total_len
+                ):
+                    raise OSError(
+                        f"remote object size changed mid-session "
+                        f"({self._expected_total_len} -> {cr_total}) from {req_url}"
+                    )
             if len(body) != expected_len:
                 raise OSError(
                     f"mismatched 206 Partial Content length from {req_url}: "
@@ -289,10 +368,12 @@ class _HttpRangeClient:
                 raise OSError(
                     f"invalid suffix Content-Range {cr!r} (body_len={len(body)}) from {req_url}"
                 )
+            self._expected_total_len = total_len
             return body, total_len
 
         if status == 200:
             total_len = len(body)
+            self._expected_total_len = total_len
             tail = body[-num_bytes:] if total_len > num_bytes else body
             return tail, total_len
 
@@ -335,6 +416,9 @@ class RemoteTpkShard:
         cache_blocks: int = 64,
         timeout: float = 30.0,
         allow_full_download: bool = False,
+        max_retries: int = 3,
+        retry_backoff: float = 0.25,
+        verify_etag: bool = True,
     ) -> None:
         if isinstance(cache_blocks, bool) or not isinstance(cache_blocks, int):
             raise ValueError(
@@ -350,6 +434,9 @@ class RemoteTpkShard:
             headers=headers,
             timeout=timeout,
             allow_full_download=allow_full_download,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
+            verify_etag=verify_etag,
         )
         self._cache_lock = threading.Lock()
         self._cache: OrderedDict[int, np.ndarray] = OrderedDict()
@@ -411,6 +498,10 @@ class RemoteTpkShard:
     @property
     def url(self) -> str:
         return self._url
+
+    @property
+    def etag(self) -> str | None:
+        return self._client._etag
 
     @property
     def total_tokens(self) -> int:
@@ -659,6 +750,9 @@ def open_remote(
     cache_blocks: int = 64,
     timeout: float = 30.0,
     allow_full_download: bool = False,
+    max_retries: int = 3,
+    retry_backoff: float = 0.25,
+    verify_etag: bool = True,
 ) -> RemoteTpkShard:
     """Open a remote ``.tpk`` shard over HTTP(S) using coalesced byte-range reads."""
     return RemoteTpkShard(
@@ -667,4 +761,7 @@ def open_remote(
         cache_blocks=cache_blocks,
         timeout=timeout,
         allow_full_download=allow_full_download,
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+        verify_etag=verify_etag,
     )

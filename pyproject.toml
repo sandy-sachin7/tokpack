@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "tokpack"
-version = "0.3.1"
+version = "1.0.0rc1"
 description = "Seekable, block-indexed lossless compression for pre-tokenized LLM datasets (Python/Rust .tpk shards; unrelated to the npm package)"
 readme = "README.md"
 license = { file = "LICENSE" }

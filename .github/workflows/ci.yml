@@ -53,6 +53,53 @@ jobs:
           PYO3_PYTHON: ${{ env.pythonLocation }}/bin/python
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Downstream Rust consumer smoke test
+        if: matrix.toolchain == 'stable'
+        run: |
+          rm -rf /tmp/tokpack-downstream
+          cargo new /tmp/tokpack-downstream --quiet
+          cat <<EOF >> /tmp/tokpack-downstream/Cargo.toml
+          tokpack-core = { path = "${{ github.workspace }}/crates/core" }
+          EOF
+          cat <<'EOF' > /tmp/tokpack-downstream/src/main.rs
+          use std::path::Path;
+          use tokpack_core::TpkReader;
+
+          fn main() {
+              let path = std::env::args().nth(1).expect("pass .tpk path");
+              let reader = TpkReader::open(Path::new(&path)).expect("open golden .tpk");
+              assert!(reader.verify_sha256().expect("verify sha256"));
+              let mut out = Vec::new();
+              reader.read_block_u32(0, &mut out).expect("decode block 0");
+              assert!(!out.is_empty());
+          }
+          EOF
+          cargo run --manifest-path /tmp/tokpack-downstream/Cargo.toml -- "${{ github.workspace }}/tests/vectors/v2_bigram_u32.tpk"
+
+  python-abi3-314:
+    name: Python 3.14 abi3 wheel (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build cp311-abi3 wheel on Python 3.11
+        run: |
+          pip install maturin
+          maturin build --release --features abi3 --interpreter "$(which python)" --out dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install and test cp311-abi3 wheel on Python 3.14
+        run: |
+          python -m venv /tmp/py314-test
+          /tmp/py314-test/bin/pip install --upgrade pip
+          /tmp/py314-test/bin/pip install dist/*-cp311-abi3-*.whl pytest
+          /tmp/py314-test/bin/pytest tests/python/test_reference_decoder.py tests/python/test_megatron.py tests/python/test_llmc.py tests/python/test_remote.py -v
+
   python:
     name: Python ${{ matrix.python-version }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

@@ -166,17 +166,15 @@ Live internet concurrency test from a Google Cloud Colab VM (`2` vCPUs, `28.9 MB
 
 Zero-download time-to-first-16K-batch was `1.42s` (`4` HTTP requests, `2.19 MB` including the 1-time model header), and `16` concurrent readers scaled cleanly to `0.65 M tok/s` with flat `215 ms` p50 latency and exact 1:1 coalesced HTTP requests per window.
 
-End-to-end live GPU training on Google Colab **NVIDIA L4** (`121.8M`-param `o200k_base` GPT, `bf16`, `50` steps x `4 x 1024`, `8.7 MB/s` HF Hub link, bit-exact batch tensors verified across all arms):
+End-to-end live GPU training on Google Colab **NVIDIA L4** (`121.8M`-param `o200k_base` GPT, `bf16`, `std=0.02` init, `50` steps x `4 x 1024`, all 50 batch tensors SHA-256 verified bit-exact across all arms):
 
-| Arm | Time to 1st Step | Total Wall (`50` steps) | Network Egress | Final Loss |
-| --- | ---: | ---: | ---: | ---: |
-| Remote `tokpack` (1-worker, sync RTT-bound) | `13.44s` | `99.50s` | `3.38 MB` (`200` reqs) | `49.1251` |
-| **Remote `tokpack` (`4`-worker `DataLoader`)** | **`4.27s`** | **`19.06s`** | **streamed (`0 MB` disk)** | **`49.1302`** |
-| **Download `.tpk` + local `TpkMemmap`** | **`4.76s`** | **`16.36s` (`11.84s` train)** | **`39.34 MB`** | **`49.1276`** |
-| Raw `uint32` (with est. `129.18 MB` dl) | `15.09s` | `26.67s` | `129.18 MB` | `49.1324` |
-| Raw `uint32` (already on disk) | `0.24s` | `11.81s` | `0.00 MB` | `49.1324` |
+| Arm | Time to 1st Step | Total Wall (`50` steps) | Local Disk | 50-Batch SHA-256 | Step 1 -> 50 Loss |
+| --- | ---: | ---: | ---: | --- | ---: |
+| **Remote `tokpack` (`4`-worker `DataLoader`)** | **`4.88s`** | **`20.31s`** | **`0.00 MB`** | `5809b619177b18b3` | `12.34 -> 7.96` |
+| **Download `.tpk` + local `TpkMemmap`** | **`7.82s`** | **`19.54s` (`11.96s` train)** | **`39.34 MB`** | `5809b619177b18b3` | `12.34 -> 7.96` |
+| Local raw `uint32` `np.memmap` | `0.24s` | `12.00s` | `129.18 MB` | `5809b619177b18b3` | `12.34 -> 7.96` |
 
-On a real GPU step (`231.6 ms` p50), local `TpkMemmap` (`11.84s`) matches raw `np.memmap` (`11.81s`) within `0.25%`. Streaming directly from Hugging Face Hub with `num_workers=4` starts training `3.5x` faster (`4.27s` vs `15.09s`) and finishes `50` steps `1.4x` faster (`19.06s` vs `26.67s`) than downloading raw `uint32` first, using zero local shard storage.
+All three arms received the exact same 50-batch token stream (`5809b619177b18b3`) and converged identically (`12.3404 -> 7.9575/7.9576`, matching `ln(200,019) = 12.21` at init). On real L4 compute, local `TpkMemmap` (`11.96s`) matched raw `np.memmap` (`12.00s`) at `30.5%` of the disk footprint, and live 4-worker HF Hub streaming started training in `4.88s` with `0 MB` local shard disk.
 
 ### Shard-size scaling (FineWeb `o200k_base`, `uint32`, 4K blocks)
 

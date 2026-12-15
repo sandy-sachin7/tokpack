@@ -8,6 +8,7 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use crate::bigram_model::{DIST_VOCAB_SIZE, EVENT_VOCAB_SIZE, V2_DIST_PROB_BITS, V2_EV_PROB_BITS};
+use crate::format::crc32_ieee;
 use crate::{
     analyze_block_u16, analyze_block_u32, encode_analyzed_block, encode_block_u16,
     encode_block_u32, AnalyzedBlock, BigramLzModel, BigramTable, BlockIndex, CodecId, Dtype,
@@ -312,7 +313,15 @@ fn write_container(
             .ok_or_else(|| TokpackError::CorruptIndex("payload size overflow".to_string()))?;
         offsets.push(payload_len);
     }
-    let index = BlockIndex { offsets };
+    let block_crc32 = if blocks.is_empty() {
+        None
+    } else {
+        Some(blocks.iter().map(|b| crc32_ieee(b)).collect())
+    };
+    let index = BlockIndex {
+        offsets,
+        block_crc32,
+    };
 
     let footer_offset = (HEADER_SIZE as u64)
         .checked_add(model_bytes.len() as u64)

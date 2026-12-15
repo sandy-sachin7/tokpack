@@ -4,6 +4,15 @@ All notable changes to `tokpack` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0-rc.1] - 2026-12-16
+
+### Added
+
+- Backward-compatible per-block IEEE CRC-32 checksum table (`num_blocks * 4` little-endian `u32` bytes appended to `BlockIndex` in the `TPK1` footer, `0.0078 bits/token` overhead). Verified on every local and remote partial block decode in both `tokpack-core` (`TpkReader` / `TpkBlockDecoder`) and the pure-Python reference decoder (`reference/tpk_ref_decode.py`), while legacy `TPK1` shards without per-block CRCs remain 100% readable.
+- Remote object-consistency and retry contract in `tokpack.open_remote()` (`python/tokpack/remote.py`): captures `ETag` on open, sends `If-Match` on subsequent `Range` requests, fails closed on `412 Precondition Failed` / `ETag` change / `Content-Range` mismatch, and retries transient `429`/`500`/`502`/`503`/`504` responses with bounded exponential backoff.
+- Python `3.14` clean-venv `cp311-abi3` wheel verification job and standalone downstream Rust `tokpack-core` consumer smoke test in `.github/workflows/ci.yml`.
+- Verified live GCP Colab -> Hugging Face Hub 1–16 thread concurrency (`0.65 M tok/s`, `-62.8%` real egress) and NVIDIA L4 50-step GPU training (`5809b619177b18b3` 50-batch SHA-256 parity, `12.34 -> 7.96` loss) results in `README.md`.
+
 ## [0.3.1] - 2026-12-15
 
 ### Added

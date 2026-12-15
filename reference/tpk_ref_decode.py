@@ -15,6 +15,7 @@ from pathlib import Path
 import struct
 import sys
 from typing import Any
+import zlib
 
 MAGIC = b"TPK1"
 FORMAT_VERSION = 1
@@ -622,10 +623,17 @@ def decode_tpk_bytes(data: bytes | bytearray | memoryview) -> tuple[dict[str, An
     payload_len = footer_offset - payload_start
 
     index_len = (file_len - 8) - footer_offset
-    expected_index_bytes = (num_blocks + 1) * 8
-    if index_len != expected_index_bytes:
+    expected_offset_bytes = (num_blocks + 1) * 8
+    expected_with_crc_bytes = expected_offset_bytes + num_blocks * 4
+    if index_len == expected_offset_bytes:
+        block_crc32: tuple[int, ...] | None = None
+    elif num_blocks > 0 and index_len == expected_with_crc_bytes:
+        block_crc32 = struct.unpack_from(
+            f"<{num_blocks}I", view, footer_offset + expected_offset_bytes
+        )
+    else:
         raise ValueError(
-            f"expected {expected_index_bytes} BlockIndex bytes, got {index_len}"
+            f"expected {expected_offset_bytes} or {expected_with_crc_bytes} BlockIndex bytes, got {index_len}"
         )
 
     offsets = struct.unpack_from(f"<{num_blocks + 1}Q", view, footer_offset)
@@ -658,6 +666,13 @@ def decode_tpk_bytes(data: bytes | bytearray | memoryview) -> tuple[dict[str, An
         blk_slice = view[
             payload_start + offsets[block_idx] : payload_start + offsets[block_idx + 1]
         ]
+        if block_crc32 is not None:
+            actual_crc = zlib.crc32(blk_slice) & 0xFFFFFFFF
+            if actual_crc != block_crc32[block_idx]:
+                raise ValueError(
+                    f"block {block_idx} CRC32 mismatch: got {actual_crc:#010x}, "
+                    f"expected {block_crc32[block_idx]:#010x}"
+                )
         if codec_id == CODEC_RANS_ORDER0:
             assert v1_model is not None
             tokens = _decode_rans_block(blk_slice, count, v1_model, token_width)

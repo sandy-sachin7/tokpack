@@ -49,8 +49,10 @@ Block `i` (`0 <= i < num_blocks`) contains `block_tokens` tokens, except the fin
 
 ## 2. Footer `BlockIndex` and trailer
 
-- `BlockIndex` contains `num_blocks + 1` little-endian `u64` byte offsets relative to `payload_start`.
+- `BlockIndex` starts with `num_blocks + 1` little-endian `u64` byte offsets relative to `payload_start`.
 - Offsets must be monotonically non-decreasing, with `offsets[0] == 0` and `offsets[num_blocks] == footer_offset - payload_start`.
+- Starting in `v1.0.0-rc1`, when `num_blocks > 0`, `BlockIndex` appends `num_blocks` little-endian `u32` IEEE 802.3 CRC-32 checksums (polynomial `0xEDB88320`, matching `zlib.crc32`) computed over each compressed block payload `payload[offsets[i]..offsets[i + 1]]`.
+  - Total `BlockIndex` byte length is either `(num_blocks + 1) * 8` (legacy `TPK1` without per-block CRCs, still accepted by all decoders) or `(num_blocks + 1) * 8 + num_blocks * 4` (with per-block CRC-32 verification on every partial and remote block read).
 - The final 8 bytes of the file store `footer_offset: u64`, which must satisfy `HEADER_SIZE <= footer_offset <= file_len - 8`.
 
 ## 3. Codec 1: `RansOrder0` (`codec = 1`)

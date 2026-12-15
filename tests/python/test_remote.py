@@ -428,3 +428,73 @@ def test_remote_rejects_200_ok_by_default_unless_opted_in(tmp_path: Path) -> Non
         thread.join(timeout=5)
 
 
+def test_remote_etag_if_match_and_transient_retry(tmp_path: Path) -> None:
+    arr = _sample_u32(120_000, vocab_size=131072, seed=88)
+    tpk_path = tmp_path / "etag.tpk"
+    tokpack.encode_array(arr, tpk_path, vocab_size=131072, block_tokens=1024, codec="bigram_lz")
+    payload = tpk_path.read_bytes()
+
+    state = {"etag": '"v1"', "fail_once": True, "if_match_seen": []}
+
+    class _EtagHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:  # noqa: N802
+            if_match = self.headers.get("If-Match")
+            if if_match is not None:
+                state["if_match_seen"].append(if_match)
+                if if_match != state["etag"]:
+                    self.send_response(412)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+            if state["fail_once"] and len(state["if_match_seen"]) >= 1:
+                state["fail_once"] = False
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            hdr = self.headers.get("Range") or ""
+            size = len(payload)
+            if hdr.startswith("bytes=-"):
+                n = min(size, int(hdr[7:]))
+                start, end = size - n, size - 1
+            else:
+                s, e = hdr[6:].split("-")
+                start = int(s)
+                end = int(e) if e else size - 1
+            chunk = payload[start : end + 1]
+            self.send_response(206)
+            self.send_header("ETag", state["etag"])
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _EtagHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{port}/etag.tpk"
+        with tokpack.open_remote(url, cache_blocks=0, max_retries=2, retry_backoff=0.01) as remote:
+            assert remote.etag == '"v1"'
+            # First block read triggers one 503 retry, then succeeds with If-Match
+            got = remote.read_block(0)
+            np.testing.assert_array_equal(got, arr[:1024])
+            assert '"v1"' in state["if_match_seen"]
+
+            # Simulate remote object overwrite -> server returns 412 Precondition Failed
+            state["etag"] = '"v2"'
+            with pytest.raises(OSError, match="412 Precondition Failed"):
+                remote.read_block(1)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+

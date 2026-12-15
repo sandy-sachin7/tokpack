@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use crate::bigram_model::V2_EV_PROB_BITS;
+use crate::format::crc32_ieee;
 use crate::rans::{decode_block_u16_fast, decode_block_u32_fast, DecodeTable};
 use crate::writer::update_sha256_le;
 use crate::{
@@ -436,6 +437,11 @@ impl TpkBlockDecoder {
         let (start, end) = self.block_byte_range(block_idx)?;
         if payload.len() as u64 != end - start {
             return Err(TokpackError::CorruptBlock(block_idx as usize));
+        }
+        if let Some(expected_crc) = self.index.block_crc32(block_idx as usize) {
+            if crc32_ieee(payload) != expected_crc {
+                return Err(TokpackError::CorruptBlock(block_idx as usize));
+            }
         }
         let model = self.ensure_nonempty_model()?;
         let count = self.block_token_count(block_idx)?;
@@ -1119,8 +1125,9 @@ mod tests {
             TokpackError::CorruptIndex(_)
         ));
 
-        let mut short_last_offset = orig;
-        let last_off_pos = len - 16;
+        let num_blocks = u64::from_le_bytes(orig[25..33].try_into().unwrap()) as usize;
+        let mut short_last_offset = orig.clone();
+        let last_off_pos = footer_offset + num_blocks * 8;
         let orig_last = u64::from_le_bytes(
             short_last_offset[last_off_pos..last_off_pos + 8]
                 .try_into()
@@ -1132,6 +1139,19 @@ mod tests {
         assert!(matches!(
             TpkReader::open(tmp.path()).err().unwrap(),
             TokpackError::CorruptIndex(_)
+        ));
+
+        // 5. Flip 1 bit in block 0 payload -> per-block CRC32 rejects partial read immediately
+        let mut flipped = orig;
+        let reader_orig = TpkReader::open_bytes(flipped.clone()).unwrap();
+        let (b0_start, b0_end) = reader_orig.decoder.block_byte_range(0).unwrap();
+        assert!(b0_end > b0_start);
+        flipped[b0_start as usize] ^= 0x01;
+        let reader_bad = TpkReader::open_bytes(flipped).unwrap();
+        let mut out_u16 = Vec::new();
+        assert!(matches!(
+            reader_bad.read_block_u16(0, &mut out_u16),
+            Err(TokpackError::CorruptBlock(0))
         ));
     }
 
@@ -1209,6 +1229,7 @@ mod tests {
         // BlockIndex for 1 empty block [0, 0]
         BlockIndex {
             offsets: vec![0, 0],
+            block_crc32: None,
         }
         .write_to(&mut buf)
         .unwrap();
@@ -1522,6 +1543,7 @@ mod tests {
         let footer_offset = buf.len() as u64;
         BlockIndex {
             offsets: vec![0, 0],
+            block_crc32: None,
         }
         .write_to(&mut buf)
         .unwrap();
@@ -1649,6 +1671,7 @@ mod tests {
         let footer_offset = forged.len() as u64;
         BlockIndex {
             offsets: vec![0u64; 17],
+            block_crc32: None,
         }
         .write_to(&mut forged)
         .unwrap();
