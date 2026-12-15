@@ -4,6 +4,19 @@ All notable changes to `tokpack` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-15
+
+### Added
+
+- Lossless two-way `llm.c` / `modded-nanogpt` (`.bin`, 1,024-byte header, magic `20240520` `uint16`/`uint32` and Llama-3 `20240801`) converter and drop-in loader (`tokpack.llmc`: `llmc_to_tpk`, `tpk_to_llmc`, `load_llmc_tokens`) with runnable example (`examples/modded_nanogpt_dropin.py`) and 4 unit tests.
+- `abi3-py311` stable-ABI wheel builds (`cp311-abi3`) covering Python `3.11`, `3.12`, `3.13`, and `3.14+` alongside `cp310` wheels across Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`amd64`).
+- Public FineWeb `o200k_base` `.tpk` shard on Hugging Face Hub (`SANTHOSHSACHIN/fineweb-tokpack-sample`) linked in `README.md` for zero-download `tokpack.open_remote()` testing (`-62.9%` steady-state egress).
+- Live Hugging Face Hub remote GPU training benchmark notebook (`benchmarks/colab_remote_training_hf.ipynb`) and NVIDIA L4 Layer 2 FLOP-matched results recorded in `research/layer2_compressed_training/README.md`.
+
+### Fixed
+
+- `tokpack.open_remote()` (`python/tokpack/remote.py`) now rejects HTTP `200 OK` responses before reading the body by default (preventing unintended full-shard downloads when a server ignores `Range`), with an explicit `allow_full_download=True` opt-in.
+
 ## [0.3.0] - 2026-12-11
 
 ### Added
