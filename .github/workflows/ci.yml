@@ -68,13 +68,13 @@ jobs:
           fn main() {
               let path = std::env::args().nth(1).expect("pass .tpk path");
               let reader = TpkReader::open(Path::new(&path)).expect("open golden .tpk");
-              assert!(reader.verify_sha256().expect("verify sha256"));
+              reader.verify_sha256().expect("verify sha256");
               let mut out = Vec::new();
               reader.read_block_u32(0, &mut out).expect("decode block 0");
               assert!(!out.is_empty());
           }
           EOF
-          cargo run --manifest-path /tmp/tokpack-downstream/Cargo.toml -- "${{ github.workspace }}/tests/vectors/v2_bigram_u32.tpk"
+          cargo run --manifest-path /tmp/tokpack-downstream/Cargo.toml -- "${{ github.workspace }}/tests/vectors/v2_u32.tpk"
 
   python-abi3-314:
     name: Python 3.14 abi3 wheel (ubuntu-latest)

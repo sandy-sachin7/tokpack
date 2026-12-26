@@ -4,6 +4,13 @@ All notable changes to `tokpack` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0-rc.2] - 2026-12-27
+
+### Fixed
+
+- Updated `benchmarks/bench_layer1.py` (`_read_tpk_model_bytes`) and `benchmarks/bench_ablation.py` (`_verify_tokpack_shard`) to read `offsets[-1]` at `footer_offset + num_blocks * 8`, supporting both legacy and per-block CRC-32 `TPK1` footers.
+- Fixed downstream Rust consumer smoke test in `.github/workflows/ci.yml` (`verify_sha256()` `Result<(), _>` handling and `tests/vectors/v2_u32.tpk` path).
+
 ## [1.0.0-rc.1] - 2026-12-16
 
 ### Added

@@ -475,9 +475,15 @@ def _read_tpk_model_bytes(path: Path) -> int:
     if size < 65 + 16:
         return 0
     with path.open("rb") as f:
-        f.seek(size - 16)
-        tail = f.read(16)
-    payload_len, footer_offset = struct.unpack("<QQ", tail)
+        f.seek(25)
+        num_blocks = struct.unpack("<Q", f.read(8))[0]
+        f.seek(size - 8)
+        footer_offset = struct.unpack("<Q", f.read(8))[0]
+        last_off_pos = footer_offset + num_blocks * 8
+        if footer_offset < 65 or last_off_pos + 8 > size - 8:
+            return 0
+        f.seek(last_off_pos)
+        payload_len = struct.unpack("<Q", f.read(8))[0]
     return max(0, int(footer_offset) - int(payload_len) - 65)
 
 

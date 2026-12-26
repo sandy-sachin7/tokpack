@@ -352,11 +352,12 @@ def _verify_tokpack_shard(tpk_path: Path, expected_sha256: str) -> tuple[bool, i
 
     file_size = tpk_path.stat().st_size
     with tpk_path.open("rb") as f:
-        f.seek(file_size - 16)
-        tail = f.read(16)
-    payload_len, footer_offset = struct.unpack("<QQ", tail)
+        f.seek(file_size - 8)
+        footer_offset = struct.unpack("<Q", f.read(8))[0]
+        f.seek(footer_offset + shard.num_blocks * 8)
+        payload_len = struct.unpack("<Q", f.read(8))[0]
     model_overhead_bytes = int(footer_offset) - TPK_HEADER_SIZE - int(payload_len)
-    index_bytes = (shard.num_blocks + 1) * 8 + 8
+    index_bytes = file_size - int(footer_offset)
     return True, model_overhead_bytes, index_bytes
 
 
