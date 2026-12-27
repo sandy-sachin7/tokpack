@@ -407,20 +407,44 @@ def test_cli_inspect_json_overflow_and_corrupt_decode(tmp_path: Path) -> None:
 
 
 def test_cli_decode_rejects_sha256_mismatch(tmp_path: Path) -> None:
+    import struct
+    import zlib
+
     arr = _sample_u16(8_500, vocab_size=50257, seed=29)
     tpk_path = tmp_path / "valid.tpk"
     tokpack.encode_array(arr, str(tpk_path), vocab_size=50257, block_tokens=4096)
 
-    # Flip a byte inside the stored header SHA-256 (bytes 33..65) so block decoding
-    # succeeds and the streaming SHA-256 check in `tokpack decode` is isolated.
+    # 1. Flipping a byte inside header.sha256 (bytes 33..65) fails immediately on open
+    # via metadata_crc32 in v1.0.0+.
     raw = bytearray(tpk_path.read_bytes())
     raw[33] ^= 0xFF
-    bad_sha_tpk = tmp_path / "bad_sha.tpk"
-    bad_sha_tpk.write_bytes(raw)
+    bad_meta_tpk = tmp_path / "bad_meta.tpk"
+    bad_meta_tpk.write_bytes(raw)
 
     out_dir = tmp_path / "decode_sha_out"
     out_dir.mkdir()
     out_bin = out_dir / "decoded.bin"
+    proc_meta = subprocess.run(
+        [sys.executable, "-m", "tokpack.cli", "decode", str(bad_meta_tpk), str(out_bin)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_meta.returncode == 1
+    assert "metadata crc32 mismatch" in proc_meta.stderr.lower()
+    assert "Traceback" not in proc_meta.stderr
+    assert not out_bin.exists()
+
+    # 2. Updating metadata_crc32 isolates the streaming SHA-256 check in `tokpack decode`.
+    num_blocks = struct.unpack_from("<Q", raw, 25)[0]
+    footer_offset = struct.unpack_from("<Q", raw, len(raw) - 8)[0]
+    payload_len = struct.unpack_from("<Q", raw, footer_offset + num_blocks * 8)[0]
+    payload_start = footer_offset - payload_len
+    new_meta_crc = zlib.crc32(raw[:payload_start]) & 0xFFFFFFFF
+    struct.pack_into("<I", raw, len(raw) - 12, new_meta_crc)
+    bad_sha_tpk = tmp_path / "bad_sha.tpk"
+    bad_sha_tpk.write_bytes(raw)
+
     proc = subprocess.run(
         [sys.executable, "-m", "tokpack.cli", "decode", str(bad_sha_tpk), str(out_bin)],
         capture_output=True,
