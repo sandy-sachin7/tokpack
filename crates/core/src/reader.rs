@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use crate::bigram_model::V2_EV_PROB_BITS;
-use crate::format::crc32_ieee;
+use crate::format::{crc32_ieee, crc32_ieee_two};
 use crate::rans::{decode_block_u16_fast, decode_block_u32_fast, DecodeTable};
 use crate::writer::update_sha256_le;
 use crate::{
@@ -274,7 +274,8 @@ impl TpkBlockDecoder {
             )));
         }
 
-        let mut header_cursor = Cursor::new(&header_and_model[..HEADER_SIZE]);
+        let header_bytes = &header_and_model[..HEADER_SIZE];
+        let mut header_cursor = Cursor::new(header_bytes);
         let header = Header::read_from(&mut header_cursor)?;
         validate_footer_offset(footer_offset, file_len)?;
 
@@ -284,6 +285,7 @@ impl TpkBlockDecoder {
         let model_slice = &header_and_model[HEADER_SIZE..HEADER_SIZE + max_model_bytes];
         Self::from_validated_parts(
             header,
+            header_bytes,
             model_slice,
             footer_index_bytes,
             footer_offset,
@@ -293,6 +295,7 @@ impl TpkBlockDecoder {
 
     fn from_validated_parts(
         header: Header,
+        header_bytes: &[u8],
         model_slice: &[u8],
         footer_index_bytes: &[u8],
         footer_offset: u64,
@@ -300,8 +303,9 @@ impl TpkBlockDecoder {
     ) -> Result<Self, TokpackError> {
         let mut model_cursor = Cursor::new(model_slice);
         let model = parse_reader_model(&header, &mut model_cursor)?;
+        let model_len = model_cursor.position();
         let payload_start = (HEADER_SIZE as u64)
-            .checked_add(model_cursor.position())
+            .checked_add(model_len)
             .ok_or_else(|| TokpackError::CorruptIndex("payload_start overflow".to_string()))?;
         if payload_start > footer_offset {
             return Err(TokpackError::CorruptIndex(format!(
@@ -312,6 +316,15 @@ impl TpkBlockDecoder {
         let payload_len = footer_offset - payload_start;
         let index =
             BlockIndex::read_from_slice(footer_index_bytes, header.num_blocks, payload_len)?;
+
+        if let Some(expected_meta_crc) = index.metadata_crc32() {
+            let actual_meta_crc = crc32_ieee_two(header_bytes, &model_slice[..model_len as usize]);
+            if actual_meta_crc != expected_meta_crc {
+                return Err(TokpackError::CorruptHeader(
+                    "metadata CRC32 mismatch".to_string(),
+                ));
+            }
+        }
 
         let first_offset = index.offsets.first().copied();
         let last_offset = index.offsets.last().copied();
@@ -484,7 +497,8 @@ impl TpkReader {
         let file_len = data.len();
         validate_file_len(file_len as u64)?;
 
-        let mut header_cursor = Cursor::new(&data[..HEADER_SIZE]);
+        let header_bytes = &data[..HEADER_SIZE];
+        let mut header_cursor = Cursor::new(header_bytes);
         let header = Header::read_from(&mut header_cursor)?;
 
         let tail8: &[u8; 8] = data[file_len - 8..file_len].try_into().unwrap();
@@ -493,6 +507,7 @@ impl TpkReader {
 
         let decoder = TpkBlockDecoder::from_validated_parts(
             header,
+            header_bytes,
             &data[HEADER_SIZE..footer_offset],
             &data[footer_offset..file_len - 8],
             footer_offset_u64,
@@ -960,10 +975,21 @@ mod tests {
             "expected ChecksumMismatch or CorruptBlock(1), got {err:?}"
         );
 
-        // Also test explicit ChecksumMismatch by restoring payload and flipping header.sha256.
+        // Flipping header.sha256 without updating metadata_crc32 fails immediately on open.
         let mut bytes2 = fs::read(tmp.path()).unwrap();
         bytes2[footer_offset - 1] ^= 0xFF;
         bytes2[33] ^= 0x01;
+        fs::write(tmp.path(), &bytes2).unwrap();
+        assert!(matches!(
+            TpkReader::open(tmp.path()).err(),
+            Some(TokpackError::CorruptHeader(_))
+        ));
+
+        // Also test explicit ChecksumMismatch when metadata_crc32 matches the tampered header.
+        let payload_start = reader.decoder.payload_start() as usize;
+        let new_meta_crc = crc32_ieee(&bytes2[..payload_start]);
+        let meta_crc_pos = bytes2.len() - 12;
+        bytes2[meta_crc_pos..meta_crc_pos + 4].copy_from_slice(&new_meta_crc.to_le_bytes());
         fs::write(tmp.path(), &bytes2).unwrap();
 
         let reader2 = TpkReader::open(tmp.path()).unwrap();
@@ -1230,6 +1256,7 @@ mod tests {
         BlockIndex {
             offsets: vec![0, 0],
             block_crc32: None,
+            metadata_crc32: None,
         }
         .write_to(&mut buf)
         .unwrap();
@@ -1436,9 +1463,20 @@ mod tests {
             "expected ChecksumMismatch or CorruptBlock(1), got {err:?}"
         );
 
-        // Tamper header sha256 -> verify must fail with ChecksumMismatch
-        let mut bad_sha = orig;
+        // Tamper header sha256 -> open must fail immediately due to metadata_crc32
+        let mut bad_sha = orig.clone();
         bad_sha[33] ^= 0x01;
+        fs::write(tmp.path(), &bad_sha).unwrap();
+        assert!(matches!(
+            TpkReader::open(tmp.path()).err(),
+            Some(TokpackError::CorruptHeader(_))
+        ));
+
+        // With metadata_crc32 updated to match the tampered header -> verify must fail with ChecksumMismatch
+        let payload_start = TpkReader::open_bytes(orig).unwrap().decoder.payload_start() as usize;
+        let new_meta_crc = crc32_ieee(&bad_sha[..payload_start]);
+        let meta_crc_pos = bad_sha.len() - 12;
+        bad_sha[meta_crc_pos..meta_crc_pos + 4].copy_from_slice(&new_meta_crc.to_le_bytes());
         fs::write(tmp.path(), &bad_sha).unwrap();
         let reader_bad_sha = TpkReader::open(tmp.path()).unwrap();
         assert!(matches!(
@@ -1544,6 +1582,7 @@ mod tests {
         BlockIndex {
             offsets: vec![0, 0],
             block_crc32: None,
+            metadata_crc32: None,
         }
         .write_to(&mut buf)
         .unwrap();
@@ -1672,6 +1711,7 @@ mod tests {
         BlockIndex {
             offsets: vec![0u64; 17],
             block_crc32: None,
+            metadata_crc32: None,
         }
         .write_to(&mut forged)
         .unwrap();
@@ -2043,5 +2083,52 @@ mod tests {
             ),
             Err(TokpackError::Io(_))
         ));
+    }
+
+    #[test]
+    fn test_metadata_crc32_rejects_header_and_model_bitflips() {
+        let tokens = text_like_u16_tokens(4_096);
+
+        // 1-bit flip in header sha256 (byte 33), which otherwise passes Header::read_from.
+        for codec in [CodecId::RansOrder0, CodecId::BigramLzRans] {
+            let tmp = TempFile::new("meta_crc_header_flip");
+            crate::write_u16_file_with_codec(tmp.path(), &tokens, 4096, 1024, codec).unwrap();
+            let mut bytes = fs::read(tmp.path()).unwrap();
+            bytes[33] ^= 0x01;
+            let err = TpkReader::open_bytes(bytes).err().unwrap();
+            assert!(
+                matches!(err, TokpackError::CorruptHeader(_)),
+                "codec={codec:?} expected CorruptHeader for header bitflip, got {err:?}"
+            );
+        }
+
+        // 1-bit flip in RansOrder0 model section (FreqModel entry symbol/freq).
+        let tmp_v1 = TempFile::new("meta_crc_v1_model_flip");
+        write_u16_file(tmp_v1.path(), &tokens, 4096, 1024).unwrap();
+        let mut bytes_v1 = fs::read(tmp_v1.path()).unwrap();
+        bytes_v1[HEADER_SIZE + 4] ^= 0x01;
+        let err_v1 = TpkReader::open_bytes(bytes_v1).err().unwrap();
+        assert!(
+            matches!(
+                err_v1,
+                TokpackError::CorruptHeader(_) | TokpackError::InvalidModel(_)
+            ),
+            "expected CorruptHeader or InvalidModel for v1 model bitflip, got {err_v1:?}"
+        );
+
+        // 1-bit flip in BigramLzRans model section (first rank_to_tok entry).
+        let tmp_v2 = TempFile::new("meta_crc_v2_model_flip");
+        crate::write_u16_file_with_codec(tmp_v2.path(), &tokens, 4096, 1024, CodecId::BigramLzRans)
+            .unwrap();
+        let mut bytes_v2 = fs::read(tmp_v2.path()).unwrap();
+        bytes_v2[HEADER_SIZE + 4] ^= 0x01;
+        let err_v2 = TpkReader::open_bytes(bytes_v2).err().unwrap();
+        assert!(
+            matches!(
+                err_v2,
+                TokpackError::CorruptHeader(_) | TokpackError::InvalidModel(_)
+            ),
+            "expected CorruptHeader or InvalidModel for v2 model bitflip, got {err_v2:?}"
+        );
     }
 }

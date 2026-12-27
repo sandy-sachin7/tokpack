@@ -195,40 +195,51 @@ impl Header {
     }
 }
 
-/// Computes the standard IEEE 802.3 CRC-32 checksum (polynomial `0xEDB88320`, matching `zlib.crc32`).
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut table = [0u32; 256];
-        let mut i = 0;
-        while i < 256 {
-            let mut crc = i as u32;
-            let mut j = 0;
-            while j < 8 {
-                if crc & 1 != 0 {
-                    crc = (crc >> 1) ^ 0xEDB8_8320;
-                } else {
-                    crc >>= 1;
-                }
-                j += 1;
+const CRC32_IEEE_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
             }
-            table[i] = crc;
-            i += 1;
+            j += 1;
         }
-        table
-    };
-
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+        table[i] = crc;
+        i += 1;
     }
-    !crc
+    table
+};
+
+/// Updates a running IEEE 802.3 CRC-32 checksum (polynomial `0xEDB88320`, matching `zlib.crc32`).
+pub fn crc32_ieee_update(crc: u32, data: &[u8]) -> u32 {
+    let mut state = !crc;
+    for &b in data {
+        state = CRC32_IEEE_TABLE[((state ^ u32::from(b)) & 0xFF) as usize] ^ (state >> 8);
+    }
+    !state
 }
 
-/// Monotonic block payload byte offsets (length `num_blocks + 1`) with optional per-block CRC32 checksums.
+/// Computes the standard IEEE 802.3 CRC-32 checksum (polynomial `0xEDB88320`, matching `zlib.crc32`).
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    crc32_ieee_update(0, data)
+}
+
+/// Computes the standard IEEE 802.3 CRC-32 checksum over the concatenation `a || b`.
+pub fn crc32_ieee_two(a: &[u8], b: &[u8]) -> u32 {
+    crc32_ieee_update(crc32_ieee_update(0, a), b)
+}
+
+/// Monotonic block payload byte offsets (length `num_blocks + 1`) with optional per-block and metadata CRC32 checksums.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockIndex {
     pub offsets: Vec<u64>,
     pub block_crc32: Option<Vec<u32>>,
+    pub metadata_crc32: Option<u32>,
 }
 
 impl BlockIndex {
@@ -239,7 +250,13 @@ impl BlockIndex {
             .and_then(|v| v.get(block_idx).copied())
     }
 
-    /// Writes `offsets` as little-endian `u64` values, followed by optional little-endian `u32` block CRC32s.
+    /// Returns the expected IEEE CRC-32 checksum covering `header[0..65] || model_bytes`, if present in the footer.
+    pub fn metadata_crc32(&self) -> Option<u32> {
+        self.metadata_crc32
+    }
+
+    /// Writes `offsets` as little-endian `u64` values, followed by optional little-endian `u32` block CRC32s
+    /// and optional little-endian `u32` metadata CRC32.
     pub fn write_to(&self, w: &mut impl Write) -> Result<(), TokpackError> {
         for offset in &self.offsets {
             w.write_all(&offset.to_le_bytes())?;
@@ -249,13 +266,18 @@ impl BlockIndex {
                 w.write_all(&crc.to_le_bytes())?;
             }
         }
+        if let Some(meta_crc) = self.metadata_crc32 {
+            w.write_all(&meta_crc.to_le_bytes())?;
+        }
         Ok(())
     }
 
     /// Parses and validates a `BlockIndex` from a raw footer slice.
     ///
-    /// Accepts both legacy `(num_blocks + 1) * 8`-byte footers (no per-block CRC32)
-    /// and extended `(num_blocks + 1) * 8 + num_blocks * 4`-byte footers (with per-block CRC32).
+    /// Accepts three exact footer lengths:
+    /// - `(num_blocks + 1) * 8`: legacy `TPK1` (no CRCs)
+    /// - `(num_blocks + 1) * 8 + num_blocks * 4` (when `num_blocks > 0`): per-block CRC32s
+    /// - `(num_blocks + 1) * 8 + num_blocks * 4 + 4`: per-block CRC32s plus `metadata_crc32`
     pub fn read_from_slice(
         buf: &[u8],
         num_blocks: u64,
@@ -277,14 +299,19 @@ impl BlockIndex {
         let expected_with_crc_bytes = expected_offset_bytes
             .checked_add(crc_bytes)
             .ok_or_else(|| TokpackError::CorruptIndex("index byte size overflow".to_string()))?;
+        let expected_with_meta_crc_bytes = expected_with_crc_bytes
+            .checked_add(4)
+            .ok_or_else(|| TokpackError::CorruptIndex("index byte size overflow".to_string()))?;
 
-        let has_crc = if buf.len() == expected_offset_bytes {
-            false
+        let (has_block_crc, has_meta_crc) = if buf.len() == expected_offset_bytes {
+            (false, false)
         } else if num_blocks_usize > 0 && buf.len() == expected_with_crc_bytes {
-            true
+            (true, false)
+        } else if buf.len() == expected_with_meta_crc_bytes {
+            (true, true)
         } else {
             return Err(TokpackError::CorruptIndex(format!(
-                "expected {expected_offset_bytes} or {expected_with_crc_bytes} index bytes for {num_blocks} blocks, got {}",
+                "expected {expected_offset_bytes}, {expected_with_crc_bytes}, or {expected_with_meta_crc_bytes} index bytes for {num_blocks} blocks, got {}",
                 buf.len()
             )));
         };
@@ -313,9 +340,9 @@ impl BlockIndex {
             }
         }
 
-        let block_crc32 = if has_crc {
+        let block_crc32 = if has_block_crc {
             let mut crcs = Vec::with_capacity(num_blocks_usize);
-            let crc_chunks = buf[expected_offset_bytes..].chunks_exact(4);
+            let crc_chunks = buf[expected_offset_bytes..expected_with_crc_bytes].chunks_exact(4);
             debug_assert!(crc_chunks.remainder().is_empty());
             for chunk in crc_chunks {
                 crcs.push(u32::from_le_bytes(chunk.try_into().unwrap()));
@@ -325,9 +352,19 @@ impl BlockIndex {
             None
         };
 
+        let metadata_crc32 = if has_meta_crc {
+            let raw = buf[expected_with_crc_bytes..expected_with_meta_crc_bytes]
+                .try_into()
+                .unwrap();
+            Some(u32::from_le_bytes(raw))
+        } else {
+            None
+        };
+
         Ok(Self {
             offsets,
             block_crc32,
+            metadata_crc32,
         })
     }
 }
@@ -473,6 +510,7 @@ mod tests {
         let valid = BlockIndex {
             offsets: vec![0, 120, 350, 500],
             block_crc32: None,
+            metadata_crc32: None,
         };
         let mut valid_bytes = Vec::new();
         valid.write_to(&mut valid_bytes).unwrap();
@@ -482,17 +520,32 @@ mod tests {
         let valid_crc = BlockIndex {
             offsets: vec![0, 120, 350, 500],
             block_crc32: Some(vec![0x1122_3344, 0x5566_7788, 0x99AA_BBCC]),
+            metadata_crc32: None,
         };
         let mut valid_crc_bytes = Vec::new();
         valid_crc.write_to(&mut valid_crc_bytes).unwrap();
         let parsed_crc = BlockIndex::read_from_slice(&valid_crc_bytes, 3, 500).unwrap();
         assert_eq!(parsed_crc, valid_crc);
+
+        let valid_meta_crc = BlockIndex {
+            offsets: vec![0, 120, 350, 500],
+            block_crc32: Some(vec![0x1122_3344, 0x5566_7788, 0x99AA_BBCC]),
+            metadata_crc32: Some(0xDEAD_BEEF),
+        };
+        let mut valid_meta_crc_bytes = Vec::new();
+        valid_meta_crc.write_to(&mut valid_meta_crc_bytes).unwrap();
+        let parsed_meta_crc = BlockIndex::read_from_slice(&valid_meta_crc_bytes, 3, 500).unwrap();
+        assert_eq!(parsed_meta_crc, valid_meta_crc);
+        assert_eq!(parsed_meta_crc.metadata_crc32(), Some(0xDEAD_BEEF));
+
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee_two(b"1234", b"56789"), 0xCBF4_3926);
 
         // Non-monotonic offsets: 350 -> 200
         let non_monotonic = BlockIndex {
             offsets: vec![0, 350, 200, 500],
             block_crc32: None,
+            metadata_crc32: None,
         };
         let mut bad_bytes = Vec::new();
         non_monotonic.write_to(&mut bad_bytes).unwrap();
@@ -503,6 +556,7 @@ mod tests {
         let out_of_bounds = BlockIndex {
             offsets: vec![0, 120, 350, 501],
             block_crc32: None,
+            metadata_crc32: None,
         };
         let mut oob_bytes = Vec::new();
         out_of_bounds.write_to(&mut oob_bytes).unwrap();
@@ -515,12 +569,26 @@ mod tests {
         let empty = BlockIndex {
             offsets: vec![0],
             block_crc32: None,
+            metadata_crc32: None,
         };
         let mut empty_bytes = Vec::new();
         empty.write_to(&mut empty_bytes).unwrap();
         assert_eq!(
             BlockIndex::read_from_slice(&empty_bytes, 0, 0).unwrap(),
             empty
+        );
+
+        let empty_meta = BlockIndex {
+            offsets: vec![0],
+            block_crc32: Some(vec![]),
+            metadata_crc32: Some(0xCAFE_BABE),
+        };
+        let mut empty_meta_bytes = Vec::new();
+        empty_meta.write_to(&mut empty_meta_bytes).unwrap();
+        assert_eq!(empty_meta_bytes.len(), 12);
+        assert_eq!(
+            BlockIndex::read_from_slice(&empty_meta_bytes, 0, 0).unwrap(),
+            empty_meta
         );
 
         let err = BlockIndex::read_from_slice(&empty_bytes, 1, 0).unwrap_err();

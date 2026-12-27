@@ -625,16 +625,35 @@ def decode_tpk_bytes(data: bytes | bytearray | memoryview) -> tuple[dict[str, An
     index_len = (file_len - 8) - footer_offset
     expected_offset_bytes = (num_blocks + 1) * 8
     expected_with_crc_bytes = expected_offset_bytes + num_blocks * 4
+    expected_with_meta_crc_bytes = expected_with_crc_bytes + 4
+    metadata_crc32: int | None = None
     if index_len == expected_offset_bytes:
         block_crc32: tuple[int, ...] | None = None
     elif num_blocks > 0 and index_len == expected_with_crc_bytes:
         block_crc32 = struct.unpack_from(
             f"<{num_blocks}I", view, footer_offset + expected_offset_bytes
         )
+    elif index_len == expected_with_meta_crc_bytes:
+        block_crc32 = (
+            struct.unpack_from(
+                f"<{num_blocks}I", view, footer_offset + expected_offset_bytes
+            )
+            if num_blocks > 0
+            else ()
+        )
+        metadata_crc32 = struct.unpack_from(
+            "<I", view, footer_offset + expected_with_crc_bytes
+        )[0]
     else:
         raise ValueError(
-            f"expected {expected_offset_bytes} or {expected_with_crc_bytes} BlockIndex bytes, got {index_len}"
+            f"expected {expected_offset_bytes}, {expected_with_crc_bytes}, or "
+            f"{expected_with_meta_crc_bytes} BlockIndex bytes, got {index_len}"
         )
+
+    if metadata_crc32 is not None:
+        actual_meta_crc = zlib.crc32(view[:payload_start]) & 0xFFFFFFFF
+        if actual_meta_crc != metadata_crc32:
+            raise ValueError("metadata CRC32 mismatch")
 
     offsets = struct.unpack_from(f"<{num_blocks + 1}Q", view, footer_offset)
     if offsets[0] != 0 or offsets[-1] != payload_len:

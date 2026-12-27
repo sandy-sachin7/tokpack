@@ -52,8 +52,16 @@ Block `i` (`0 <= i < num_blocks`) contains `block_tokens` tokens, except the fin
 - `BlockIndex` starts with `num_blocks + 1` little-endian `u64` byte offsets relative to `payload_start`.
 - Offsets must be monotonically non-decreasing, with `offsets[0] == 0` and `offsets[num_blocks] == footer_offset - payload_start`.
 - Starting in `v1.0.0-rc1`, when `num_blocks > 0`, `BlockIndex` appends `num_blocks` little-endian `u32` IEEE 802.3 CRC-32 checksums (polynomial `0xEDB88320`, matching `zlib.crc32`) computed over each compressed block payload `payload[offsets[i]..offsets[i + 1]]`.
-  - Total `BlockIndex` byte length is either `(num_blocks + 1) * 8` (legacy `TPK1` without per-block CRCs, still accepted by all decoders) or `(num_blocks + 1) * 8 + num_blocks * 4` (with per-block CRC-32 verification on every partial and remote block read).
+- Starting in `v1.0.0`, `BlockIndex` also appends a 4-byte little-endian `metadata_crc32: u32` (IEEE 802.3 CRC-32 over `header[0..65] || model_bytes`). For empty shards (`num_blocks == 0`), the 0-entry per-block CRC table is omitted and `metadata_crc32` immediately follows `offsets[0]`.
+- Decoders accept three exact `BlockIndex` lengths:
+  1. `(num_blocks + 1) * 8`: legacy `TPK1` without CRCs.
+  2. `(num_blocks + 1) * 8 + num_blocks * 4` (when `num_blocks > 0`): `v1.0.0-rc1` with per-block CRC-32s.
+  3. `(num_blocks + 1) * 8 + num_blocks * 4 + 4`: full `v1.0.0` with per-block CRC-32s and `metadata_crc32`.
 - The final 8 bytes of the file store `footer_offset: u64`, which must satisfy `HEADER_SIZE <= footer_offset <= file_len - 8`.
+
+### Additive footer extension policy
+
+`TPK1` evolves strictly through additive footer extensions: decoders determine the active footer layout from the exact byte length `(file_len - 8) - footer_offset`, and legacy `(num_blocks + 1) * 8`-byte footers remain readable indefinitely. Any breaking change to the header, model section, block encoding, or existing footer fields requires a new magic string (`TPK2`).
 
 ## 3. Codec 1: `RansOrder0` (`codec = 1`)
 
