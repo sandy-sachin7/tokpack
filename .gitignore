@@ -31,3 +31,5 @@ data/
 # Worktrees & SDD scratch
 .worktrees/
 .superpowers/
+
+crates/wasm/target/
