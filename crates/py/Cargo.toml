@@ -13,9 +13,10 @@ name = "_tokpack"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
+default = ["remote"]
 extension-module = ["pyo3/extension-module"]
 abi3 = ["extension-module", "pyo3/abi3-py311"]
+remote = ["tokpack-core/remote"]
 
 [dependencies]
 pyo3 = "0.24"

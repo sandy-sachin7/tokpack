@@ -1,5 +1,6 @@
 use std::io::{self, Read, Write};
 
+#[cfg(feature = "native")]
 use rayon::prelude::*;
 
 use crate::rans::{
@@ -44,12 +45,15 @@ pub const V2_EV_PROB_BITS: u8 = 13;
 pub const V2_DIST_PROB_BITS: u8 = 10;
 
 /// Minimum token count required to build the compact bigram table tier.
+#[cfg(feature = "native")]
 const COMPACT_TIER_MIN_TOKENS: usize = 200_000;
 
 /// Minimum token count required to build the full bigram table tier.
+#[cfg(feature = "native")]
 const FULL_TIER_MIN_TOKENS: usize = 2_000_000;
 
 /// Maximum number of token transitions scattered per wave to bound memory on huge shards.
+#[cfg(feature = "native")]
 const WAVE_PAIRS: usize = 4_000_000;
 
 /// 64-bit little-endian shift-register bit writer for auxiliary extra bits.
@@ -158,17 +162,20 @@ impl<'a> BitReader<'a> {
     }
 }
 
+#[cfg(feature = "native")]
 mod private {
     pub trait Sealed {}
     impl Sealed for u16 {}
     impl Sealed for u32 {}
 }
 
+#[cfg(feature = "native")]
 trait BigramToken: Copy + Sync + private::Sealed {
     const MAX_VOCAB: u32;
     fn to_u32(self) -> u32;
 }
 
+#[cfg(feature = "native")]
 impl BigramToken for u16 {
     const MAX_VOCAB: u32 = 65_536;
 
@@ -178,6 +185,7 @@ impl BigramToken for u16 {
     }
 }
 
+#[cfg(feature = "native")]
 impl BigramToken for u32 {
     const MAX_VOCAB: u32 = MAX_VOCAB_SIZE;
 
@@ -195,6 +203,7 @@ pub struct BigramTable {
     pub row_len: Vec<u8>,
 }
 
+#[cfg(feature = "native")]
 struct ChunkRle {
     offsets: Vec<usize>,
     entries: Vec<(u32, u64)>,
@@ -202,6 +211,7 @@ struct ChunkRle {
 
 impl BigramTable {
     /// Builds a tiered top-K bigram table from `u16` tokens and frequency-sorted `rank_to_tok`.
+    #[cfg(feature = "native")]
     pub fn build_u16(
         tokens: &[u16],
         rank_to_tok: &[u32],
@@ -211,6 +221,7 @@ impl BigramTable {
     }
 
     /// Builds a tiered top-K bigram table from `u32` tokens and frequency-sorted `rank_to_tok`.
+    #[cfg(feature = "native")]
     pub fn build_u32(
         tokens: &[u32],
         rank_to_tok: &[u32],
@@ -294,6 +305,7 @@ fn validate_rank_to_tok(rank_to_tok: &[u32], vocab_size: u32) -> Result<(), Tokp
     Ok(())
 }
 
+#[cfg(feature = "native")]
 fn build_bigram_table<T: BigramToken>(
     tokens: &[T],
     rank_to_tok: &[u32],
@@ -867,6 +879,7 @@ impl BigramLzModel {
     }
 }
 
+#[cfg(feature = "native")]
 fn coalesce_sorted_counts(acc: &mut Vec<(u32, u64)>) {
     if acc.len() <= 1 {
         return;

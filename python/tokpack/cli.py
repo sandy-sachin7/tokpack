@@ -128,6 +128,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         "compressed_bytes": compressed_bytes,
         "ratio": round(ratio, 4),
     }
+    if shard.tensor_shape is not None:
+        info["tensor_shape"] = list(shard.tensor_shape)
     if args.json:
         print(json.dumps(info, indent=2))
     else:

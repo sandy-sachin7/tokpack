@@ -1505,3 +1505,126 @@ def test_open_memmap_lru_eviction_concurrency_and_pickle_uncached(
     assert mm_rt._cache is False
     np.testing.assert_array_equal(mm_rt[10:50], expected[10:50])
     assert len(memmap._SHARD_CACHE) == 0
+
+
+def test_encode_array_doc1_roundtrip_and_validation(tmp_path: Path) -> None:
+    docs = [3, 1, 300, 7]
+    total = sum(docs)
+    arr16 = np.arange(total, dtype=np.dtype("<u2")) % 1000
+    p16 = tmp_path / "docs16.tpk"
+    tokpack.encode_array(arr16, p16, vocab_size=1000, block_tokens=64, doc_lengths=docs)
+    s16 = tokpack.TpkShard(p16)
+    assert s16.doc_count == len(docs)
+    assert s16.verify() is True
+    start = 0
+    for idx, length in enumerate(docs):
+        assert s16.doc_range(idx) == (start, start + length)
+        np.testing.assert_array_equal(s16.read_doc(idx), arr16[start : start + length])
+        start += length
+    with pytest.raises(IndexError):
+        s16.doc_range(len(docs))
+    with pytest.raises(IndexError):
+        s16.read_doc(len(docs))
+
+    arr32 = (np.arange(total, dtype=np.dtype("<u4")) + 70_000)
+    p32 = tmp_path / "docs32.tpk"
+    tokpack.encode_array(arr32, p32, vocab_size=100_000, block_tokens=64, doc_lengths=docs)
+    s32 = tokpack.TpkShard(p32)
+    assert s32.doc_count == len(docs)
+    for idx, length in enumerate(docs):
+        assert s32.read_doc(idx).size == length
+    np.testing.assert_array_equal(np.concatenate([s32.read_doc(i) for i in range(len(docs))]), arr32)
+
+    # Empty shard with an explicit empty DOC1 index
+    p_empty = tmp_path / "docs_empty.tpk"
+    tokpack.encode_array(
+        np.empty(0, dtype=np.dtype("<u2")),
+        p_empty,
+        vocab_size=100,
+        block_tokens=16,
+        doc_lengths=[],
+    )
+    s_empty = tokpack.TpkShard(p_empty)
+    assert s_empty.doc_count == 0
+    with pytest.raises(IndexError):
+        s_empty.doc_range(0)
+
+    # Invalid doc_lengths rejected before writing
+    bad_paths = [
+        (tmp_path / "bad_sum.tpk", [3, 1, 300, 6]),
+        (tmp_path / "bad_zero.tpk", [3, 0, 301, 7]),
+        (tmp_path / "bad_neg.tpk", [3, -1, 305, 7]),
+        (tmp_path / "bad_bool.tpk", [3, True, 304, 7]),
+        (tmp_path / "bad_empty_docs.tpk", [1]),
+    ]
+    for path, bad_docs in bad_paths:
+        if path.name == "bad_empty_docs.tpk":
+            with pytest.raises(ValueError):
+                tokpack.encode_array(
+                    np.empty(0, dtype=np.dtype("<u2")),
+                    path,
+                    vocab_size=100,
+                    block_tokens=16,
+                    doc_lengths=bad_docs,
+                )
+        else:
+            with pytest.raises(ValueError):
+                tokpack.encode_array(
+                    arr16, path, vocab_size=1000, block_tokens=64, doc_lengths=bad_docs
+                )
+        assert not path.exists()
+
+
+def test_encode_hf_shards_embeds_docs_and_splits_at_shard_boundaries(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        [1, 2, 3, 4],
+        [],
+        [5, 6, 7],
+        list(range(10, 21)),  # 11 tokens crosses shard boundary
+        [30, 31],
+    ]
+    out_dir = tmp_path / "docs_shards"
+    metas = tokpack.encode_hf_shards(
+        ({"input_ids": r} for r in rows),
+        out_dir,
+        vocab_size=100,
+        shard_tokens=8,
+        prefix="doc",
+        block_tokens=4,
+        eos_token_id=99,
+    )
+    assert len(metas) == 3  # 24 total tokens (including EOS) packed into 8-token shards
+    seen_docs = []
+    for idx in range(len(metas)):
+        shard = tokpack.TpkShard(out_dir / f"doc_{idx:05d}.tpk")
+        assert shard.doc_count is not None
+        assert shard.doc_count > 0
+        assert sum(end - start for start, end in (shard.doc_range(i) for i in range(shard.doc_count))) == shard.total_tokens
+        for i in range(shard.doc_count):
+            start, end = shard.doc_range(i)
+            np.testing.assert_array_equal(shard.read_doc(i), shard.read_range(start, end - start))
+            seen_docs.append(shard.read_doc(i))
+
+    expected = np.array(
+        [1, 2, 3, 4, 99, 5, 6, 7, 99, *range(10, 21), 99, 30, 31, 99],
+        dtype=np.uint16,
+    )
+    np.testing.assert_array_equal(np.concatenate(seen_docs), expected)
+
+    # embed_docs=False produces legacy shards without DOC1
+    legacy_dir = tmp_path / "legacy_shards"
+    metas_legacy = tokpack.encode_hf_shards(
+        ({"input_ids": r} for r in rows),
+        legacy_dir,
+        vocab_size=100,
+        shard_tokens=8,
+        prefix="legacy",
+        block_tokens=4,
+        eos_token_id=99,
+        embed_docs=False,
+    )
+    assert len(metas_legacy) == len(metas)
+    for idx in range(len(metas_legacy)):
+        assert tokpack.TpkShard(legacy_dir / f"legacy_{idx:05d}.tpk").doc_count is None

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 import importlib.util
+import operator
 import os
 import tempfile
 from typing import TYPE_CHECKING, Any, Literal
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
     from .dataset import TpkDataset as TpkDataset
 
 DtypeName = Literal["uint16", "uint32"]
-CodecName = Literal["bigram_lz", "rans_order0"]
+CodecName = Literal["bigram_lz", "rans_order0", "multimodal_rvq"]
 _U32_LIMIT = 1 << 32
 _HF_SPOOL_CHUNK_TOKENS = 65_536
 
@@ -40,6 +41,29 @@ def _validate_encode_params(vocab_size: int, block_tokens: int) -> None:
     _validate_u32_param("block_tokens", block_tokens, min_value=1)
 
 
+def _normalize_doc_lengths(doc_lengths: Any) -> list[int] | None:
+    if doc_lengths is None:
+        return None
+    if isinstance(doc_lengths, (str, bytes, bytearray)):
+        raise ValueError("doc_lengths must be an iterable of non-negative integers")
+    out: list[int] = []
+    for value in doc_lengths:
+        if isinstance(value, bool):
+            raise ValueError("doc_lengths entries must be integers, got bool")
+        try:
+            length = operator.index(value)
+        except TypeError as exc:
+            raise ValueError(
+                f"doc_lengths entries must be integers, got {type(value).__name__}"
+            ) from exc
+        if length < 0 or length >= _U32_LIMIT:
+            raise ValueError(
+                f"doc_lengths entry {length} out of range [0, 2**32)"
+            )
+        out.append(length)
+    return out
+
+
 def encode_bin(
     src_bin: str | os.PathLike[str],
     dst_tpk: str | os.PathLike[str],
@@ -47,10 +71,12 @@ def encode_bin(
     vocab_size: int,
     block_tokens: int = 4096,
     codec: CodecName = "bigram_lz",
+    doc_lengths: Iterable[int] | None = None,
 ) -> dict[str, Any]:
     """Encode a raw little-endian token ``.bin`` file into a ``.tpk`` shard."""
     _validate_encode_params(vocab_size, block_tokens)
     _validate_codec(codec)
+    normalized_docs = _normalize_doc_lengths(doc_lengths)
     return _tokpack.encode_bin(
         os.fspath(src_bin),
         os.fspath(dst_tpk),
@@ -58,6 +84,7 @@ def encode_bin(
         vocab_size,
         block_tokens,
         codec,
+        normalized_docs,
     )
 
 
@@ -67,6 +94,7 @@ def encode_array(
     vocab_size: int,
     block_tokens: int = 4096,
     codec: CodecName = "bigram_lz",
+    doc_lengths: Iterable[int] | None = None,
 ) -> dict[str, Any]:
     """Encode a 1-D ``uint16`` or ``uint32`` NumPy array into a ``.tpk`` shard."""
     if not isinstance(arr, np.ndarray):
@@ -75,6 +103,7 @@ def encode_array(
         raise ValueError(f"expected 1-D array, got {arr.ndim}-D")
     _validate_encode_params(vocab_size, block_tokens)
     _validate_codec(codec)
+    normalized_docs = _normalize_doc_lengths(doc_lengths)
 
     if arr.dtype.kind == "u" and arr.dtype.itemsize == 2:
         dtype_name: DtypeName = "uint16"
@@ -94,6 +123,50 @@ def encode_array(
         vocab_size,
         block_tokens,
         codec,
+        normalized_docs,
+    )
+
+
+def encode_multimodal(
+    array: np.ndarray,
+    path: str | os.PathLike[str],
+    *,
+    vocab_size: int | None = None,
+    block_frames: int = 256,
+    doc_lengths: Iterable[int] | None = None,
+) -> dict[str, Any]:
+    """Encode a 2-D ``[T, Q]`` or 3-D ``[T, H, W]`` ``uint16``/``uint32`` array with ``CodecId=3``."""
+    if not isinstance(array, np.ndarray):
+        raise ValueError(f"expected numpy.ndarray, got {type(array).__name__}")
+    if array.ndim not in (2, 3):
+        raise ValueError(
+            f"expected 2-D [T, Q] or 3-D [T, H, W] array, got {array.ndim}-D"
+        )
+    if array.dtype.kind == "u" and array.dtype.itemsize == 2:
+        dtype_name: DtypeName = "uint16"
+        le_dtype = np.dtype("<u2")
+    elif array.dtype.kind == "u" and array.dtype.itemsize == 4:
+        dtype_name = "uint32"
+        le_dtype = np.dtype("<u4")
+    else:
+        raise ValueError(f"expected uint16 or uint32 dtype, got {array.dtype}")
+
+    _validate_u32_param("block_frames", block_frames, min_value=1)
+    if vocab_size is None:
+        vocab_size = int(array.max()) + 1 if array.size > 0 else 0
+    _validate_u32_param("vocab_size", vocab_size, min_value=0)
+    normalized_docs = _normalize_doc_lengths(doc_lengths)
+
+    arr_le = np.ascontiguousarray(array, dtype=le_dtype)
+    mv = memoryview(arr_le).cast("B")
+    return _tokpack.encode_multimodal_bytes(
+        mv,
+        os.fspath(path),
+        dtype_name,
+        list(arr_le.shape),
+        vocab_size,
+        block_frames,
+        normalized_docs,
     )
 
 
@@ -162,6 +235,40 @@ def _iter_hf_token_chunks(
         yield np.ascontiguousarray(seq, dtype=np_dtype)
         if eos_arr is not None:
             yield eos_arr
+
+
+def _iter_hf_documents(
+    dataset: Iterable[Mapping[str, Any]],
+    column: str,
+    vocab_size: int,
+    np_dtype: np.dtype[Any],
+    eos_arr: np.ndarray | None,
+) -> Iterable[np.ndarray]:
+    for row in dataset:
+        if column not in row:
+            raise KeyError(f"column {column!r} not found in dataset row")
+        seq = np.asarray(row[column])
+        if seq.size == 0:
+            continue
+        if seq.ndim != 1:
+            raise ValueError(
+                f"expected 1-D token sequence in column {column!r}, got {seq.ndim}-D"
+            )
+        if not np.issubdtype(seq.dtype, np.integer):
+            raise ValueError(
+                f"expected integer token IDs in column {column!r}, got {seq.dtype}"
+            )
+        min_val = int(seq.min())
+        max_val = int(seq.max())
+        if min_val < 0 or max_val >= vocab_size:
+            raise ValueError(
+                f"token ID out of range [0, {vocab_size}): min={min_val}, max={max_val}"
+            )
+        seq_arr = np.ascontiguousarray(seq, dtype=np_dtype)
+        if eos_arr is None:
+            yield seq_arr
+        else:
+            yield np.concatenate((seq_arr, eos_arr))
 
 
 def encode_hf_dataset(
@@ -259,12 +366,16 @@ def encode_hf_shards(
     block_tokens: int = 4096,
     codec: CodecName = "bigram_lz",
     eos_token_id: int | None = None,
+    embed_docs: bool = True,
 ) -> list[dict[str, Any]]:
     """Stream token sequences into fixed-capacity ``.tpk`` shards under ``output_dir``.
 
     Buffers at most ``shard_tokens`` tokens in memory at a time, flushing each
-    full shard to ``<prefix>_<index:05d>.tpk`` before continuing. Returns the
-    metadata list for all written shards, or ``[]`` if zero tokens were yielded.
+    full shard to ``<prefix>_<index:05d>.tpk`` before continuing. When
+    ``embed_docs`` is true, each row's token length (excluding empty rows and
+    splitting documents that cross shard boundaries) is embedded as ``DOC1``.
+    Returns the metadata list for all written shards, or ``[]`` if zero tokens
+    were yielded.
     """
     if isinstance(shard_tokens, bool) or not isinstance(shard_tokens, int):
         raise ValueError(
@@ -286,6 +397,7 @@ def encode_hf_shards(
     small_buf: list[np.ndarray] = []
     small_tokens = 0
     shard_parts: list[np.ndarray] = []
+    shard_docs: list[int] = []
     shard_buf_tokens = 0
     shard_idx = 0
     metas: list[dict[str, Any]] = []
@@ -312,6 +424,8 @@ def encode_hf_shards(
         shard_buf_tokens = 0
         dst_tpk = os.path.join(out_dir, f"{prefix}_{shard_idx:05d}.tpk")
         written_paths.append(dst_tpk)
+        docs_for_shard = list(shard_docs) if embed_docs else None
+        shard_docs.clear()
         metas.append(
             encode_array(
                 combined,
@@ -319,14 +433,21 @@ def encode_hf_shards(
                 vocab_size=vocab_size,
                 block_tokens=block_tokens,
                 codec=codec,
+                doc_lengths=docs_for_shard,
             )
         )
         shard_idx += 1
 
     try:
-        for chunk in _iter_hf_token_chunks(
-            dataset, column, vocab_size, np_dtype, eos_arr
-        ):
+        if embed_docs:
+            stream: Iterable[np.ndarray] = _iter_hf_documents(
+                dataset, column, vocab_size, np_dtype, eos_arr
+            )
+        else:
+            stream = _iter_hf_token_chunks(
+                dataset, column, vocab_size, np_dtype, eos_arr
+            )
+        for chunk in stream:
             offset = 0
             chunk_len = chunk.size
             while offset < chunk_len:
@@ -337,6 +458,8 @@ def encode_hf_shards(
                 small_buf.append(piece)
                 small_tokens += take
                 shard_buf_tokens += take
+                if embed_docs:
+                    shard_docs.append(take)
                 offset += take
                 if shard_buf_tokens == shard_tokens:
                     _flush_shard()
@@ -400,6 +523,50 @@ class TpkShard:
     def sha256(self) -> str:
         return self._reader.sha256
 
+    @property
+    def tensor_shape(self) -> tuple[int, ...] | None:
+        """Multimodal tensor shape ``[T, Q]`` or ``[T, H, W]``, or ``None`` for 1-D shards."""
+        shape = self._reader.tensor_shape
+        return tuple(shape) if shape is not None else None
+
+    def read_frames(self, start_frame: int, num_frames: int) -> np.ndarray:
+        """Decode ``num_frames`` contiguous frames starting at ``start_frame`` as a shaped NumPy array."""
+        tshape = self.tensor_shape
+        if tshape is None:
+            raise ValueError("read_frames requires a multimodal (CodecId=3) shard")
+        if (
+            isinstance(start_frame, bool)
+            or not isinstance(start_frame, int)
+            or isinstance(num_frames, bool)
+            or not isinstance(num_frames, int)
+        ):
+            raise TypeError("start_frame and num_frames must be integers")
+        if start_frame < 0 or num_frames < 0:
+            raise IndexError(
+                f"frame range ({start_frame}, {num_frames}) out of bounds for shape {tshape}"
+            )
+        buf = self._reader.read_frames_bytes(start_frame, num_frames)
+        arr = np.frombuffer(buf, dtype=self._np_dtype)
+        return arr.reshape((num_frames, *tshape[1:]))
+
+    @property
+    def doc_count(self) -> int | None:
+        """Number of embedded documents, or ``None`` when no ``DOC1`` index is present."""
+        return self._reader.doc_count
+
+    def doc_range(self, idx: int) -> tuple[int, int]:
+        """Return the ``(start, end)`` token range of document ``idx``."""
+        if idx < 0 or idx >= (1 << 64):
+            raise IndexError(f"document index {idx} out of range")
+        return self._reader.doc_range(idx)
+
+    def read_doc(self, idx: int) -> np.ndarray:
+        """Decode and return document ``idx`` as a writable 1-D NumPy array."""
+        if idx < 0 or idx >= (1 << 64):
+            raise IndexError(f"document index {idx} out of range")
+        buf = self._reader.read_doc_bytes(idx)
+        return np.frombuffer(buf, dtype=self._np_dtype)
+
     def read_block(self, idx: int) -> np.ndarray:
         """Decode and return block ``idx`` as a writable 1-D NumPy array."""
         if idx < 0 or idx >= (1 << 64):
@@ -437,12 +604,14 @@ def _torch_available() -> bool:
         return False
 
 
+from .engine import DistributedTpkLoader, TpkMixSource
 from .memmap import TpkMemmap, clear_memmap_cache, open_memmap
 from .remote import RemoteStats, RemoteTpkShard, open_remote
 
 __all__ = [
     "encode_bin",
     "encode_array",
+    "encode_multimodal",
     "encode_hf_dataset",
     "encode_hf_shards",
     "TpkShard",
@@ -452,6 +621,8 @@ __all__ = [
     "RemoteTpkShard",
     "RemoteStats",
     "open_remote",
+    "TpkMixSource",
+    "DistributedTpkLoader",
 ]
 if _torch_available():
     __all__.append("TpkDataset")

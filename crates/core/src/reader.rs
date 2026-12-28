@@ -1,18 +1,24 @@
+#[cfg(feature = "native")]
 use std::fs::File;
 use std::io::Cursor;
+#[cfg(feature = "native")]
 use std::path::Path;
 
+#[cfg(feature = "native")]
 use memmap2::Mmap;
+#[cfg(feature = "native")]
 use rayon::prelude::*;
+#[cfg(feature = "native")]
 use sha2::{Digest, Sha256};
 
 use crate::bigram_model::V2_EV_PROB_BITS;
 use crate::format::{crc32_ieee, crc32_ieee_two};
 use crate::rans::{decode_block_u16_fast, decode_block_u32_fast, DecodeTable};
+#[cfg(feature = "native")]
 use crate::writer::update_sha256_le;
 use crate::{
     decode_block_v2_u16_fast, decode_block_v2_u32, BigramLzModel, BlockIndex, CodecId, Dtype,
-    FastV2U16Tables, FreqModel, Header, TokpackError, HEADER_SIZE,
+    FastV2U16Tables, FreqModel, Header, RvqModel, TokpackError, HEADER_SIZE, MIN_V3_GROUP_BYTES,
 };
 
 mod private {
@@ -41,6 +47,13 @@ trait ReaderToken: Copy + Default + Send + Sync + private::Sealed {
         model: &BigramLzModel,
         out: &mut [Self],
     ) -> Result<(), TokpackError>;
+    fn decode_block_v3(
+        data: &[u8],
+        num_tokens: usize,
+        model: &RvqModel,
+        out: &mut [Self],
+    ) -> Result<(), TokpackError>;
+    #[cfg(feature = "native")]
     fn update_sha256(hasher: &mut Sha256, tokens: &[Self]);
 }
 
@@ -83,6 +96,16 @@ impl ReaderToken for u16 {
         ))
     }
 
+    fn decode_block_v3(
+        data: &[u8],
+        num_tokens: usize,
+        model: &RvqModel,
+        out: &mut [Self],
+    ) -> Result<(), TokpackError> {
+        model.decode_block_u16(data, num_tokens, out)
+    }
+
+    #[cfg(feature = "native")]
     fn update_sha256(hasher: &mut Sha256, tokens: &[Self]) {
         update_sha256_le(hasher, tokens, u16::to_le_bytes);
     }
@@ -120,6 +143,16 @@ impl ReaderToken for u32 {
         decode_block_v2_u32(data, num_tokens, model, out)
     }
 
+    fn decode_block_v3(
+        data: &[u8],
+        num_tokens: usize,
+        model: &RvqModel,
+        out: &mut [Self],
+    ) -> Result<(), TokpackError> {
+        model.decode_block_u32(data, num_tokens, out)
+    }
+
+    #[cfg(feature = "native")]
     fn update_sha256(hasher: &mut Sha256, tokens: &[Self]) {
         update_sha256_le(hasher, tokens, u32::to_le_bytes);
     }
@@ -136,16 +169,19 @@ enum ReaderModel {
     RansOrder0(DecodeTable),
     BigramLzU16(Box<FastV2U16Reader>),
     BigramLzU32(Box<BigramLzModel>),
+    MultimodalRvq(Box<RvqModel>),
 }
 
 const MIN_V1_BLOCK_BYTES: u64 = 20;
 const MIN_V2_BLOCK_BYTES: u64 = 36;
 
+#[cfg(feature = "native")]
 enum ReaderBacking {
     Mmap(Mmap),
     Owned(Vec<u8>),
 }
 
+#[cfg(feature = "native")]
 impl ReaderBacking {
     fn as_slice(&self) -> &[u8] {
         match self {
@@ -156,6 +192,7 @@ impl ReaderBacking {
 }
 
 /// Random-access reader for `.tpk` container files (memory-mapped or owned bytes).
+#[cfg(feature = "native")]
 pub struct TpkReader {
     backing: ReaderBacking,
     decoder: TpkBlockDecoder,
@@ -248,6 +285,16 @@ fn parse_reader_model(
                 Ok(ReaderModel::Empty)
             }
         }
+        CodecId::MultimodalRvqRans => {
+            let rvq_model = RvqModel::read_from(
+                model_cursor,
+                header.vocab_size,
+                header.prob_bits,
+                header.total_tokens,
+                header.block_tokens,
+            )?;
+            Ok(ReaderModel::MultimodalRvq(Box::new(rvq_model)))
+        }
     }
 }
 
@@ -314,8 +361,12 @@ impl TpkBlockDecoder {
         }
 
         let payload_len = footer_offset - payload_start;
-        let index =
-            BlockIndex::read_from_slice(footer_index_bytes, header.num_blocks, payload_len)?;
+        let index = BlockIndex::read_from_slice(
+            footer_index_bytes,
+            header.num_blocks,
+            payload_len,
+            header.total_tokens,
+        )?;
 
         if let Some(expected_meta_crc) = index.metadata_crc32() {
             let actual_meta_crc = crc32_ieee_two(header_bytes, &model_slice[..model_len as usize]);
@@ -337,6 +388,10 @@ impl TpkBlockDecoder {
         let min_block_bytes = match header.codec {
             CodecId::RansOrder0 => MIN_V1_BLOCK_BYTES,
             CodecId::BigramLzRans => MIN_V2_BLOCK_BYTES,
+            CodecId::MultimodalRvqRans => match &model {
+                ReaderModel::MultimodalRvq(m) => (m.num_groups as u64) * MIN_V3_GROUP_BYTES,
+                _ => 0,
+            },
         };
         for (block_idx, pair) in index.offsets.windows(2).enumerate() {
             let block_bytes = pair[1] - pair[0];
@@ -359,6 +414,34 @@ impl TpkBlockDecoder {
     /// Returns the parsed `.tpk` container header.
     pub fn header(&self) -> &Header {
         &self.header
+    }
+
+    /// Returns the multimodal tensor shape (`[T, Q]` or `[T, H, W]`) when `CodecId::MultimodalRvqRans` is used.
+    pub fn tensor_shape(&self) -> Option<&[u64]> {
+        match &self.model {
+            ReaderModel::MultimodalRvq(m) => Some(&m.shape_dims),
+            _ => None,
+        }
+    }
+
+    /// Returns whether the optional metadata CRC-32 footer checksum is present and verified.
+    pub fn has_metadata_crc32(&self) -> bool {
+        self.index.metadata_crc32().is_some()
+    }
+
+    /// Returns the embedded document count when the `DOC1` footer extension is present.
+    pub fn doc_count(&self) -> Option<usize> {
+        self.index.doc_index.as_ref().map(|d| d.doc_count())
+    }
+
+    /// Returns the `(start_token, end_token)` range for document `doc_idx`.
+    pub fn doc_range(&self, doc_idx: usize) -> Result<(u64, u64), TokpackError> {
+        match &self.index.doc_index {
+            Some(doc_index) => doc_index.doc_range(doc_idx),
+            None => Err(TokpackError::CorruptFooter(
+                "missing DOC1 document index footer extension".to_string(),
+            )),
+        }
     }
 
     /// Returns the byte offset where compressed block payloads begin.
@@ -468,6 +551,7 @@ impl TpkBlockDecoder {
     }
 }
 
+#[cfg(feature = "native")]
 impl TpkReader {
     /// Opens and validates a `.tpk` container header, frequency model, and block index via `mmap`.
     pub fn open(path: &Path) -> Result<Self, TokpackError> {
@@ -522,6 +606,79 @@ impl TpkReader {
         self.decoder.header()
     }
 
+    /// Returns the multimodal tensor shape (`[T, Q]` or `[T, H, W]`) when `CodecId::MultimodalRvqRans` is used.
+    pub fn tensor_shape(&self) -> Option<&[u64]> {
+        self.decoder.tensor_shape()
+    }
+
+    /// Decodes `num_frames` contiguous `u16` frames starting at `start_frame` into `out`.
+    pub fn read_frames_u16(
+        &self,
+        start_frame: u64,
+        num_frames: usize,
+        out: &mut Vec<u16>,
+    ) -> Result<(), TokpackError> {
+        self.read_frames_inner(start_frame, num_frames, out)
+    }
+
+    /// Decodes `num_frames` contiguous `u32` frames starting at `start_frame` into `out`.
+    pub fn read_frames_u32(
+        &self,
+        start_frame: u64,
+        num_frames: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), TokpackError> {
+        self.read_frames_inner(start_frame, num_frames, out)
+    }
+
+    fn read_frames_inner<T: ReaderToken>(
+        &self,
+        start_frame: u64,
+        num_frames: usize,
+        out: &mut Vec<T>,
+    ) -> Result<(), TokpackError> {
+        self.decoder.check_dtype(T::DTYPE)?;
+        let (total_frames, frame_stride) = match &self.decoder.model {
+            ReaderModel::MultimodalRvq(m) => (m.shape_dims[0], m.frame_stride),
+            _ => {
+                return Err(TokpackError::InvalidModel(
+                    "read_frames requires a CodecId::MultimodalRvqRans shard".to_string(),
+                ));
+            }
+        };
+        let end_frame =
+            start_frame
+                .checked_add(num_frames as u64)
+                .ok_or(TokpackError::OutOfBounds {
+                    requested: u64::MAX,
+                    total: total_frames,
+                })?;
+        if end_frame > total_frames {
+            return Err(TokpackError::OutOfBounds {
+                requested: end_frame,
+                total: total_frames,
+            });
+        }
+        let start_tok = start_frame
+            .checked_mul(frame_stride)
+            .ok_or(TokpackError::OutOfBounds {
+                requested: u64::MAX,
+                total: self.decoder.header.total_tokens,
+            })?;
+        let len_toks_u64 =
+            (num_frames as u64)
+                .checked_mul(frame_stride)
+                .ok_or(TokpackError::OutOfBounds {
+                    requested: u64::MAX,
+                    total: self.decoder.header.total_tokens,
+                })?;
+        let len_toks = usize::try_from(len_toks_u64).map_err(|_| TokpackError::OutOfBounds {
+            requested: len_toks_u64,
+            total: usize::MAX as u64,
+        })?;
+        self.read_range_inner(start_tok, len_toks, out)
+    }
+
     /// Decodes a single `u16` block at `block_idx` into `out`.
     pub fn read_block_u16(&self, block_idx: u64, out: &mut Vec<u16>) -> Result<(), TokpackError> {
         self.read_block_inner(block_idx, out)
@@ -568,6 +725,45 @@ impl TpkReader {
             Dtype::U16 => self.verify_sha256_inner::<u16>(),
             Dtype::U32 => self.verify_sha256_inner::<u32>(),
         }
+    }
+
+    /// Returns whether the optional metadata CRC-32 footer checksum is present and verified.
+    pub fn has_metadata_crc32(&self) -> bool {
+        self.decoder.has_metadata_crc32()
+    }
+
+    /// Returns the embedded document count when the `DOC1` footer extension is present.
+    pub fn doc_count(&self) -> Option<usize> {
+        self.decoder.doc_count()
+    }
+
+    /// Returns the `(start_token, end_token)` range for document `doc_idx`.
+    pub fn doc_range(&self, doc_idx: usize) -> Result<(u64, u64), TokpackError> {
+        self.decoder.doc_range(doc_idx)
+    }
+
+    /// Decodes all `u16` tokens of document `doc_idx` into `out`.
+    pub fn read_doc_u16(&self, doc_idx: usize, out: &mut Vec<u16>) -> Result<(), TokpackError> {
+        self.read_doc_inner(doc_idx, out)
+    }
+
+    /// Decodes all `u32` tokens of document `doc_idx` into `out`.
+    pub fn read_doc_u32(&self, doc_idx: usize, out: &mut Vec<u32>) -> Result<(), TokpackError> {
+        self.read_doc_inner(doc_idx, out)
+    }
+
+    fn read_doc_inner<T: ReaderToken>(
+        &self,
+        doc_idx: usize,
+        out: &mut Vec<T>,
+    ) -> Result<(), TokpackError> {
+        let (start, end) = self.decoder.doc_range(doc_idx)?;
+        let len_u64 = end - start;
+        let len = usize::try_from(len_u64).map_err(|_| TokpackError::OutOfBounds {
+            requested: len_u64,
+            total: usize::MAX as u64,
+        })?;
+        self.read_range_inner(start, len, out)
     }
 
     fn block_payload(&self, block_idx: u64) -> &[u8] {
@@ -760,6 +956,7 @@ fn decode_block_indexed<T: ReaderToken>(
             T::decode_block_v2_u16(payload, count, v2_reader, out)
         }
         ReaderModel::BigramLzU32(v2_model) => T::decode_block_v2_u32(payload, count, v2_model, out),
+        ReaderModel::MultimodalRvq(rvq_model) => T::decode_block_v3(payload, count, rvq_model, out),
     };
     res.map_err(|err| match err {
         TokpackError::CorruptBlock(_) => TokpackError::CorruptBlock(block_idx),
@@ -767,7 +964,7 @@ fn decode_block_indexed<T: ReaderToken>(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
     use crate::{write_u16_file, write_u32_file, Dtype, HEADER_SIZE};
@@ -1257,6 +1454,7 @@ mod tests {
             offsets: vec![0, 0],
             block_crc32: None,
             metadata_crc32: None,
+            doc_index: None,
         }
         .write_to(&mut buf)
         .unwrap();
@@ -1583,6 +1781,7 @@ mod tests {
             offsets: vec![0, 0],
             block_crc32: None,
             metadata_crc32: None,
+            doc_index: None,
         }
         .write_to(&mut buf)
         .unwrap();
@@ -1596,6 +1795,15 @@ mod tests {
 
     fn exercise_reader_safely(reader: &TpkReader) {
         let header = reader.header();
+        if let Some(doc_count) = reader.doc_count() {
+            if doc_count > 0 {
+                let _ = reader.doc_range(0);
+                let _ = reader.doc_range(doc_count - 1);
+                let _ = reader.doc_range(doc_count);
+            }
+        } else {
+            let _ = reader.doc_range(0);
+        }
         if header.block_tokens <= 65_536 && header.num_blocks <= 64 {
             match header.dtype {
                 Dtype::U16 => {
@@ -1609,6 +1817,13 @@ mod tests {
                     let _ = reader.read_range_u16(0, 16, &mut range);
                     let tail_start = header.total_tokens.saturating_sub(16);
                     let _ = reader.read_range_u16(tail_start, 16, &mut range);
+                    if let Some(doc_count) = reader.doc_count() {
+                        if doc_count > 0 {
+                            let mut doc = Vec::new();
+                            let _ = reader.read_doc_u16(0, &mut doc);
+                            let _ = reader.read_doc_u16(doc_count - 1, &mut doc);
+                        }
+                    }
                 }
                 Dtype::U32 => {
                     let mut blk = Vec::new();
@@ -1621,6 +1836,13 @@ mod tests {
                     let _ = reader.read_range_u32(0, 16, &mut range);
                     let tail_start = header.total_tokens.saturating_sub(16);
                     let _ = reader.read_range_u32(tail_start, 16, &mut range);
+                    if let Some(doc_count) = reader.doc_count() {
+                        if doc_count > 0 {
+                            let mut doc = Vec::new();
+                            let _ = reader.read_doc_u32(0, &mut doc);
+                            let _ = reader.read_doc_u32(doc_count - 1, &mut doc);
+                        }
+                    }
                 }
             }
             let _ = reader.verify_sha256();
@@ -1712,6 +1934,7 @@ mod tests {
             offsets: vec![0u64; 17],
             block_crc32: None,
             metadata_crc32: None,
+            doc_index: None,
         }
         .write_to(&mut forged)
         .unwrap();
@@ -1728,6 +1951,8 @@ mod tests {
         let tmp_u32_v1 = TempFile::new("fuzz_seed_u32_v1");
         let tmp_u16_v2 = TempFile::new("fuzz_seed_u16_v2");
         let tmp_u32_v2 = TempFile::new("fuzz_seed_u32_v2");
+        let tmp_u16_docs = TempFile::new("fuzz_seed_u16_docs");
+        let tmp_u32_docs = TempFile::new("fuzz_seed_u32_docs");
 
         let tokens_u16 = text_like_u16_tokens(1_500);
         let tokens_u32: Vec<u32> = tokens_u16
@@ -1774,17 +1999,45 @@ mod tests {
             crate::CodecId::BigramLzRans,
         )
         .unwrap();
+        let doc_lengths = [1u32, 7, 256, 3, 333, 900];
+        debug_assert_eq!(
+            doc_lengths.iter().map(|&v| v as usize).sum::<usize>(),
+            tokens_u16.len()
+        );
+        crate::write_u16_file_with_codec_and_docs(
+            tmp_u16_docs.path(),
+            &tokens_u16,
+            4096,
+            512,
+            crate::CodecId::BigramLzRans,
+            &doc_lengths,
+        )
+        .unwrap();
+        crate::write_u32_file_with_codec_and_docs(
+            tmp_u32_docs.path(),
+            &tokens_u32,
+            80_000,
+            512,
+            crate::CodecId::BigramLzRans,
+            &doc_lengths,
+        )
+        .unwrap();
 
         let seeds = [
             fs::read(tmp_u16_v1.path()).unwrap(),
             fs::read(tmp_u32_v1.path()).unwrap(),
             fs::read(tmp_u16_v2.path()).unwrap(),
             fs::read(tmp_u32_v2.path()).unwrap(),
+            fs::read(tmp_u16_docs.path()).unwrap(),
+            fs::read(tmp_u32_docs.path()).unwrap(),
         ];
 
-        for seed in &seeds {
+        for (seed_idx, seed) in seeds.iter().enumerate() {
             let reader = TpkReader::open_bytes(seed.clone()).unwrap();
             reader.verify_sha256().unwrap();
+            if seed_idx >= 4 {
+                assert_eq!(reader.doc_count(), Some(doc_lengths.len()));
+            }
         }
 
         let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
@@ -2130,5 +2383,213 @@ mod tests {
             ),
             "expected CorruptHeader or InvalidModel for v2 model bitflip, got {err_v2:?}"
         );
+    }
+    fn append_footer_tlv(mut tpk_bytes: Vec<u8>, tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let split = tpk_bytes.len() - 8;
+        let footer_offset = tpk_bytes[split..].to_vec();
+        tpk_bytes.truncate(split);
+        crate::format::write_tlv_record(&mut tpk_bytes, tag, payload).unwrap();
+        tpk_bytes.extend_from_slice(&footer_offset);
+        tpk_bytes
+    }
+
+    #[test]
+    fn test_doc1_roundtrip_ranges_and_reads() {
+        let tokens: Vec<u16> = (0..20).map(|i| (i * 7 % 19) as u16).collect();
+        let docs = [3u32, 1, 9, 7];
+        let tmp = TempFile::new("doc1_roundtrip_u16");
+        crate::write_u16_file_with_docs(tmp.path(), &tokens, 32, 8, &docs).unwrap();
+        let reader = TpkReader::open(tmp.path()).unwrap();
+        let header = reader.header();
+        assert_eq!(header.total_tokens, 20);
+        assert_eq!(reader.doc_count(), Some(4));
+        reader.verify_sha256().unwrap();
+        let mut expected_start = 0u64;
+        for (idx, &len) in docs.iter().enumerate() {
+            let range = reader.doc_range(idx).unwrap();
+            assert_eq!(range, (expected_start, expected_start + u64::from(len)));
+            let mut out = Vec::new();
+            reader.read_doc_u16(idx, &mut out).unwrap();
+            assert_eq!(out, tokens[range.0 as usize..range.1 as usize]);
+            expected_start += u64::from(len);
+        }
+        assert!(matches!(
+            reader.doc_range(4),
+            Err(TokpackError::OutOfBounds {
+                requested: 4,
+                total: 4
+            })
+        ));
+        let bytes = fs::read(tmp.path()).unwrap();
+        let decoder = build_decoder_from_bytes(&bytes);
+        assert_eq!(decoder.doc_count(), Some(4));
+        assert_eq!(decoder.doc_range(2).unwrap(), (4, 13));
+        assert!(matches!(
+            decoder.doc_range(9),
+            Err(TokpackError::OutOfBounds { .. })
+        ));
+
+        let tokens32: Vec<u32> = tokens.iter().map(|&t| 70_000 + u32::from(t)).collect();
+        let tmp32 = TempFile::new("doc1_roundtrip_u32");
+        crate::write_u32_file_with_docs(tmp32.path(), &tokens32, 100_000, 8, &docs).unwrap();
+        let reader32 = TpkReader::open(tmp32.path()).unwrap();
+        assert_eq!(reader32.doc_count(), Some(4));
+        for (idx, &len) in docs.iter().enumerate() {
+            let (start, end) = reader32.doc_range(idx).unwrap();
+            assert_eq!(end - start, u64::from(len));
+            let mut out = Vec::new();
+            reader32.read_doc_u32(idx, &mut out).unwrap();
+            assert_eq!(out, tokens32[start as usize..end as usize]);
+        }
+        let bytes32 = fs::read(tmp32.path()).unwrap();
+        let decoder32 = build_decoder_from_bytes(&bytes32);
+        assert_eq!(decoder32.doc_count(), Some(4));
+    }
+
+    #[test]
+    fn test_doc1_bitflips_in_tag_payload_and_crc_rejected() {
+        let tokens: Vec<u16> = (0..12).map(|i| i as u16).collect();
+        let docs = [4u32, 8];
+        let tmp = TempFile::new("doc1_bitflip");
+        crate::write_u16_file_with_docs(tmp.path(), &tokens, 16, 4, &docs).unwrap();
+        let base = fs::read(tmp.path()).unwrap();
+        let footer_offset = u64::from_le_bytes(base[base.len() - 8..].try_into().unwrap()) as usize;
+        let num_blocks = 3usize;
+        let base_len = (num_blocks + 1) * 8 + num_blocks * 4 + 4;
+        let doc1_start = footer_offset + base_len;
+
+        // tag bitflip (first byte of DOC1 tag)
+        let mut bad_tag = base.clone();
+        bad_tag[doc1_start] ^= 0x01;
+        assert!(matches!(
+            TpkReader::open_bytes(bad_tag).err().unwrap(),
+            TokpackError::CorruptFooter(_)
+        ));
+
+        // payload bitflip (first byte after tag + payload_len)
+        let mut bad_payload = base.clone();
+        bad_payload[doc1_start + 8] ^= 0x01;
+        assert!(matches!(
+            TpkReader::open_bytes(bad_payload).err().unwrap(),
+            TokpackError::CorruptFooter(_)
+        ));
+
+        // ext_crc32 bitflip (last record byte is final CRC byte)
+        let mut bad_crc = base;
+        let last = bad_crc.len() - 8 - 1;
+        bad_crc[last] ^= 0x01;
+        assert!(matches!(
+            TpkReader::open_bytes(bad_crc).err().unwrap(),
+            TokpackError::CorruptFooter(_)
+        ));
+    }
+
+    #[test]
+    fn test_doc1_validation_unknown_skip_duplicates_and_trailing_garbage() {
+        let tokens: Vec<u16> = (0..10).map(|i| i as u16).collect();
+        let tmp = TempFile::new("doc1_validation");
+        write_u16_file(tmp.path(), &tokens, 16, 4).unwrap();
+        let plain = fs::read(tmp.path()).unwrap();
+
+        // Unknown TLV with valid CRC is skipped; no DOC1 results in doc_count None.
+        let unknown = append_footer_tlv(plain.clone(), b"ZZ9!", b"opaque");
+        let reader = TpkReader::open_bytes(unknown).unwrap();
+        assert_eq!(reader.doc_count(), None);
+        assert!(matches!(
+            reader.doc_range(0),
+            Err(TokpackError::CorruptFooter(_))
+        ));
+        assert_eq!(reader.read_all_u16().unwrap(), tokens);
+
+        // sum(doc_lengths) != total_tokens rejected (valid TLV CRC, invalid DOC1 sum).
+        let mut bad_sum_payload = Vec::new();
+        bad_sum_payload.extend_from_slice(&1u64.to_le_bytes());
+        bad_sum_payload.push(9); // total is 10
+        let bad_sum = append_footer_tlv(plain.clone(), &crate::format::DOC1_TAG, &bad_sum_payload);
+        assert!(matches!(
+            TpkReader::open_bytes(bad_sum).err().unwrap(),
+            TokpackError::CorruptFooter(_)
+        ));
+
+        // num_docs > total_tokens rejected before allocation.
+        let mut huge_docs_payload = Vec::new();
+        huge_docs_payload.extend_from_slice(&u64::MAX.to_le_bytes());
+        let huge_docs =
+            append_footer_tlv(plain.clone(), &crate::format::DOC1_TAG, &huge_docs_payload);
+        assert!(matches!(
+            TpkReader::open_bytes(huge_docs).err().unwrap(),
+            TokpackError::CorruptFooter(_)
+        ));
+
+        // Duplicate DOC1 records rejected.
+        let mut good_payload = Vec::new();
+        good_payload.extend_from_slice(&2u64.to_le_bytes());
+        good_payload.extend_from_slice(&[4, 6]);
+        let duplicate = append_footer_tlv(
+            append_footer_tlv(plain.clone(), &crate::format::DOC1_TAG, &good_payload),
+            &crate::format::DOC1_TAG,
+            &good_payload,
+        );
+        assert!(matches!(
+            TpkReader::open_bytes(duplicate).err().unwrap(),
+            TokpackError::CorruptFooter(_)
+        ));
+
+        // Truncated TLV / trailing garbage rejected.
+        let mut truncated = plain.clone();
+        let split = truncated.len() - 8;
+        let footer_offset = truncated.split_off(split);
+        truncated.extend_from_slice(b"DOC1\x01\x00");
+        truncated.extend_from_slice(&footer_offset);
+        assert!(matches!(
+            TpkReader::open_bytes(truncated).err().unwrap(),
+            TokpackError::CorruptFooter(_)
+        ));
+
+        let mut trailing = plain.clone();
+        let split = trailing.len() - 8;
+        let footer_offset = trailing.split_off(split);
+        trailing.extend_from_slice(b"garbage");
+        trailing.extend_from_slice(&footer_offset);
+        assert!(matches!(
+            TpkReader::open_bytes(trailing).err().unwrap(),
+            TokpackError::CorruptFooter(_)
+        ));
+
+        // Writer rejects invalid document lengths before touching the destination.
+        let dst = TempFile::new("doc1_write_validation");
+        assert!(matches!(
+            crate::write_u16_file_with_docs(dst.path(), &tokens, 16, 4, &[4, 5]).unwrap_err(),
+            TokpackError::CorruptFooter(_)
+        ));
+        assert!(matches!(
+            crate::write_u16_file_with_docs(dst.path(), &tokens, 16, 4, &[0, 10]).unwrap_err(),
+            TokpackError::CorruptFooter(_)
+        ));
+        assert!(!dst.path().exists());
+    }
+
+    #[test]
+    fn test_legacy_golden_vectors_remain_readable_without_doc1() {
+        let vectors_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/vectors");
+        for name in [
+            "empty_u16.tpk",
+            "v1_u16.tpk",
+            "v1_u32.tpk",
+            "v2_u16.tpk",
+            "v2_u32.tpk",
+        ] {
+            let path = vectors_dir.join(name);
+            let reader = TpkReader::open(&path)
+                .unwrap_or_else(|err| panic!("legacy golden vector {name} should open: {err:?}"));
+            assert_eq!(reader.doc_count(), None, "{name} should not have DOC1");
+            assert!(matches!(
+                reader.doc_range(0),
+                Err(TokpackError::CorruptFooter(_))
+            ));
+            reader
+                .verify_sha256()
+                .unwrap_or_else(|err| panic!("legacy golden vector {name} verify: {err:?}"));
+        }
     }
 }

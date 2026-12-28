@@ -4,6 +4,22 @@ All notable changes to `tokpack` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-29
+
+### Added
+
+- Milestone 1 (distributed streaming engine and `DOC1` boundaries):
+  - Additive in-file `DOC1` footer TLV extension (`crates/core/src/format.rs`, `writer.rs`, `reader.rs`, `docs/FORMAT.md`, `tests/vectors/v2_u32_docs.tpk`) embedding ULEB128 document boundaries with CRC-32 verification and strict sum/count bounds checks. Exposes `write_u16_file_with_docs`, `write_u32_file_with_docs`, `TpkReader::doc_count`/`doc_range`/`read_doc_u16`/`u32`, `TpkBlockDecoder::doc_count`/`doc_range`, Python `encode_array(..., doc_lengths=...)`, `encode_hf_shards(..., embed_docs=True)`, `TpkShard.doc_count`/`doc_range`/`read_doc`, and `DOC1` support in `reference/tpk_ref_decode.py` and `tokpack.megatron` (`tpk_to_megatron(..., src_idx=None)`).
+  - Native Rust async object-store prefetcher (`tokpack-core` optional feature `remote` in `crates/core/src/remote.rs`, backed by `object_store` + `tokio`) supporting `s3://`, `gs://`, `r2://`, `http://`, `https://`, and `file://` with 3-request shard open, coalesced `get_range` reads, `ETag` validation, bounded decoded-block LRU cache, PID-safe lazy Tokio runtime, and GIL-free `_RustRemoteShard` bindings. Added `backend: Literal["auto", "rust", "python"] = "auto"` to `tokpack.open_remote`.
+  - Deterministic distributed pretraining data engine (`tokpack.engine`: `TpkMixSource`, `DistributedTpkLoader`) with O(1)-memory Feistel cycle-walking permutation, zero-communication `(rank, world_size)` sharding, weighted multi-source mixing, background `prefetch_ranges`, `fsl` and `DOC1`-backed `packed` (`doc_ids` + `cu_seqlens`) modes, and JSON-serializable `< 1 KB` `state_dict()` / `load_state_dict()` resume. Includes `examples/distributed_zero_disk_training.py` and `tests/python/test_engine.py`.
+  - Streaming engine benchmark (`benchmarks/bench_streaming_engine.py`) comparing `backend="rust"`, `backend="python"`, and raw HTTP Range over a local RTT-injected HTTP/1.1 Range server. Results recorded in `docs/BENCHMARKS.md`.
+- Milestone 2 (multimodal discrete token codec):
+  - `CodecId = 3` (`MultimodalRvqRans`, `crates/core/src/multimodal.rs`) for multi-codebook Audio RVQ and spatio-temporal Video VQ discrete token shards (`uint16` and `uint32`), with golden vectors `tests/vectors/v3_multimodal_rvq_u16.tpk` and `tests/vectors/v3_multimodal_video_u32.tpk`, pure-Python decoder support in `reference/tpk_ref_decode.py`, Python `encode_multimodal` / `read_frames` bindings, `tests/python/test_multimodal.py`, and benchmark `benchmarks/bench_multimodal.py`.
+- Milestone 3 (WASM core and browser explorer):
+  - `no_std`-compatible / `tokpack-core --no-default-features` build support with zero async/network or filesystem dependencies.
+  - `crates/wasm` WebAssembly package (`60.2 KiB` gzipped `tokpack_wasm_bg.wasm`) and static browser explorer in `web/` (`index.html`, `app.js`, `style.css`).
+- CI coverage in `.github/workflows/ci.yml` for `cargo check -p tokpack-core --no-default-features`, `cargo test -p tokpack-core --features remote`, `cargo clippy --workspace --all-features --all-targets -- -D warnings`, and `NO_PROXY=127.0.0.1,localhost` for local HTTP tests.
+
 ## [1.0.0] - 2026-12-27
 
 ### Added

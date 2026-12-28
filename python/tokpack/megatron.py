@@ -144,6 +144,22 @@ def _write_atomic(dst_path: str, write_fn: Callable[[BinaryIO], None]) -> None:
                 pass
 
 
+def _megatron_document_lengths(index: MegatronIndex) -> list[int]:
+    if index.sequence_count == 0:
+        return []
+    prefix = np.zeros(index.sequence_count + 1, dtype=np.int64)
+    if index.sequence_count > 0:
+        np.cumsum(index.sequence_lengths.astype(np.int64), out=prefix[1:])
+    cuts = {0, index.sequence_count}
+    for boundary in index.document_indices:
+        value = int(boundary)
+        if 0 <= value <= index.sequence_count:
+            cuts.add(value)
+    ordered = sorted(cuts)
+    lengths = [int(prefix[b] - prefix[a]) for a, b in zip(ordered, ordered[1:])]
+    return [length for length in lengths if length > 0]
+
+
 def _validate_and_pack_index(index: MegatronIndex) -> bytes:
     if index.version != MEGATRON_IDX_VERSION:
         raise ValueError(
@@ -397,6 +413,7 @@ def megatron_to_tpk(
     dst_path = os.fspath(dst_tpk)
 
     index = read_megatron_index(idx_path)
+    doc_lengths = _megatron_document_lengths(index)
     actual_bytes = os.path.getsize(bin_path)
     expected_bytes = index.total_tokens * index.np_dtype.itemsize
     if actual_bytes != expected_bytes:
@@ -413,6 +430,7 @@ def megatron_to_tpk(
             vocab_size,
             block_tokens=block_tokens,
             codec=codec,
+            doc_lengths=doc_lengths,
         )
     elif index.dtype_code == DTYPE_CODE_INT32:
         _validate_int32_bin(bin_path, index.total_tokens, vocab_size)
@@ -424,6 +442,7 @@ def megatron_to_tpk(
             vocab_size,
             block_tokens=block_tokens,
             codec=codec,
+            doc_lengths=doc_lengths,
         )
     elif index.dtype_code == DTYPE_CODE_INT64:
         dst_parent = os.path.dirname(os.path.abspath(dst_path))
@@ -442,6 +461,7 @@ def megatron_to_tpk(
                 vocab_size,
                 block_tokens=block_tokens,
                 codec=codec,
+                doc_lengths=doc_lengths,
             )
         finally:
             try:
@@ -470,27 +490,81 @@ def _build_output_index(
                 f"src_idx total_tokens {src_index.total_tokens} does not match "
                 f".tpk shard total_tokens {shard.total_tokens}"
             )
-        if src_index.dtype_code == target_dtype_code:
-            return src_index
-        seq_lengths = src_index.sequence_lengths
-        seq_pointers = np.zeros(src_index.sequence_count, dtype=np.dtype("<i8"))
-        if src_index.sequence_count > 1:
-            np.cumsum(
-                seq_lengths[:-1].astype(np.int64) * target_np_dtype.itemsize,
-                out=seq_pointers[1:],
+    else:
+        if shard.doc_count is not None:
+            doc_lengths = []
+            for doc_idx in range(shard.doc_count):
+                start, end = shard.doc_range(doc_idx)
+                doc_lengths.append(end - start)
+            if shard.total_tokens == 0 or not doc_lengths:
+                return MegatronIndex(
+                    version=MEGATRON_IDX_VERSION,
+                    dtype_code=target_dtype_code,
+                    np_dtype=target_np_dtype,
+                    sequence_count=0,
+                    document_count=1,
+                    sequence_lengths=np.empty(0, dtype=np.dtype("<i4")),
+                    sequence_pointers=np.empty(0, dtype=np.dtype("<i8")),
+                    document_indices=np.array([0], dtype=np.dtype("<i8")),
+                    total_tokens=0,
+                )
+            seq_lengths = np.asarray(doc_lengths, dtype=np.dtype("<i4"))
+            if any(int(length) >= _INT32_LIMIT for length in doc_lengths):
+                raise ValueError(
+                    "DOC1 document length exceeds Megatron .idx int32 sequence limit"
+                )
+            seq_pointers = np.zeros(len(doc_lengths), dtype=np.dtype("<i8"))
+            if len(doc_lengths) > 1:
+                np.cumsum(
+                    seq_lengths[:-1].astype(np.int64) * target_np_dtype.itemsize,
+                    out=seq_pointers[1:],
+                )
+            doc_indices = np.arange(len(doc_lengths) + 1, dtype=np.dtype("<i8"))
+            return MegatronIndex(
+                version=MEGATRON_IDX_VERSION,
+                dtype_code=target_dtype_code,
+                np_dtype=target_np_dtype,
+                sequence_count=len(doc_lengths),
+                document_count=len(doc_indices),
+                sequence_lengths=seq_lengths,
+                sequence_pointers=seq_pointers,
+                document_indices=doc_indices,
+                total_tokens=shard.total_tokens,
             )
-        return MegatronIndex(
-            version=MEGATRON_IDX_VERSION,
-            dtype_code=target_dtype_code,
-            np_dtype=target_np_dtype,
-            sequence_count=src_index.sequence_count,
-            document_count=src_index.document_count,
-            sequence_lengths=seq_lengths,
-            sequence_pointers=seq_pointers,
-            document_indices=src_index.document_indices,
-            total_tokens=src_index.total_tokens,
-        )
+        return _synthesize_block_index(shard, target_dtype_code, target_np_dtype)
 
+    if src_index.total_tokens != shard.total_tokens:
+        raise ValueError(
+            f"source index total_tokens {src_index.total_tokens} does not match "
+            f".tpk shard total_tokens {shard.total_tokens}"
+        )
+    if src_index.dtype_code == target_dtype_code:
+        return src_index
+    seq_lengths = src_index.sequence_lengths
+    seq_pointers = np.zeros(src_index.sequence_count, dtype=np.dtype("<i8"))
+    if src_index.sequence_count > 1:
+        np.cumsum(
+            seq_lengths[:-1].astype(np.int64) * target_np_dtype.itemsize,
+            out=seq_pointers[1:],
+        )
+    return MegatronIndex(
+        version=MEGATRON_IDX_VERSION,
+        dtype_code=target_dtype_code,
+        np_dtype=target_np_dtype,
+        sequence_count=src_index.sequence_count,
+        document_count=src_index.document_count,
+        sequence_lengths=seq_lengths,
+        sequence_pointers=seq_pointers,
+        document_indices=src_index.document_indices,
+        total_tokens=src_index.total_tokens,
+    )
+
+
+def _synthesize_block_index(
+    shard: TpkShard,
+    target_dtype_code: int,
+    target_np_dtype: np.dtype[Any],
+) -> MegatronIndex:
     if shard.total_tokens == 0:
         return MegatronIndex(
             version=MEGATRON_IDX_VERSION,

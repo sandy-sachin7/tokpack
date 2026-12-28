@@ -14,6 +14,8 @@ All stored sizes are self-contained and include headers, block indexes, dictiona
 - [PyTorch `DataLoader`, nanoGPT `get_batch`, and cold-cache NVMe](#pytorch-dataloader-nanogpt-get_batch-and-cold-cache-nvme)
 - [Attribution ablation and internal component breakdown](#attribution-ablation-and-internal-component-breakdown)
 - [Remote HTTP/S3 coalesced range streaming and NVIDIA L4 training](#remote-https3-coalesced-range-streaming-and-nvidia-l4-training)
+- [v1.5 streaming engine (`DistributedTpkLoader`, Rust async vs Python vs raw HTTP)](#v15-streaming-engine-distributedtpkloader-rust-async-vs-python-vs-raw-http)
+- [Multimodal RVQ and Video VQ (`CodecId = 3`)](#multimodal-rvq-and-video-vq-codecid--3)
 - [Shard-size scaling](#shard-size-scaling)
 - [Legacy 50k-vocab `uint16` (`gpt2`)](#legacy-50k-vocab-uint16-gpt2)
 - [Why byte-plane splitting plus `zstd` underperforms on tokens](#why-byte-plane-splitting-plus-zstd-underperforms-on-tokens)
@@ -181,6 +183,84 @@ End-to-end live GPU training on Google Colab **NVIDIA L4** (`121.8M`-param `o200
 | Local raw `uint32` `np.memmap` | `0.24s` | `12.00s` | `129.18 MB` | `5809b619177b18b3` | `12.34 -> 7.96` |
 
 All three arms received the exact same 50-batch token stream (`5809b619177b18b3`) and converged identically (`12.3404 -> 7.9575/7.9576`, matching `ln(200,019) = 12.21` at init). On L4 compute, local `TpkMemmap` (`11.96s`) matched raw `np.memmap` (`12.00s`) at `30.5%` of the disk footprint, and live 4-worker HF Hub streaming started training in `4.88s` with `0 MB` local shard disk.
+
+## v1.5 streaming engine (`DistributedTpkLoader`, Rust async vs Python vs raw HTTP)
+
+Measured with [benchmarks/bench_streaming_engine.py](../benchmarks/bench_streaming_engine.py) on a `64.00 MB` synthetic Zipfian `uint32` shard (`16,000,000` tokens, `vocab_size=200019`, `block_tokens=4096`, `23.68 MB` `.tpk` = `37.0%` of raw) over a local threaded HTTP/1.1 `Range` server with `steps=16`, `batch_size=4`, `seq_len=4096`, `prefetch_batches=4`, and `cache_blocks=64`. Every arm runs in its own subprocess for isolated `VmHWM` peak RSS.
+
+At `40 ms` simulated per-request RTT:
+
+| Arm | Open Reqs | Open (MB) | Open (ms) | Throughput (M tok/s) | p50 (ms) | p95 (ms) | Total Reqs | Steady (MB) | Steady vs Raw | Total (MB) | Peak RSS (MB) | Exact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `rust` | 3 | 1.368 | 133.0 | 0.483 | 0.36 | 120.09 | 67 | 0.369 | 35.2% | 1.736 | 578.5 | PASS |
+| `python` | 2 | 2.163 | 98.7 | 0.051 | 329.43 | 331.76 | 127 | 0.721 | 68.7% | 2.883 | 573.7 | PASS |
+| `raw` | 1 | 0.000 | 50.3 | 0.099 | 164.36 | 165.17 | 65 | 1.049 | 100.0% | 1.049 | 568.5 | PASS |
+
+At `0 ms` RTT (loopback):
+
+| Arm | Open Reqs | Open (MB) | Open (ms) | Throughput (M tok/s) | p50 (ms) | p95 (ms) | Total Reqs | Steady (MB) | Steady vs Raw | Total (MB) | Peak RSS (MB) | Exact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `rust` | 3 | 1.368 | 11.3 | 11.913 | 0.41 | 3.69 | 83 | 0.461 | 44.0% | 1.829 | 578.0 | PASS |
+| `python` | 2 | 2.163 | 18.2 | 5.267 | 3.04 | 3.43 | 127 | 0.721 | 68.7% | 2.883 | 573.7 | PASS |
+| `raw` | 1 | 0.000 | 6.7 | 10.486 | 1.54 | 1.79 | 65 | 1.049 | 100.0% | 1.049 | 568.6 | PASS |
+
+At `40 ms` RTT, `backend="rust"` uses non-blocking background prefetch (`wait=False`) with in-flight block deduplication so network I/O overlaps with caller execution, running `9.5x` faster than `backend="python"` (`0.483` vs `0.051 M tok/s`, `0.36` vs `329.43 ms` p50) and `4.9x` faster than sequential raw HTTP `Range` (`0.099 M tok/s`, `164.36 ms` p50), with `0.369 MB` steady-state egress (`35.2%` of raw `1.049 MB`, `-64.8%`) and `67` total requests (vs `65` raw). At `0 ms` loopback RTT, `rust` reaches `11.913 M tok/s` (`0.41 ms` p50), ahead of sequential `raw` (`10.486 M tok/s`, `1.54 ms` p50). Note that the `python` backend fires a single background prefetch thread with `wait=False` and does not deduplicate in-flight requests across foreground reads, so it issues `127` requests (`0.721 MB` steady egress) in this short benchmark. Total 16-step egress exceeds raw (`165.6%` for `rust`, `275.0%` for `python` at `40 ms` RTT; `174.4%` and `275.0%` at `0 ms` RTT) because this short run only reads `262,144` tokens and does not amortize the one-time shard open model fetch (`1.368 MB` exact for `rust`, `2.163 MB` speculative 2 MiB window for `python`). All arms matched bit-exactly (`torch.equal` true for `rust==raw`, `python==raw`, and `rust==python`).
+
+Reproduce:
+
+```bash
+NO_PROXY=127.0.0.1,localhost python benchmarks/bench_streaming_engine.py --synthetic-mb 64 --rtt-ms 40
+NO_PROXY=127.0.0.1,localhost python benchmarks/bench_streaming_engine.py --synthetic-mb 64 --rtt-ms 0
+```
+
+On a `32.00 MB` synthetic Zipfian `uint32` shard (`8,000,000` tokens, `12.34 MB` `.tpk` = `38.6%` of raw) at `40 ms` RTT (`steps=16`, `batch_size=4`, `seq_len=4096`, `prefetch_batches=4`, `cache_blocks=64`):
+
+| Arm | Open Reqs | Open (MB) | Open (ms) | Throughput (M tok/s) | p50 (ms) | p95 (ms) | Total Reqs | Steady (MB) | Steady vs Raw | Total (MB) | Peak RSS (MB) | Exact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `rust` | 3 | 1.356 | 136.2 | 0.698 | 1.59 | 52.53 | 71 | 0.391 | 37.3% | 1.747 | 578.6 | PASS |
+| `python` | 2 | 2.163 | 99.2 | 0.052 | 326.25 | 328.43 | 127 | 0.718 | 68.5% | 2.881 | 573.6 | PASS |
+| `raw` | 1 | 0.000 | 46.1 | 0.100 | 163.09 | 166.48 | 65 | 1.049 | 100.0% | 1.049 | 568.5 | PASS |
+
+Total egress vs raw: `rust=166.6%`, `python=274.8%`, `raw=100.0%`. Bit-exact check: `rust==raw: True`, `python==raw: True`, `rust==python: True`.
+
+## Multimodal RVQ and Video VQ (`CodecId = 3`)
+
+Measured with [benchmarks/bench_multimodal.py](../benchmarks/bench_multimodal.py) against seekable `zstd` block compression (`l=3` and `l=19`):
+
+### Audio RVQ (`uint16`, `[100000, 8]`, `vocab=2048`, `800,000` tokens, `1,600,000 B` raw)
+
+| Format | Bytes | Bits/Tok | Ratio | Decode (M tok/s) | Seek (ms) | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `raw` | 1,600,000 | 16.00 | 1.00x | - | - | OK |
+| `zstd_block (l=3)` | 1,202,877 | 12.03 | 1.33x | 135.9 | 0.013 | - |
+| `zstd_block (l=19)` | 1,183,558 | 11.84 | 1.35x | 122.2 | 0.014 | - |
+| **`tokpack (CodecId=3)`** | **1,141,537** | **11.42** | **1.40x** | **399.9** | **0.041** | **OK** |
+
+### Audio RVQ (`uint32`, `[100000, 8]`, `vocab=2048`, `800,000` tokens, `3,200,000 B` raw)
+
+| Format | Bytes | Bits/Tok | Ratio | Decode (M tok/s) | Seek (ms) | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `raw` | 3,200,000 | 32.00 | 1.00x | - | - | OK |
+| `zstd_block (l=3)` | 1,542,058 | 15.42 | 2.08x | 74.0 | 0.024 | - |
+| `zstd_block (l=19)` | 1,426,105 | 14.26 | 2.24x | 63.4 | 0.029 | - |
+| **`tokpack (CodecId=3)`** | **1,141,537** | **11.42** | **2.80x** | **352.3** | **0.032** | **OK** |
+
+### Video VQ (`uint32`, `[2000, 16, 16]`, `vocab=16384`, `512,000` tokens, `2,048,000 B` raw)
+
+| Format | Bytes | Bits/Tok | Ratio | Decode (M tok/s) | Seek (ms) | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `raw` | 2,048,000 | 32.00 | 1.00x | - | - | OK |
+| `zstd_block (l=3)` | 250,371 | 3.91 | 8.18x | 169.3 | 0.033 | - |
+| `zstd_block (l=19)` | 206,738 | 3.23 | 9.91x | 258.1 | 0.024 | - |
+| **`tokpack (CodecId=3)`** | **175,317** | **2.74** | **11.68x** | **496.8** | **0.102** | **OK** |
+
+Against seekable `zstd_block (l=19)`, `CodecId=3` reduces stored size by `3.6%` on Audio RVQ `uint16`, `20.0%` on Audio RVQ `uint32`, and `15.2%` on Video VQ `uint32`, with `1.9x` to `5.6x` faster single-thread decode.
+
+Reproduce:
+
+```bash
+python benchmarks/bench_multimodal.py
+```
 
 ## Shard-size scaling
 

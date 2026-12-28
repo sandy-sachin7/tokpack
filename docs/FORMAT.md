@@ -1,6 +1,6 @@
 # `.tpk` binary container specification (v1)
 
-This document defines the exact byte-level wire format of `.tpk` files produced and read by `tokpack-core` v0.1.0. All multi-byte integers are little-endian.
+This document defines the exact byte-level wire format of `.tpk` (`TPK1` v1) files produced and read by `tokpack-core` (including the additive `DOC1` footer TLV extension introduced in v1.5). All multi-byte integers are little-endian.
 
 ## File layout
 
@@ -53,15 +53,55 @@ Block `i` (`0 <= i < num_blocks`) contains `block_tokens` tokens, except the fin
 - Offsets must be monotonically non-decreasing, with `offsets[0] == 0` and `offsets[num_blocks] == footer_offset - payload_start`.
 - Starting in `v1.0.0-rc1`, when `num_blocks > 0`, `BlockIndex` appends `num_blocks` little-endian `u32` IEEE 802.3 CRC-32 checksums (polynomial `0xEDB88320`, matching `zlib.crc32`) computed over each compressed block payload `payload[offsets[i]..offsets[i + 1]]`.
 - Starting in `v1.0.0`, `BlockIndex` also appends a 4-byte little-endian `metadata_crc32: u32` (IEEE 802.3 CRC-32 over `header[0..65] || model_bytes`). For empty shards (`num_blocks == 0`), the 0-entry per-block CRC table is omitted and `metadata_crc32` immediately follows `offsets[0]`.
-- Decoders accept three exact `BlockIndex` lengths:
+- Decoders accept three exact legacy `BlockIndex` lengths:
   1. `(num_blocks + 1) * 8`: legacy `TPK1` without CRCs.
   2. `(num_blocks + 1) * 8 + num_blocks * 4` (when `num_blocks > 0`): `v1.0.0-rc1` with per-block CRC-32s.
   3. `(num_blocks + 1) * 8 + num_blocks * 4 + 4`: full `v1.0.0` with per-block CRC-32s and `metadata_crc32`.
+- The baseline footer length is `base_len = (num_blocks + 1) * 8 + (num_blocks * 4 if num_blocks > 0 else 0) + 4`.
+- If the footer is longer than `base_len`, the trailing bytes `footer_index_bytes[base_len..]` are zero or more TLV extension records (see below).
 - The final 8 bytes of the file store `footer_offset: u64`, which must satisfy `HEADER_SIZE <= footer_offset <= file_len - 8`.
 
 ### Additive footer extension policy
 
 `TPK1` evolves strictly through additive footer extensions: decoders determine the active footer layout from the exact byte length `(file_len - 8) - footer_offset`, and legacy `(num_blocks + 1) * 8`-byte footers remain readable indefinitely. Any breaking change to the header, model section, block encoding, or existing footer fields requires a new magic string (`TPK2`).
+
+### Footer TLV extension records
+
+An extended footer appends TLV records immediately after `metadata_crc32`:
+
+```text
++-----------------------------------+
+| tag: [u8; 4]                      |  e.g. ASCII "DOC1"
+| payload_len: u32 (little-endian)  |  exact byte length of payload
+| payload: [u8; payload_len]        |  extension-specific bytes
+| ext_crc32: u32 (little-endian)    |  IEEE CRC-32 over tag || payload_len || payload
++-----------------------------------+
+```
+
+Validation rules:
+
+- Records are walked strictly to the exact end of the footer slice. Truncated records or trailing bytes return a `CorruptFooter` error.
+- `ext_crc32` is verified before parsing the payload.
+- Unknown tags with a valid `ext_crc32` are skipped cleanly for forward compatibility.
+- Duplicate known tags (including duplicate `DOC1`) return a `CorruptFooter` error.
+
+### `DOC1` embedded document index
+
+`DOC1` (`tag = "DOC1"`) stores document boundaries in token coordinates:
+
+```text
+num_docs: u64 (little-endian)
+doc_lengths: [ULEB128 varint; num_docs]   # unsigned LEB128, up to 10 bytes each
+```
+
+Validation rules:
+
+- If `total_tokens == 0`, `num_docs` must be `0`.
+- `num_docs <= total_tokens` (prevents unbounded allocation on malicious footers).
+- Each decoded document length must satisfy `1 <= doc_len <= total_tokens`.
+- The running sum of document lengths is computed with overflow checking and must equal `total_tokens` exactly.
+- Malformed or overflowing varints, truncated varint payloads, and trailing payload bytes are rejected.
+- Readers store prefix sums `doc_starts` (length `num_docs + 1`) for O(1) `doc_range(i)` lookups.
 
 ## 3. Codec 1: `RansOrder0` (`codec = 1`)
 
@@ -154,3 +194,40 @@ extra_bits:      [u8; remaining]      (little-endian packed bitstream, LSB-first
 ```
 
 Stage 1 decodes `events` and `dist_codes` using the Codec 1 4-way rANS decoder. Stage 2 walks `events` forward from `pos = 0`, reconstructing literals, bigram lookups, and LZ matches (supporting overlapping run-length matches where `dist < ml`). Decoding succeeds only if `pos == num_tokens`, `lz_idx == num_lz`, all bytes of `extra_bits` are consumed, and any remaining padding bits in the final byte are zero.
+
+---
+
+## Codec 3: `MultimodalRvqRans` (`codec = 3`)
+
+Designed for seekable 2D Audio RVQ `[T, Q]` (Mimi/EnCodec/DAC) and 3D Video VQ `[T, H, W]` (Cosmos/Chameleon/Emu3) discrete token shards.
+
+- Uses the standard `TPK1` header (`prob_bits = 13`, `scale = 8192`), full-stream SHA-256 over the flattened row-major little-endian token stream, per-block CRC-32, `metadata_crc32`, and optional `DOC1` TLV footer.
+- `frame_stride = product(shape_dims[1..]) >= 1` and `block_tokens % frame_stride == 0`, so every block stores an exact integer number of frames (`frames_per_block = block_tokens / frame_stride`).
+
+### `RvqModel` Layout
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `ndims` | `u8` | `2` (`[T, Q]`) or `3` (`[T, H, W]`) |
+| `shape_dims` | `[u64 LE; ndims]` | Tensor dimensions; product must equal `header.total_tokens` |
+| `num_groups` | `u16 LE` | `Q` (`1..=32`) for 2D audio RVQ with `Q <= 32`, else `1` |
+| `group_modes` | `[u8; num_groups]` | `0 = Literal`, `1 = TemporalRepeatRle` |
+| `group_tables` | `[FreqModel; num_groups]` | Quantized tables with `ev_vocab = vocab_size` (mode 0) or `vocab_size + 16` (mode 1) |
+
+### Block Layout (Codec 3)
+
+For each group `g in 0..num_groups` in order, encoding all streams `s` with `s % num_groups == g` de-interleaved into contiguous temporal streams of length `F = count / frame_stride`:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `num_events_g` | `u32 LE` | Number of events in group `g` |
+| `rans_len_g` | `u32 LE` | Byte length of headerless 4-way rANS stream (`16 + 2 * words`) |
+| `extra_len_g` | `u32 LE` | Byte length of LSB-first `extra_bits` stream |
+| `rans_bytes_g` | `[u8; rans_len_g]` | Four initial `u32 LE` states (`>= 1 << 16`) + `u16 LE` renormalization words |
+| `extra_bytes_g` | `[u8; extra_len_g]` | Extra bits for RLE run lengths and `ceil(log2(vocab_size))`-bit escaped literals |
+
+`TemporalRepeatRle` encodes consecutive repeats of the previous frame's token at the same spatial/codebook position using 16 log-bucketed run-length symbols (`vocab_size..vocab_size + 16`, max run `8194` per symbol):
+- Codes `0..=3`: run lengths `1..=4` (0 extra bits)
+- Codes `4..=15`: base `(5, 7, 11, 19, 35, 67, 131, 259, 515, 1027, 2051, 4099)` with `(1..=12)` extra bits
+
+Escaped literals (`ev == escape_sym`, where `escape_sym = ev_vocab`) read exact `vocab_bits = ceil(log2(vocab_size))` raw bits from `extra_bits_g` instead of full 32-bit integers. Minimum bytes per group is `28` (`12`-byte header + `16`-byte rANS initial states).

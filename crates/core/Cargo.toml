@@ -11,8 +11,18 @@ keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
 
+[features]
+default = ["native"]
+native = ["dep:memmap2", "dep:rayon", "dep:sha2"]
+remote = ["native", "dep:object_store", "dep:tokio", "dep:bytes", "dep:url", "dep:http"]
+
 [dependencies]
-memmap2 = "0.9"
-rayon = "1.11"
-sha2 = "0.10"
+memmap2 = { version = "0.9", optional = true }
+rayon = { version = "1.11", optional = true }
+sha2 = { version = "0.10", optional = true }
 thiserror = "2.0"
+object_store = { version = "0.11.2", default-features = false, features = ["aws", "gcp", "http"], optional = true }
+tokio = { version = "=1.48.0", features = ["rt-multi-thread", "sync", "time", "macros", "net"], optional = true }
+bytes = { version = "1.10", optional = true }
+url = { version = "2.5", optional = true }
+http = { version = "1", optional = true }

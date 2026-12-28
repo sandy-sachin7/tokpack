@@ -11,8 +11,9 @@ use crate::bigram_model::{DIST_VOCAB_SIZE, EVENT_VOCAB_SIZE, V2_DIST_PROB_BITS, 
 use crate::format::{crc32_ieee, crc32_ieee_two};
 use crate::{
     analyze_block_u16, analyze_block_u32, encode_analyzed_block, encode_block_u16,
-    encode_block_u32, AnalyzedBlock, BigramLzModel, BigramTable, BlockIndex, CodecId, Dtype,
-    FreqModel, Header, TokpackError, FORMAT_VERSION, HEADER_SIZE,
+    encode_block_u32, validate_shape, AnalyzedBlock, BigramLzModel, BigramTable, BlockIndex,
+    CodecId, DocIndex, Dtype, FreqModel, Header, RvqModel, TokpackError, FORMAT_VERSION,
+    HEADER_SIZE, V3_PROB_BITS,
 };
 
 /// Default frequency quantization precision in bits (`1 << 14 = 16384` entries, 64 KB `cum2sym`).
@@ -167,7 +168,44 @@ pub fn write_u16_file_with_codec(
     block_tokens: u32,
     codec: CodecId,
 ) -> Result<Header, TokpackError> {
-    write_file_impl(path, tokens, vocab_size, block_tokens, codec)
+    write_file_impl(path, tokens, vocab_size, block_tokens, codec, None)
+}
+
+/// Encodes `tokens` (`u16`) into a `.tpk` file with an embedded `DOC1` document index.
+pub fn write_u16_file_with_docs(
+    path: &Path,
+    tokens: &[u16],
+    vocab_size: u32,
+    block_tokens: u32,
+    doc_lengths: &[u32],
+) -> Result<Header, TokpackError> {
+    write_u16_file_with_codec_and_docs(
+        path,
+        tokens,
+        vocab_size,
+        block_tokens,
+        CodecId::RansOrder0,
+        doc_lengths,
+    )
+}
+
+/// Encodes `tokens` (`u16`) with the specified `codec` and an embedded `DOC1` document index.
+pub fn write_u16_file_with_codec_and_docs(
+    path: &Path,
+    tokens: &[u16],
+    vocab_size: u32,
+    block_tokens: u32,
+    codec: CodecId,
+    doc_lengths: &[u32],
+) -> Result<Header, TokpackError> {
+    write_file_impl(
+        path,
+        tokens,
+        vocab_size,
+        block_tokens,
+        codec,
+        Some(doc_lengths),
+    )
 }
 
 /// Encodes `tokens` (`u32`) into a `.tpk` container file at `path` using `CodecId::RansOrder0`.
@@ -188,7 +226,186 @@ pub fn write_u32_file_with_codec(
     block_tokens: u32,
     codec: CodecId,
 ) -> Result<Header, TokpackError> {
-    write_file_impl(path, tokens, vocab_size, block_tokens, codec)
+    write_file_impl(path, tokens, vocab_size, block_tokens, codec, None)
+}
+
+/// Encodes `tokens` (`u32`) into a `.tpk` file with an embedded `DOC1` document index.
+pub fn write_u32_file_with_docs(
+    path: &Path,
+    tokens: &[u32],
+    vocab_size: u32,
+    block_tokens: u32,
+    doc_lengths: &[u32],
+) -> Result<Header, TokpackError> {
+    write_u32_file_with_codec_and_docs(
+        path,
+        tokens,
+        vocab_size,
+        block_tokens,
+        CodecId::RansOrder0,
+        doc_lengths,
+    )
+}
+
+/// Encodes `tokens` (`u32`) with the specified `codec` and an embedded `DOC1` document index.
+pub fn write_u32_file_with_codec_and_docs(
+    path: &Path,
+    tokens: &[u32],
+    vocab_size: u32,
+    block_tokens: u32,
+    codec: CodecId,
+    doc_lengths: &[u32],
+) -> Result<Header, TokpackError> {
+    write_file_impl(
+        path,
+        tokens,
+        vocab_size,
+        block_tokens,
+        codec,
+        Some(doc_lengths),
+    )
+}
+
+/// Encodes multimodal `u16` tokens (`[T, Q]` or `[T, H, W]`) into a `.tpk` shard using `CodecId::MultimodalRvqRans`.
+pub fn write_multimodal_u16_file(
+    path: &Path,
+    tokens: &[u16],
+    shape: &[u64],
+    vocab_size: u32,
+    block_frames: u32,
+) -> Result<Header, TokpackError> {
+    write_multimodal_impl(path, tokens, shape, vocab_size, block_frames, None)
+}
+
+/// Encodes multimodal `u16` tokens (`[T, Q]` or `[T, H, W]`) with an embedded `DOC1` index.
+pub fn write_multimodal_u16_file_with_docs(
+    path: &Path,
+    tokens: &[u16],
+    shape: &[u64],
+    vocab_size: u32,
+    block_frames: u32,
+    doc_lengths: &[u32],
+) -> Result<Header, TokpackError> {
+    write_multimodal_impl(
+        path,
+        tokens,
+        shape,
+        vocab_size,
+        block_frames,
+        Some(doc_lengths),
+    )
+}
+
+/// Encodes multimodal `u32` tokens (`[T, Q]` or `[T, H, W]`) into a `.tpk` shard using `CodecId::MultimodalRvqRans`.
+pub fn write_multimodal_u32_file(
+    path: &Path,
+    tokens: &[u32],
+    shape: &[u64],
+    vocab_size: u32,
+    block_frames: u32,
+) -> Result<Header, TokpackError> {
+    write_multimodal_impl(path, tokens, shape, vocab_size, block_frames, None)
+}
+
+/// Encodes multimodal `u32` tokens (`[T, Q]` or `[T, H, W]`) with an embedded `DOC1` index.
+pub fn write_multimodal_u32_file_with_docs(
+    path: &Path,
+    tokens: &[u32],
+    shape: &[u64],
+    vocab_size: u32,
+    block_frames: u32,
+    doc_lengths: &[u32],
+) -> Result<Header, TokpackError> {
+    write_multimodal_impl(
+        path,
+        tokens,
+        shape,
+        vocab_size,
+        block_frames,
+        Some(doc_lengths),
+    )
+}
+
+fn write_multimodal_impl<T: WriterToken>(
+    path: &Path,
+    tokens: &[T],
+    shape: &[u64],
+    vocab_size: u32,
+    block_frames: u32,
+    doc_lengths: Option<&[u32]>,
+) -> Result<Header, TokpackError> {
+    if block_frames == 0 {
+        return Err(TokpackError::CorruptHeader(
+            "block_frames must be > 0".to_string(),
+        ));
+    }
+    let total_tokens = u64::try_from(tokens.len())
+        .map_err(|_| TokpackError::CorruptHeader("token count exceeds u64::MAX".to_string()))?;
+    if shape.len() != 2 && shape.len() != 3 {
+        return Err(TokpackError::InvalidModel(format!(
+            "multimodal ndims must be 2 or 3, got {}",
+            shape.len()
+        )));
+    }
+    let mut frame_stride: u64 = 1;
+    for &dim in &shape[1..] {
+        if dim == 0 {
+            return Err(TokpackError::InvalidModel(
+                "multimodal spatial/codebook dimensions must be > 0".to_string(),
+            ));
+        }
+        frame_stride = frame_stride.checked_mul(dim).ok_or_else(|| {
+            TokpackError::InvalidModel("multimodal frame_stride overflows u64".to_string())
+        })?;
+    }
+    let block_tokens_u64 = u64::from(block_frames)
+        .checked_mul(frame_stride)
+        .ok_or_else(|| {
+            TokpackError::CorruptHeader("block_frames * frame_stride overflows u64".to_string())
+        })?;
+    let block_tokens = u32::try_from(block_tokens_u64).map_err(|_| {
+        TokpackError::CorruptHeader(format!("block_tokens {block_tokens_u64} exceeds u32::MAX"))
+    })?;
+    validate_shape(shape, total_tokens, block_tokens)?;
+
+    let num_blocks = total_tokens.div_ceil(u64::from(block_tokens));
+    let mut header = Header {
+        version: FORMAT_VERSION,
+        dtype: T::DTYPE,
+        codec: CodecId::MultimodalRvqRans,
+        prob_bits: V3_PROB_BITS,
+        vocab_size,
+        block_tokens,
+        total_tokens,
+        num_blocks,
+        sha256: [0u8; 32],
+    };
+    header.validate()?;
+    let doc_index = doc_lengths
+        .map(|lengths| DocIndex::from_lengths(lengths, total_tokens))
+        .transpose()?;
+
+    let tokens_u32: Vec<u32> = tokens.iter().map(|t| t.to_u32()).collect();
+    let (model_res, sha256) = rayon::join(
+        || RvqModel::train(&tokens_u32, shape, vocab_size, V3_PROB_BITS, block_tokens),
+        || T::hash_tokens(tokens),
+    );
+    let model = model_res?;
+    header.sha256 = sha256;
+
+    let blocks: Vec<Vec<u8>> = if tokens_u32.is_empty() {
+        Vec::new()
+    } else {
+        tokens_u32
+            .par_chunks(block_tokens as usize)
+            .map(|chunk| model.encode_block(chunk))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut model_bytes = Vec::new();
+    model.write_to(&mut model_bytes)?;
+    write_container(path, &header, &model_bytes, &blocks, doc_index.as_ref())?;
+    Ok(header)
 }
 
 fn build_unigram_ranks<T: WriterToken>(
@@ -303,6 +520,7 @@ fn write_container(
     header: &Header,
     model_bytes: &[u8],
     blocks: &[Vec<u8>],
+    doc_index: Option<&DocIndex>,
 ) -> Result<(), TokpackError> {
     let mut offsets = Vec::with_capacity(blocks.len() + 1);
     offsets.push(0u64);
@@ -321,6 +539,7 @@ fn write_container(
         offsets,
         block_crc32,
         metadata_crc32,
+        doc_index: doc_index.cloned(),
     };
 
     let footer_offset = (HEADER_SIZE as u64)
@@ -350,6 +569,7 @@ fn write_file_impl<T: WriterToken>(
     vocab_size: u32,
     block_tokens: u32,
     codec: CodecId,
+    doc_lengths: Option<&[u32]>,
 ) -> Result<Header, TokpackError> {
     if block_tokens == 0 {
         return Err(TokpackError::CorruptHeader(
@@ -363,6 +583,12 @@ fn write_file_impl<T: WriterToken>(
     let prob_bits = match codec {
         CodecId::RansOrder0 => DEFAULT_PROB_BITS,
         CodecId::BigramLzRans => V2_EV_PROB_BITS,
+        CodecId::MultimodalRvqRans => {
+            return Err(TokpackError::InvalidModel(
+                "use write_multimodal_u16_file / write_multimodal_u32_file for CodecId::MultimodalRvqRans"
+                    .to_string(),
+            ));
+        }
     };
 
     let mut header = Header {
@@ -377,6 +603,9 @@ fn write_file_impl<T: WriterToken>(
         sha256: [0u8; 32],
     };
     header.validate()?;
+    let doc_index = doc_lengths
+        .map(|lengths| DocIndex::from_lengths(lengths, total_tokens))
+        .transpose()?;
 
     match codec {
         CodecId::RansOrder0 => {
@@ -398,7 +627,7 @@ fn write_file_impl<T: WriterToken>(
 
             let mut model_bytes = Vec::new();
             model.write_to(&mut model_bytes)?;
-            write_container(path, &header, &model_bytes, &blocks)?;
+            write_container(path, &header, &model_bytes, &blocks, doc_index.as_ref())?;
         }
         CodecId::BigramLzRans => {
             if tokens.is_empty() {
@@ -426,7 +655,7 @@ fn write_file_impl<T: WriterToken>(
                 )?;
                 let mut model_bytes = Vec::new();
                 model.write_to(&mut model_bytes)?;
-                write_container(path, &header, &model_bytes, &[])?;
+                write_container(path, &header, &model_bytes, &[], doc_index.as_ref())?;
             } else {
                 let (prep_res, sha256) = rayon::join(
                     || -> Result<_, TokpackError> {
@@ -474,9 +703,10 @@ fn write_file_impl<T: WriterToken>(
 
                 let mut model_bytes = Vec::new();
                 model.write_to(&mut model_bytes)?;
-                write_container(path, &header, &model_bytes, &blocks)?;
+                write_container(path, &header, &model_bytes, &blocks, doc_index.as_ref())?;
             }
         }
+        CodecId::MultimodalRvqRans => unreachable!("handled above"),
     }
 
     Ok(header)

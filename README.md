@@ -7,7 +7,7 @@
 [![Rust MSRV 1.80](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](Cargo.toml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 
-`tokpack` is a seekable, lossless storage and HTTP/S3 range-streaming format for pre-tokenized `uint32` and `uint16` LLM shards (`.tpk`; unrelated to the npm package of the same name). It is implemented in Rust with zero `unsafe` in codec logic, ships with Python bindings, and uses the frozen `TPK1` v1.0 format with full-stream SHA-256 and per-block and metadata CRC-32 checksums.
+`tokpack` is a seekable, lossless storage and streaming engine for text BPE and multimodal discrete token shards (`.tpk`; Audio RVQ, Video VQ; unrelated to the npm package of the same name). Implemented in Rust with zero `unsafe` in codec logic, it ships with Python bindings, native async `s3://`, `gs://`, `r2://`, `http://`, `https://`, and `file://` prefetching, optional in-file `DOC1` document boundaries, and a `60 KiB` WASM browser explorer.
 
 ## Install
 
@@ -37,6 +37,9 @@ with tokpack.open_remote(url, cache_blocks=64) as shard:
 | FineWeb `o200k_base` (`32.29M` tokens) | `129.18 MB` -> `39.34 MB` (`-21.1%` vs dict `zstd -19`, `-8.7%` vs `rank_remap+ULEB128+zstd_dict`) |
 | AllenAI OLMo-2 DCLM `dolma2` (`32M` tokens) | `128.00 MB` -> `38.20 MB` (`-70.2%` vs raw, `-21.9%` vs dict `zstd -19`) |
 | Live HF Hub HTTP Range (`16` concurrent readers) | `0 MB` disk, `-62.8%` egress, `0.65 M tok/s`, flat `215 ms` p50 |
+| Native Rust async prefetcher (`40 ms` RTT, `32 MB` shard) | `0.698 M tok/s` (`1.59 ms` p50, `37.3%` steady egress vs raw), bit-exact |
+| Audio RVQ `uint32` (`[100K, 8]`, `vocab=2048`, `CodecId=3`) | `11.42 b/tok` (`2.80x` vs raw, `-20.0%` vs seekable `zstd -19`, `352.3 M tok/s` decode) |
+| Video VQ `uint32` (`[2K, 16, 16]`, `vocab=16384`, `CodecId=3`) | `2.74 b/tok` (`11.68x` vs raw, `-15.2%` vs seekable `zstd -19`, `496.8 M tok/s` decode) |
 | NVIDIA L4 training (`121.8M` GPT, `50` steps, `bf16`) | Local `11.96s` vs raw `12.00s`, bit-exact batch SHA-256 |
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the full adversarial suites, block-size and UTF-8 chunk sweeps, ablations, OLMo-2 results, and reproduction commands.
@@ -79,6 +82,35 @@ loader = DataLoader(dataset, batch_size=16, shuffle=True, num_workers=4)
 ```
 
 Pass `return_dict=True` to `TpkDataset` for Hugging Face `Trainer` (`input_ids` and `labels`). See [examples/pytorch_training_loop.py](examples/pytorch_training_loop.py).
+
+### Distributed streaming (`DistributedTpkLoader`)
+
+```python
+from tokpack.engine import DistributedTpkLoader, TpkMixSource
+
+sources = [TpkMixSource(name="web", urls=["s3://bucket/web_000.tpk"], weight=1.0)]
+with DistributedTpkLoader(sources, seq_len=4096, batch_size=4, rank=0, world_size=8, mode="packed") as loader:
+    batch = next(loader)  # {"input_ids", "doc_ids", "cu_seqlens"}
+    ckpt = loader.state_dict()
+```
+
+### Multimodal RVQ and Video VQ (`CodecId = 3`)
+
+```python
+import tokpack
+
+tokpack.encode_multimodal(tokens_3d, "video.tpk", vocab_size=16_384, block_frames=32)
+shard = tokpack.TpkShard("video.tpk")
+clip = shard.read_frames(100, 116)  # decodes only intersecting blocks
+```
+
+### Browser WASM Explorer (`web/`)
+
+Serve `web/` over HTTP to inspect headers, models, `DOC1` boundaries, and decoded token windows locally in the browser using `web/pkg/tokpack_wasm_bg.wasm` (`60.2 KiB` gzipped):
+
+```bash
+python -m http.server -d web 8080
+```
 
 ### Converters (`tokpack.megatron` and `tokpack.llmc`)
 
@@ -123,7 +155,7 @@ reader.read_range_u32(4090, 2048, &mut window)?;
 
 ## Format
 
-`TPK1` v1.0 stores a 65-byte header (magic, version, dtype, codec, SHA-256), a self-contained model section, independent block payloads, and a footer `BlockIndex` with `u64` byte offsets, per-block IEEE CRC-32 checksums, and a `metadata_crc32` over `header || model`. Legacy `TPK1` footers without CRCs remain readable indefinitely.
+`TPK1` v1.0 stores a 65-byte header (magic, version, dtype, codec, SHA-256), a self-contained model section, independent block payloads, and a footer `BlockIndex` with `u64` byte offsets, per-block IEEE CRC-32 checksums, and a `metadata_crc32` over `header || model`. Optional additive TLV extension records follow `metadata_crc32`; `DOC1` stores ULEB128 document lengths directly inside the `.tpk` shard without sidecar `.idx` files. Legacy `TPK1` footers without CRCs or TLV extensions remain readable indefinitely.
 
 The default `bigram_lz` codec (`CodecId = 2`) combines frequency-ranked log-bucketed literals, a tiered variable-K bigram table, intra-block token-aligned LZ77 (`2 to 17` tokens), and 4-way interleaved rANS. Writes are crash-atomic (`temp + sync_all + rename + dir fsync`).
 

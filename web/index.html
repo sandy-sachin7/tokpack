@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>tokpack — WASM Remote Shard Explorer</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark">TPK1</span>
+          <div>
+            <h1>tokpack explorer</h1>
+            <p class="subtitle">Zero-backend WASM block decoder over HTTP Range and local File.slice</p>
+          </div>
+        </div>
+        <div class="wasm-badge" id="wasm-status">WASM loading...</div>
+      </header>
+
+      <section class="panel source-panel" aria-label="Shard source">
+        <div class="mode-tabs" role="tablist">
+          <button type="button" class="tab active" id="tab-remote" role="tab" aria-selected="true">Remote URL</button>
+          <button type="button" class="tab" id="tab-local" role="tab" aria-selected="false">Local File</button>
+        </div>
+
+        <div id="pane-remote" class="source-pane">
+          <form id="remote-form" class="url-row">
+            <input
+              id="url-input"
+              type="url"
+              placeholder="https://huggingface.co/.../shard.tpk"
+              autocomplete="off"
+              spellcheck="false"
+              required
+            />
+            <button type="submit" class="btn-primary" id="btn-open-url">Open shard</button>
+          </form>
+          <div class="preset-row">
+            <span class="muted-label">Preset</span>
+            <button type="button" class="btn-ghost" id="btn-preset-fineweb">
+              fineweb_o200k_32m.tpk (Hugging Face)
+            </button>
+          </div>
+        </div>
+
+        <div id="pane-local" class="source-pane hidden">
+          <label class="dropzone" id="dropzone" for="file-input">
+            <input id="file-input" type="file" accept=".tpk,application/octet-stream" />
+            <span class="dropzone-title">Drop a .tpk shard here or click to choose</span>
+            <span class="dropzone-sub">Reads header, index, and requested blocks with File.slice(). Never loads the whole file.</span>
+          </label>
+        </div>
+
+        <div class="status-line" id="status-line" aria-live="polite">
+          Enter a CORS-enabled HTTP Range URL or drop a local .tpk file.
+        </div>
+      </section>
+
+      <section class="panel telemetry-panel hidden" id="telemetry-panel" aria-label="Shard telemetry">
+        <div class="telemetry-grid">
+          <div class="metric">
+            <span class="metric-label">Format</span>
+            <span class="metric-value" id="m-format">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Codec</span>
+            <span class="metric-value accent-cyan" id="m-codec">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Dtype</span>
+            <span class="metric-value" id="m-dtype">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Total Tokens</span>
+            <span class="metric-value" id="m-tokens">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Blocks</span>
+            <span class="metric-value" id="m-blocks">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">DOC1 Docs</span>
+            <span class="metric-value" id="m-docs">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Tensor Shape</span>
+            <span class="metric-value" id="m-shape">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Compressed / Raw</span>
+            <span class="metric-value" id="m-size">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Bits / Token</span>
+            <span class="metric-value accent-emerald" id="m-bpt">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Metadata CRC-32</span>
+            <span class="metric-value" id="m-crc">—</span>
+          </div>
+        </div>
+        <div class="sha-bar">
+          <span class="metric-label">SHA-256</span>
+          <code id="m-sha256">—</code>
+          <span class="metric-label right-gap">Open Stats</span>
+          <span class="open-stats" id="m-open-stats">—</span>
+        </div>
+      </section>
+
+      <section class="panel heatmap-panel hidden" id="heatmap-panel" aria-label="Per-block entropy heatmap">
+        <div class="panel-head">
+          <div>
+            <h2>Per-Block Entropy Heatmap</h2>
+            <p class="panel-sub">Bits per token across all blocks. Click any bar to seek to that block.</p>
+          </div>
+          <div class="heatmap-legend" id="heatmap-legend">—</div>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="heatmap-canvas" width="1200" height="148"></canvas>
+          <div class="heatmap-tooltip hidden" id="heatmap-tooltip"></div>
+        </div>
+      </section>
+
+      <section class="panel seeker-panel hidden" id="seeker-panel" aria-label="Token window seeker">
+        <div class="panel-head">
+          <div>
+            <h2>O(1) Token Window Seeker</h2>
+            <p class="panel-sub">Fetches only intersecting block(s) and decodes in Rust WebAssembly.</p>
+          </div>
+          <div class="seek-metrics">
+            <span class="pill" id="s-latency">0.0 ms</span>
+            <span class="pill" id="s-egress">0 B fetched</span>
+            <span class="pill emerald" id="s-saved">—</span>
+          </div>
+        </div>
+
+        <form id="seek-form" class="seek-controls">
+          <label class="field">
+            <span>Token Offset</span>
+            <input id="offset-input" type="number" min="0" step="1" value="0" />
+          </label>
+          <label class="field">
+            <span>Window Size</span>
+            <select id="window-select">
+              <option value="64">64</option>
+              <option value="128">128</option>
+              <option value="256" selected>256</option>
+              <option value="512">512</option>
+              <option value="1024">1024</option>
+              <option value="2048">2048</option>
+              <option value="4096">4096</option>
+            </select>
+          </label>
+          <button type="submit" class="btn-primary" id="btn-seek">Seek &amp; Decode</button>
+          <button type="button" class="btn-ghost" id="btn-prev-block">Prev Block</button>
+          <button type="button" class="btn-ghost" id="btn-next-block">Next Block</button>
+        </form>
+
+        <div class="seek-detail" id="seek-detail">—</div>
+        <div class="token-grid" id="token-grid" aria-label="Decoded token IDs"></div>
+      </section>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

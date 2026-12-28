@@ -20,10 +20,11 @@ GOLDEN_VECTORS = (
     "v2_u16.tpk",
     "v2_u32.tpk",
     "empty_u16.tpk",
+    "v2_u32_docs.tpk",
 )
 
 MUTATIONS_PER_VECTOR = 100
-TOTAL_MUTATIONS = len(GOLDEN_VECTORS) * MUTATIONS_PER_VECTOR  # 500
+TOTAL_MUTATIONS = len(GOLDEN_VECTORS) * MUTATIONS_PER_VECTOR  # 600
 
 
 def _load_ref_decoder():
@@ -289,5 +290,5 @@ def test_differential_fuzz_500_golden_mutations(tmp_path: Path) -> None:
                 rejected += 1
             total_cases += 1
 
-    assert total_cases == TOTAL_MUTATIONS == 500
+    assert total_cases == TOTAL_MUTATIONS == 600
     assert rejected > 0

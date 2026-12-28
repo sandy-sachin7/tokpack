@@ -48,6 +48,31 @@ class _RangeFixtureServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
+            def do_HEAD(self) -> None:  # noqa: N802
+                req_path = self.path.split("?", 1)[0]
+                hdr_copy = {k.lower(): v for k, v in self.headers.items()}
+                with parent.lock:
+                    parent.request_log.append((req_path, "HEAD", hdr_copy))
+                if req_path.startswith("/redirect/"):
+                    target = "/" + req_path[len("/redirect/") :]
+                    self.send_response(302)
+                    self.send_header("Location", target)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                name = req_path.lstrip("/")
+                file_path = parent.files.get(name)
+                if file_path is None or not file_path.is_file():
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                file_len = file_path.stat().st_size
+                self.send_response(200)
+                self.send_header("Content-Length", str(file_len))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+
             def do_GET(self) -> None:  # noqa: N802
                 req_path = self.path.split("?", 1)[0]
                 range_hdr = self.headers.get("Range")
@@ -178,6 +203,7 @@ def test_remote_module_uses_only_stdlib_numpy_and_extension() -> None:
     assert imported <= allowed, f"unexpected third-party imports: {imported - allowed}"
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize(
     ("dtype_name", "codec"),
     [
@@ -188,7 +214,7 @@ def test_remote_module_uses_only_stdlib_numpy_and_extension() -> None:
     ],
 )
 def test_remote_bit_exact_read_block_range_and_slicing(
-    tmp_path: Path, dtype_name: str, codec: str
+    tmp_path: Path, dtype_name: str, codec: str, backend: str
 ) -> None:
     arr = (
         _sample_u16(25_000, vocab_size=32768, seed=11)
@@ -202,7 +228,8 @@ def test_remote_bit_exact_read_block_range_and_slicing(
 
     with _RangeFixtureServer({"shard.tpk": tpk_path}) as srv:
         url = f"{srv.base_url}/shard.tpk"
-        with tokpack.open_remote(url) as remote:
+        with tokpack.open_remote(url, backend=backend) as remote:
+            assert remote.backend == backend
             assert remote.url == url
             assert remote.total_tokens == local_shard.total_tokens == len(arr)
             assert remote.num_blocks == local_shard.num_blocks
@@ -240,13 +267,14 @@ def test_remote_bit_exact_read_block_range_and_slicing(
             np.testing.assert_array_equal(remote[-100:], arr[-100:])
 
 
-def test_remote_empty_shard(tmp_path: Path) -> None:
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_remote_empty_shard(tmp_path: Path, backend: str) -> None:
     empty = np.empty(0, dtype=np.uint16)
     tpk_path = tmp_path / "empty.tpk"
     tokpack.encode_array(empty, tpk_path, vocab_size=4096, block_tokens=1024)
 
     with _RangeFixtureServer({"empty.tpk": tpk_path}) as srv:
-        with tokpack.open_remote(f"{srv.base_url}/empty.tpk") as remote:
+        with tokpack.open_remote(f"{srv.base_url}/empty.tpk", backend=backend) as remote:
             assert remote.total_tokens == 0
             assert remote.num_blocks == 0
             assert len(remote) == 0
@@ -260,15 +288,18 @@ def test_remote_empty_shard(tmp_path: Path) -> None:
                 _ = remote[0]
 
 
-def test_remote_coalesced_range_single_http_request(tmp_path: Path) -> None:
-    # Make shard > 64 KiB so __init__ exercises suffix + header fetches separately
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_remote_coalesced_range_single_http_request(tmp_path: Path, backend: str) -> None:
+    # Make shard > 256 KiB so both backends exercise header/tail fetches separately
     arr = _sample_u32(120_000, vocab_size=131072, seed=7)
     tpk_path = tmp_path / "large.tpk"
     tokpack.encode_array(arr, tpk_path, vocab_size=131072, block_tokens=1024, codec="bigram_lz")
     assert tpk_path.stat().st_size > 65_536
 
     with _RangeFixtureServer({"large.tpk": tpk_path}) as srv:
-        with tokpack.open_remote(f"{srv.base_url}/large.tpk", cache_blocks=64) as remote:
+        with tokpack.open_remote(
+            f"{srv.base_url}/large.tpk", cache_blocks=64, backend=backend
+        ) as remote:
             before = remote.stats
             # Spans 4 consecutive blocks: block 2, 3, 4, 5
             got = remote.read_range(2500, 3200)
@@ -281,13 +312,16 @@ def test_remote_coalesced_range_single_http_request(tmp_path: Path) -> None:
             assert after.cache_hits - before.cache_hits == 0
 
 
-def test_remote_lru_cache_hit_zero_http_requests(tmp_path: Path) -> None:
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_remote_lru_cache_hit_zero_http_requests(tmp_path: Path, backend: str) -> None:
     arr = _sample_u16(20_000, vocab_size=32768, seed=19)
     tpk_path = tmp_path / "cached.tpk"
     tokpack.encode_array(arr, tpk_path, vocab_size=32768, block_tokens=1024)
 
     with _RangeFixtureServer({"cached.tpk": tpk_path}) as srv:
-        with tokpack.open_remote(f"{srv.base_url}/cached.tpk", cache_blocks=8) as remote:
+        with tokpack.open_remote(
+            f"{srv.base_url}/cached.tpk", cache_blocks=8, backend=backend
+        ) as remote:
             s0 = remote.stats
             first = remote.read_range(1500, 2200)  # blocks 1, 2, 3
             s1 = remote.stats
@@ -303,7 +337,9 @@ def test_remote_lru_cache_hit_zero_http_requests(tmp_path: Path) -> None:
             assert s2.cache_hits - s1.cache_hits == 3
 
         # cache_blocks=0 disables caching
-        with tokpack.open_remote(f"{srv.base_url}/cached.tpk", cache_blocks=0) as uncached:
+        with tokpack.open_remote(
+            f"{srv.base_url}/cached.tpk", cache_blocks=0, backend=backend
+        ) as uncached:
             u0 = uncached.stats
             _ = uncached.read_range(1500, 2200)
             u1 = uncached.stats
@@ -322,7 +358,10 @@ def test_remote_redirect_and_headers_and_reconnect(tmp_path: Path) -> None:
     with _RangeFixtureServer({"redir.tpk": tpk_path}, close_every_n=1) as srv:
         headers = {"Authorization": "Bearer hf_test_token"}
         with tokpack.open_remote(
-            f"{srv.base_url}/redirect/redir.tpk", headers=headers, cache_blocks=4
+            f"{srv.base_url}/redirect/redir.tpk",
+            headers=headers,
+            cache_blocks=4,
+            backend="python",
         ) as remote:
             got = remote.read_range(5000, 4096)
             np.testing.assert_array_equal(got, arr[5000:9096])
@@ -339,13 +378,14 @@ def test_remote_redirect_and_headers_and_reconnect(tmp_path: Path) -> None:
             )
 
 
-def test_remote_out_of_bounds_raises_index_error(tmp_path: Path) -> None:
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_remote_out_of_bounds_raises_index_error(tmp_path: Path, backend: str) -> None:
     arr = _sample_u16(5_000, vocab_size=1024)
     tpk_path = tmp_path / "oob.tpk"
     tokpack.encode_array(arr, tpk_path, vocab_size=1024, block_tokens=4096)
 
     with _RangeFixtureServer({"oob.tpk": tpk_path}) as srv:
-        with tokpack.open_remote(f"{srv.base_url}/oob.tpk") as remote:
+        with tokpack.open_remote(f"{srv.base_url}/oob.tpk", backend=backend) as remote:
             with pytest.raises(IndexError):
                 remote.read_block(remote.num_blocks)
             with pytest.raises(IndexError):
@@ -378,7 +418,9 @@ def test_remote_gapped_runs_and_model_window_doubling(
     monkeypatch.setattr(remote_mod, "_INITIAL_MODEL_WINDOW_BYTES", 256)
 
     with _RangeFixtureServer({"gapped.tpk": tpk_path}) as srv:
-        with tokpack.open_remote(f"{srv.base_url}/gapped.tpk", cache_blocks=16) as remote:
+        with tokpack.open_remote(
+            f"{srv.base_url}/gapped.tpk", cache_blocks=16, backend="python"
+        ) as remote:
             # Prime block 2 in cache
             np.testing.assert_array_equal(remote.read_block(2), arr[2048:3072])
             s0 = remote.stats
@@ -418,7 +460,7 @@ def test_remote_rejects_200_ok_by_default_unless_opted_in(tmp_path: Path) -> Non
     try:
         url = f"http://127.0.0.1:{port}/full200.tpk"
         with pytest.raises(OSError, match="ignored Range request"):
-            tokpack.open_remote(url)
+            tokpack.open_remote(url, backend="python")
 
         with tokpack.open_remote(url, allow_full_download=True) as remote:
             np.testing.assert_array_equal(remote[:], arr)
@@ -438,6 +480,13 @@ def test_remote_etag_if_match_and_transient_retry(tmp_path: Path) -> None:
 
     class _EtagHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("ETag", state["etag"])
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
 
         def do_GET(self) -> None:  # noqa: N802
             if_match = self.headers.get("If-Match")
@@ -480,7 +529,9 @@ def test_remote_etag_if_match_and_transient_retry(tmp_path: Path) -> None:
     thread.start()
     try:
         url = f"http://127.0.0.1:{port}/etag.tpk"
-        with tokpack.open_remote(url, cache_blocks=0, max_retries=2, retry_backoff=0.01) as remote:
+        with tokpack.open_remote(
+            url, cache_blocks=0, max_retries=2, retry_backoff=0.01, backend="python"
+        ) as remote:
             assert remote.etag == '"v1"'
             # First block read triggers one 503 retry, then succeeds with If-Match
             got = remote.read_block(0)
@@ -495,6 +546,60 @@ def test_remote_etag_if_match_and_transient_retry(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_remote_doc1_and_prefetch_ranges(tmp_path: Path, backend: str) -> None:
+    arr = _sample_u32(20_000, vocab_size=131072, seed=31)
+    doc_lengths = [3000, 4500, 6000, 6500]
+    tpk_path = tmp_path / "docs.tpk"
+    tokpack.encode_array(
+        arr,
+        tpk_path,
+        vocab_size=131072,
+        block_tokens=1024,
+        codec="rans_order0",
+        doc_lengths=doc_lengths,
+    )
+
+    with _RangeFixtureServer({"docs.tpk": tpk_path}) as srv:
+        with tokpack.open_remote(
+            f"{srv.base_url}/docs.tpk", cache_blocks=64, backend=backend
+        ) as remote:
+            assert remote.doc_count == 4
+            assert remote.doc_range(0) == (0, 3000)
+            assert remote.doc_range(2) == (7500, 13500)
+
+            s0 = remote.stats
+            remote.prefetch_ranges([(0, 3000), (13500, 18000)])
+            s1 = remote.stats
+            assert s1.requests > s0.requests
+            assert s1.blocks_decoded > s0.blocks_decoded
+
+            doc0 = remote.read_doc(0)
+            s2 = remote.stats
+            np.testing.assert_array_equal(doc0, arr[:3000])
+            assert s2.requests == s1.requests
+
+            doc2 = remote.read_doc(2)
+            np.testing.assert_array_equal(doc2, arr[7500:13500])
+
+
+def test_remote_rust_file_scheme_and_doc1(tmp_path: Path) -> None:
+    arr = _sample_u32(8192, vocab_size=131072, seed=77)
+    doc_lengths = [2048, 6144]
+    tpk_path = tmp_path / "local_file.tpk"
+    tokpack.encode_array(
+        arr,
+        tpk_path,
+        vocab_size=131072,
+        block_tokens=1024,
+        doc_lengths=doc_lengths,
+    )
+    with tokpack.open_remote(tpk_path.as_uri(), backend="rust") as remote:
+        assert remote.backend == "rust"
+        assert remote.doc_count == 2
+        np.testing.assert_array_equal(remote.read_doc(1), arr[2048:])
 
 
 

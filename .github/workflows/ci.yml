@@ -39,10 +39,20 @@ jobs:
         if: matrix.toolchain == 'stable'
         run: cargo fmt --check
 
+      - name: Check minimal tokpack-core (no default features)
+        run: cargo check -p tokpack-core --no-default-features
+
       - name: Run tokpack-core tests
         run: cargo test -p tokpack-core
 
+      - name: Run tokpack-core remote tests
+        if: matrix.toolchain == 'stable'
+        env:
+          NO_PROXY: 127.0.0.1,localhost
+        run: cargo test -p tokpack-core --features remote
+
       - name: Run workspace tests
+        if: matrix.toolchain == 'stable'
         env:
           PYO3_PYTHON: ${{ env.pythonLocation }}/bin/python
         run: cargo test --workspace
@@ -51,7 +61,10 @@ jobs:
         if: matrix.toolchain == 'stable'
         env:
           PYO3_PYTHON: ${{ env.pythonLocation }}/bin/python
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p tokpack-core --features remote --all-targets -- -D warnings
+          cargo clippy --workspace --all-features --all-targets -- -D warnings
 
       - name: Downstream Rust consumer smoke test
         if: matrix.toolchain == 'stable'
@@ -98,11 +111,12 @@ jobs:
           python -m venv /tmp/py314-test
           /tmp/py314-test/bin/pip install --upgrade pip
           /tmp/py314-test/bin/pip install dist/*-cp311-abi3-*.whl pytest
-          /tmp/py314-test/bin/pytest tests/python/test_reference_decoder.py tests/python/test_megatron.py tests/python/test_llmc.py tests/python/test_remote.py -v
+          /tmp/py314-test/bin/pytest tests/python/test_reference_decoder.py tests/python/test_megatron.py tests/python/test_llmc.py tests/python/test_remote.py tests/python/test_multimodal.py -v
 
   python:
     name: Python ${{ matrix.python-version }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -144,6 +158,8 @@ jobs:
           pip install --force-reinstall --no-deps dist/*.whl
 
       - name: Run pytest suite
+        env:
+          NO_PROXY: 127.0.0.1,localhost
         run: pytest tests/python -v
 
       - name: Run examples

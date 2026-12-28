@@ -51,6 +51,7 @@ impl TryFrom<u8> for Dtype {
 pub enum CodecId {
     RansOrder0 = 1,
     BigramLzRans = 2,
+    MultimodalRvqRans = 3,
 }
 
 impl TryFrom<u8> for CodecId {
@@ -60,6 +61,7 @@ impl TryFrom<u8> for CodecId {
         match value {
             1 => Ok(Self::RansOrder0),
             2 => Ok(Self::BigramLzRans),
+            3 => Ok(Self::MultimodalRvqRans),
             other => Err(TokpackError::CorruptHeader(format!(
                 "unknown codec id: {other}"
             ))),
@@ -234,12 +236,299 @@ pub fn crc32_ieee_two(a: &[u8], b: &[u8]) -> u32 {
     crc32_ieee_update(crc32_ieee_update(0, a), b)
 }
 
+/// TLV tag identifying the embedded document index extension.
+pub const DOC1_TAG: [u8; 4] = *b"DOC1";
+
+/// Minimum serialized TLV extension record size: tag (4) + payload_len (4) + ext_crc32 (4).
+const MIN_TLV_RECORD_BYTES: usize = 12;
+
+/// Embedded document boundary index (`DOC1` footer TLV payload).
+///
+/// Stores prefix sums in token coordinates: `doc_starts.len() == num_docs + 1`,
+/// `doc_starts[0] == 0`, and `doc_starts[num_docs] == total_tokens`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocIndex {
+    pub doc_starts: Vec<u64>,
+}
+
+impl DocIndex {
+    /// Validates `doc_lengths` against `total_tokens` and builds prefix sums.
+    pub fn from_lengths(doc_lengths: &[u32], total_tokens: u64) -> Result<Self, TokpackError> {
+        if total_tokens == 0 && !doc_lengths.is_empty() {
+            return Err(TokpackError::CorruptFooter(format!(
+                "empty shard must have 0 documents, got {}",
+                doc_lengths.len()
+            )));
+        }
+        let num_docs = u64::try_from(doc_lengths.len())
+            .map_err(|_| TokpackError::CorruptFooter("document count exceeds u64".to_string()))?;
+        if num_docs > total_tokens {
+            return Err(TokpackError::CorruptFooter(format!(
+                "num_docs {num_docs} exceeds total_tokens {total_tokens}"
+            )));
+        }
+
+        let mut doc_starts = Vec::new();
+        doc_starts
+            .try_reserve_exact(doc_lengths.len() + 1)
+            .map_err(|_| {
+                TokpackError::CorruptFooter("document index allocation failed".to_string())
+            })?;
+        doc_starts.push(0u64);
+        let mut running = 0u64;
+        for (idx, &len) in doc_lengths.iter().enumerate() {
+            let len = u64::from(len);
+            if len == 0 || len > total_tokens {
+                return Err(TokpackError::CorruptFooter(format!(
+                    "document {idx} length {len} outside 1..={total_tokens}"
+                )));
+            }
+            running = running.checked_add(len).ok_or_else(|| {
+                TokpackError::CorruptFooter(format!("document {idx} length sum overflows u64"))
+            })?;
+            if running > total_tokens {
+                return Err(TokpackError::CorruptFooter(format!(
+                    "document length sum exceeds total_tokens {total_tokens}"
+                )));
+            }
+            doc_starts.push(running);
+        }
+        if running != total_tokens {
+            return Err(TokpackError::CorruptFooter(format!(
+                "document length sum {running} != total_tokens {total_tokens}"
+            )));
+        }
+        Ok(Self { doc_starts })
+    }
+
+    /// Number of documents in this index.
+    pub fn doc_count(&self) -> usize {
+        self.doc_starts.len().saturating_sub(1)
+    }
+
+    /// Returns the `(start_token, end_token)` half-open range for document `doc_idx`.
+    pub fn doc_range(&self, doc_idx: usize) -> Result<(u64, u64), TokpackError> {
+        let count = self.doc_count();
+        if doc_idx >= count {
+            return Err(TokpackError::OutOfBounds {
+                requested: doc_idx as u64,
+                total: count as u64,
+            });
+        }
+        Ok((self.doc_starts[doc_idx], self.doc_starts[doc_idx + 1]))
+    }
+
+    /// Serializes the `DOC1` payload: `num_docs: u64 LE` followed by `num_docs` ULEB128 varints.
+    pub fn encode_payload(&self) -> Result<Vec<u8>, TokpackError> {
+        let count = self.doc_count();
+        let num_docs = u64::try_from(count)
+            .map_err(|_| TokpackError::CorruptFooter("document count exceeds u64".to_string()))?;
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&num_docs.to_le_bytes());
+        for idx in 0..count {
+            let len = self.doc_starts[idx + 1] - self.doc_starts[idx];
+            encode_uleb128(len, &mut payload);
+        }
+        Ok(payload)
+    }
+
+    /// Parses and strictly validates a `DOC1` payload against `total_tokens`.
+    pub fn decode_payload(payload: &[u8], total_tokens: u64) -> Result<Self, TokpackError> {
+        if payload.len() < 8 {
+            return Err(TokpackError::CorruptFooter(
+                "DOC1 payload shorter than 8-byte num_docs".to_string(),
+            ));
+        }
+        let num_docs = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+        if total_tokens == 0 && num_docs != 0 {
+            return Err(TokpackError::CorruptFooter(format!(
+                "empty shard DOC1 must have num_docs=0, got {num_docs}"
+            )));
+        }
+        if num_docs > total_tokens {
+            return Err(TokpackError::CorruptFooter(format!(
+                "DOC1 num_docs {num_docs} exceeds total_tokens {total_tokens}"
+            )));
+        }
+        let num_docs_usize = usize::try_from(num_docs).map_err(|_| {
+            TokpackError::CorruptFooter(format!("DOC1 num_docs {num_docs} exceeds usize"))
+        })?;
+        let varint_bytes = payload.len() - 8;
+        if num_docs_usize > varint_bytes {
+            return Err(TokpackError::CorruptFooter(format!(
+                "DOC1 num_docs {num_docs} exceeds available {varint_bytes} payload bytes"
+            )));
+        }
+        let mut doc_starts = Vec::new();
+        doc_starts
+            .try_reserve_exact(num_docs_usize.saturating_add(1))
+            .map_err(|_| {
+                TokpackError::CorruptFooter("document index allocation failed".to_string())
+            })?;
+        doc_starts.push(0u64);
+        let mut running = 0u64;
+        let mut pos = 8usize;
+        for idx in 0..num_docs_usize {
+            let len = decode_uleb128(payload, &mut pos).map_err(|msg| {
+                TokpackError::CorruptFooter(format!("DOC1 document {idx} varint: {msg}"))
+            })?;
+            if len == 0 || len > total_tokens {
+                return Err(TokpackError::CorruptFooter(format!(
+                    "DOC1 document {idx} length {len} outside 1..={total_tokens}"
+                )));
+            }
+            running = running.checked_add(len).ok_or_else(|| {
+                TokpackError::CorruptFooter(format!("DOC1 document {idx} length sum overflows u64"))
+            })?;
+            if running > total_tokens {
+                return Err(TokpackError::CorruptFooter(format!(
+                    "DOC1 document length sum exceeds total_tokens {total_tokens}"
+                )));
+            }
+            doc_starts.push(running);
+        }
+        if pos != payload.len() {
+            return Err(TokpackError::CorruptFooter(format!(
+                "DOC1 has {} trailing payload bytes",
+                payload.len() - pos
+            )));
+        }
+        if running != total_tokens {
+            return Err(TokpackError::CorruptFooter(format!(
+                "DOC1 document length sum {running} != total_tokens {total_tokens}"
+            )));
+        }
+        Ok(Self { doc_starts })
+    }
+}
+
+fn encode_uleb128(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn decode_uleb128(buf: &[u8], pos: &mut usize) -> Result<u64, &'static str> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = *buf.get(*pos).ok_or("truncated varint")?;
+        *pos += 1;
+        if shift >= 64 || (shift == 63 && (byte & 0x7E) != 0) {
+            return Err("varint overflows u64");
+        }
+        result |= u64::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err("varint overflows u64");
+        }
+    }
+}
+
+/// Appends one TLV extension record to a footer byte buffer.
+pub fn write_tlv_record(
+    buf: &mut Vec<u8>,
+    tag: &[u8; 4],
+    payload: &[u8],
+) -> Result<(), TokpackError> {
+    let payload_len = u32::try_from(payload.len()).map_err(|_| {
+        TokpackError::CorruptFooter("TLV payload exceeds u32::MAX bytes".to_string())
+    })?;
+    let len_bytes = payload_len.to_le_bytes();
+    let mut crc = crc32_ieee_update(0, tag);
+    crc = crc32_ieee_update(crc, &len_bytes);
+    crc = crc32_ieee_update(crc, payload);
+    buf.extend_from_slice(tag);
+    buf.extend_from_slice(&len_bytes);
+    buf.extend_from_slice(payload);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
+/// Writes a `DOC1` TLV extension record for `doc_index`.
+pub fn write_doc1_tlv(w: &mut impl Write, doc_index: &DocIndex) -> Result<(), TokpackError> {
+    let payload = doc_index.encode_payload()?;
+    let mut record = Vec::new();
+    write_tlv_record(&mut record, &DOC1_TAG, &payload)?;
+    w.write_all(&record)?;
+    Ok(())
+}
+
+fn parse_footer_tlvs(
+    buf: &[u8],
+    ext_start: usize,
+    total_tokens: u64,
+) -> Result<Option<DocIndex>, TokpackError> {
+    let mut pos = ext_start;
+    let mut doc_index: Option<DocIndex> = None;
+    while pos < buf.len() {
+        let remaining = buf.len() - pos;
+        if remaining < MIN_TLV_RECORD_BYTES {
+            return Err(TokpackError::CorruptFooter(format!(
+                "truncated TLV record header at footer byte {pos} ({remaining} bytes remain)"
+            )));
+        }
+        let tag_start = pos;
+        let tag: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+        let len_bytes: [u8; 4] = buf[pos + 4..pos + 8].try_into().unwrap();
+        let payload_len = u32::from_le_bytes(len_bytes) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start.checked_add(payload_len).ok_or_else(|| {
+            TokpackError::CorruptFooter("TLV payload length overflows usize".to_string())
+        })?;
+        let record_end = payload_end.checked_add(4).ok_or_else(|| {
+            TokpackError::CorruptFooter("TLV record length overflows usize".to_string())
+        })?;
+        if record_end > buf.len() {
+            return Err(TokpackError::CorruptFooter(format!(
+                "truncated TLV record {:?}: need {record_end} footer bytes, have {}",
+                String::from_utf8_lossy(&tag),
+                buf.len()
+            )));
+        }
+        let stored_crc = u32::from_le_bytes(buf[payload_end..record_end].try_into().unwrap());
+        let actual_crc = crc32_ieee(&buf[tag_start..payload_end]);
+        if actual_crc != stored_crc {
+            return Err(TokpackError::CorruptFooter(format!(
+                "TLV record {:?} CRC32 mismatch: expected {stored_crc:#010x}, got {actual_crc:#010x}",
+                String::from_utf8_lossy(&tag)
+            )));
+        }
+        if tag == DOC1_TAG {
+            if doc_index.is_some() {
+                return Err(TokpackError::CorruptFooter(
+                    "duplicate DOC1 TLV record".to_string(),
+                ));
+            }
+            doc_index = Some(DocIndex::decode_payload(
+                &buf[payload_start..payload_end],
+                total_tokens,
+            )?);
+        }
+        pos = record_end;
+    }
+    debug_assert_eq!(pos, buf.len());
+    Ok(doc_index)
+}
+
 /// Monotonic block payload byte offsets (length `num_blocks + 1`) with optional per-block and metadata CRC32 checksums.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockIndex {
     pub offsets: Vec<u64>,
     pub block_crc32: Option<Vec<u32>>,
     pub metadata_crc32: Option<u32>,
+    pub doc_index: Option<DocIndex>,
 }
 
 impl BlockIndex {
@@ -255,8 +544,8 @@ impl BlockIndex {
         self.metadata_crc32
     }
 
-    /// Writes `offsets` as little-endian `u64` values, followed by optional little-endian `u32` block CRC32s
-    /// and optional little-endian `u32` metadata CRC32.
+    /// Writes `offsets` as little-endian `u64` values, followed by optional little-endian `u32` block CRC32s,
+    /// optional little-endian `u32` metadata CRC32, and optional trailing TLV extension records (e.g. `DOC1`).
     pub fn write_to(&self, w: &mut impl Write) -> Result<(), TokpackError> {
         for offset in &self.offsets {
             w.write_all(&offset.to_le_bytes())?;
@@ -269,19 +558,25 @@ impl BlockIndex {
         if let Some(meta_crc) = self.metadata_crc32 {
             w.write_all(&meta_crc.to_le_bytes())?;
         }
+        if let Some(doc_index) = &self.doc_index {
+            write_doc1_tlv(w, doc_index)?;
+        }
         Ok(())
     }
 
     /// Parses and validates a `BlockIndex` from a raw footer slice.
     ///
-    /// Accepts three exact footer lengths:
+    /// Accepts three legacy exact footer lengths, or the baseline length (with metadata CRC32)
+    /// followed by TLV extension records:
     /// - `(num_blocks + 1) * 8`: legacy `TPK1` (no CRCs)
     /// - `(num_blocks + 1) * 8 + num_blocks * 4` (when `num_blocks > 0`): per-block CRC32s
     /// - `(num_blocks + 1) * 8 + num_blocks * 4 + 4`: per-block CRC32s plus `metadata_crc32`
+    /// - baseline length + trailing TLV records (`DOC1`, unknown tags skipped)
     pub fn read_from_slice(
         buf: &[u8],
         num_blocks: u64,
         payload_len: u64,
+        total_tokens: u64,
     ) -> Result<Self, TokpackError> {
         let expected_count = num_blocks
             .checked_add(1)
@@ -303,15 +598,17 @@ impl BlockIndex {
             .checked_add(4)
             .ok_or_else(|| TokpackError::CorruptIndex("index byte size overflow".to_string()))?;
 
-        let (has_block_crc, has_meta_crc) = if buf.len() == expected_offset_bytes {
-            (false, false)
+        let (has_block_crc, has_meta_crc, has_tlvs) = if buf.len() == expected_offset_bytes {
+            (false, false, false)
         } else if num_blocks_usize > 0 && buf.len() == expected_with_crc_bytes {
-            (true, false)
+            (true, false, false)
         } else if buf.len() == expected_with_meta_crc_bytes {
-            (true, true)
+            (true, true, false)
+        } else if buf.len() > expected_with_meta_crc_bytes {
+            (true, true, true)
         } else {
             return Err(TokpackError::CorruptIndex(format!(
-                "expected {expected_offset_bytes}, {expected_with_crc_bytes}, or {expected_with_meta_crc_bytes} index bytes for {num_blocks} blocks, got {}",
+                "expected {expected_offset_bytes}, {expected_with_crc_bytes}, {expected_with_meta_crc_bytes}, or {expected_with_meta_crc_bytes}+TLV footer bytes for {num_blocks} blocks, got {}",
                 buf.len()
             )));
         };
@@ -361,10 +658,17 @@ impl BlockIndex {
             None
         };
 
+        let doc_index = if has_tlvs {
+            parse_footer_tlvs(buf, expected_with_meta_crc_bytes, total_tokens)?
+        } else {
+            None
+        };
+
         Ok(Self {
             offsets,
             block_crc32,
             metadata_crc32,
+            doc_index,
         })
     }
 }
@@ -511,30 +815,34 @@ mod tests {
             offsets: vec![0, 120, 350, 500],
             block_crc32: None,
             metadata_crc32: None,
+            doc_index: None,
         };
         let mut valid_bytes = Vec::new();
         valid.write_to(&mut valid_bytes).unwrap();
-        let parsed = BlockIndex::read_from_slice(&valid_bytes, 3, 500).unwrap();
+        let parsed = BlockIndex::read_from_slice(&valid_bytes, 3, 500, 10000).unwrap();
         assert_eq!(parsed, valid);
 
         let valid_crc = BlockIndex {
             offsets: vec![0, 120, 350, 500],
             block_crc32: Some(vec![0x1122_3344, 0x5566_7788, 0x99AA_BBCC]),
             metadata_crc32: None,
+            doc_index: None,
         };
         let mut valid_crc_bytes = Vec::new();
         valid_crc.write_to(&mut valid_crc_bytes).unwrap();
-        let parsed_crc = BlockIndex::read_from_slice(&valid_crc_bytes, 3, 500).unwrap();
+        let parsed_crc = BlockIndex::read_from_slice(&valid_crc_bytes, 3, 500, 10000).unwrap();
         assert_eq!(parsed_crc, valid_crc);
 
         let valid_meta_crc = BlockIndex {
             offsets: vec![0, 120, 350, 500],
             block_crc32: Some(vec![0x1122_3344, 0x5566_7788, 0x99AA_BBCC]),
             metadata_crc32: Some(0xDEAD_BEEF),
+            doc_index: None,
         };
         let mut valid_meta_crc_bytes = Vec::new();
         valid_meta_crc.write_to(&mut valid_meta_crc_bytes).unwrap();
-        let parsed_meta_crc = BlockIndex::read_from_slice(&valid_meta_crc_bytes, 3, 500).unwrap();
+        let parsed_meta_crc =
+            BlockIndex::read_from_slice(&valid_meta_crc_bytes, 3, 500, 10000).unwrap();
         assert_eq!(parsed_meta_crc, valid_meta_crc);
         assert_eq!(parsed_meta_crc.metadata_crc32(), Some(0xDEAD_BEEF));
 
@@ -546,10 +854,11 @@ mod tests {
             offsets: vec![0, 350, 200, 500],
             block_crc32: None,
             metadata_crc32: None,
+            doc_index: None,
         };
         let mut bad_bytes = Vec::new();
         non_monotonic.write_to(&mut bad_bytes).unwrap();
-        let err = BlockIndex::read_from_slice(&bad_bytes, 3, 500).unwrap_err();
+        let err = BlockIndex::read_from_slice(&bad_bytes, 3, 500, 10000).unwrap_err();
         assert!(matches!(err, TokpackError::CorruptIndex(_)), "got {err:?}");
 
         // Exceeds payload_len: 501 > 500
@@ -557,10 +866,11 @@ mod tests {
             offsets: vec![0, 120, 350, 501],
             block_crc32: None,
             metadata_crc32: None,
+            doc_index: None,
         };
         let mut oob_bytes = Vec::new();
         out_of_bounds.write_to(&mut oob_bytes).unwrap();
-        let err = BlockIndex::read_from_slice(&oob_bytes, 3, 500).unwrap_err();
+        let err = BlockIndex::read_from_slice(&oob_bytes, 3, 500, 10000).unwrap_err();
         assert!(matches!(err, TokpackError::CorruptIndex(_)), "got {err:?}");
     }
 
@@ -570,11 +880,12 @@ mod tests {
             offsets: vec![0],
             block_crc32: None,
             metadata_crc32: None,
+            doc_index: None,
         };
         let mut empty_bytes = Vec::new();
         empty.write_to(&mut empty_bytes).unwrap();
         assert_eq!(
-            BlockIndex::read_from_slice(&empty_bytes, 0, 0).unwrap(),
+            BlockIndex::read_from_slice(&empty_bytes, 0, 0, 10000).unwrap(),
             empty
         );
 
@@ -582,19 +893,20 @@ mod tests {
             offsets: vec![0],
             block_crc32: Some(vec![]),
             metadata_crc32: Some(0xCAFE_BABE),
+            doc_index: None,
         };
         let mut empty_meta_bytes = Vec::new();
         empty_meta.write_to(&mut empty_meta_bytes).unwrap();
         assert_eq!(empty_meta_bytes.len(), 12);
         assert_eq!(
-            BlockIndex::read_from_slice(&empty_meta_bytes, 0, 0).unwrap(),
+            BlockIndex::read_from_slice(&empty_meta_bytes, 0, 0, 10000).unwrap(),
             empty_meta
         );
 
-        let err = BlockIndex::read_from_slice(&empty_bytes, 1, 0).unwrap_err();
+        let err = BlockIndex::read_from_slice(&empty_bytes, 1, 0, 10000).unwrap_err();
         assert!(matches!(err, TokpackError::CorruptIndex(_)), "got {err:?}");
 
-        let err = BlockIndex::read_from_slice(&[0u8; 7], 0, 0).unwrap_err();
+        let err = BlockIndex::read_from_slice(&[0u8; 7], 0, 0, 10000).unwrap_err();
         assert!(matches!(err, TokpackError::CorruptIndex(_)), "got {err:?}");
     }
 
@@ -695,7 +1007,7 @@ mod tests {
             );
         }
 
-        let err = BlockIndex::read_from_slice(&[], u64::MAX, 0).unwrap_err();
+        let err = BlockIndex::read_from_slice(&[], u64::MAX, 0, 0).unwrap_err();
         assert!(matches!(err, TokpackError::CorruptIndex(_)), "got {err:?}");
     }
 

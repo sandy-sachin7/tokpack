@@ -136,6 +136,18 @@ impl DecodeTable {
             has_escape,
         })
     }
+
+    /// Returns the quantization bit precision (`log2(slots.len())`).
+    #[inline]
+    pub fn prob_bits(&self) -> u8 {
+        self.prob_bits
+    }
+
+    /// Returns the pre-validated single-lookup decode slots.
+    #[inline]
+    pub fn slots(&self) -> &[DecodeSlot] {
+        &self.slots
+    }
 }
 
 /// Encodes a block of `u16` tokens using 4-way interleaved 32-bit rANS.

@@ -208,18 +208,22 @@ def test_int64_read_and_synthesized_idx_roundtrip(tmp_path: Path) -> None:
     assert meta["megatron_dtype_code"] == DTYPE_CODE_INT64
     assert meta["dtype"] == "uint32"
 
-    # Synthesize single-document .idx when src_idx is omitted
+    # Reconstruct .idx from embedded DOC1 document boundaries when src_idx is omitted
     synth_prefix = tmp_path / "synth"
     out_meta = tpk_to_megatron(tpk_path, synth_prefix)
     assert out_meta["megatron_dtype_code"] == DTYPE_CODE_INT32
-    assert out_meta["sequence_count"] == 3  # ceil(9 / 4)
-    assert out_meta["document_count"] == 2
+    assert out_meta["sequence_count"] == 2
+    assert out_meta["document_count"] == 3
 
     synth_idx = read_megatron_index(f"{synth_prefix}.idx")
-    np.testing.assert_array_equal(synth_idx.sequence_lengths, [4, 4, 1])
-    np.testing.assert_array_equal(synth_idx.sequence_pointers, [0, 16, 32])
-    np.testing.assert_array_equal(synth_idx.document_indices, [0, 3])
+    np.testing.assert_array_equal(synth_idx.sequence_lengths, [4, 5])
+    np.testing.assert_array_equal(synth_idx.sequence_pointers, [0, 16])
+    np.testing.assert_array_equal(synth_idx.document_indices, [0, 1, 2])
     assert synth_idx.total_tokens == 9
+    shard = tokpack.TpkShard(tpk_path)
+    assert shard.doc_count == 2
+    assert shard.doc_range(0) == (0, 4)
+    assert shard.doc_range(1) == (4, 9)
 
     repacked = tmp_path / "repacked.tpk"
     megatron_to_tpk(synth_prefix, repacked, vocab_size=200_000, block_tokens=4)
@@ -388,3 +392,51 @@ def test_reject_narrow_dtype_and_int64_overflow(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="out of range"):
         megatron_to_tpk(i64_prefix, tmp_path / "i64_oob.tpk", vocab_size=100_000)
     _assert_no_temp_files(tmp_path)
+
+
+def test_tpk_to_megatron_reconstructs_exact_idx_from_doc1_without_src_idx(
+    tmp_path: Path,
+) -> None:
+    sequences = [
+        np.array([1, 2, 3], dtype=np.dtype("<u2")),
+        np.array([4, 5, 6, 7, 8], dtype=np.dtype("<u2")),
+        np.array([9], dtype=np.dtype("<u2")),
+    ]
+    src_prefix = tmp_path / "doc_aligned"
+    orig_bin, orig_idx = _write_raw_megatron_dataset(
+        src_prefix,
+        sequences,
+        [0, 1, 2, 3],
+        DTYPE_CODE_UINT16,
+        np.dtype("<u2"),
+    )
+
+    tpk_path = tmp_path / "doc_aligned.tpk"
+    megatron_to_tpk(src_prefix, tpk_path, vocab_size=64, block_tokens=4)
+    shard = tokpack.TpkShard(tpk_path)
+    assert shard.doc_count == 3
+    assert [shard.doc_range(i) for i in range(3)] == [(0, 3), (3, 8), (8, 9)]
+
+    dst_prefix = tmp_path / "restored_without_idx"
+    out_meta = tpk_to_megatron(tpk_path, dst_prefix)
+    assert out_meta["sequence_count"] == 3
+    assert out_meta["document_count"] == 4
+    assert Path(f"{dst_prefix}.bin").read_bytes() == orig_bin.read_bytes()
+    assert Path(f"{dst_prefix}.idx").read_bytes() == orig_idx.read_bytes()
+    _assert_no_temp_files(tmp_path)
+
+
+def test_legacy_shard_without_doc1_still_synthesizes_block_idx(tmp_path: Path) -> None:
+    arr = np.arange(9, dtype=np.dtype("<u2"))
+    tpk_path = tmp_path / "legacy_no_docs.tpk"
+    tokpack.encode_array(arr, tpk_path, vocab_size=64, block_tokens=4)
+    shard = tokpack.TpkShard(tpk_path)
+    assert shard.doc_count is None
+
+    dst_prefix = tmp_path / "legacy_out"
+    out_meta = tpk_to_megatron(tpk_path, dst_prefix)
+    assert out_meta["sequence_count"] == 3
+    idx = read_megatron_index(f"{dst_prefix}.idx")
+    np.testing.assert_array_equal(idx.sequence_lengths, [4, 4, 1])
+    np.testing.assert_array_equal(idx.sequence_pointers, [0, 8, 16])
+    np.testing.assert_array_equal(idx.document_indices, [0, 3])

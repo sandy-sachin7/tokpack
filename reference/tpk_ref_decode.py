@@ -31,10 +31,34 @@ DTYPE_NAMES = {
 
 CODEC_RANS_ORDER0 = 1
 CODEC_BIGRAM_LZ_RANS = 2
+CODEC_MULTIMODAL_RVQ_RANS = 3
 CODEC_NAMES = {
     CODEC_RANS_ORDER0: "rans_order0",
     CODEC_BIGRAM_LZ_RANS: "bigram_lz",
+    CODEC_MULTIMODAL_RVQ_RANS: "multimodal_rvq",
 }
+
+NUM_RLE_SYMS = 16
+MAX_RVQ_GROUPS = 32
+MIN_V3_GROUP_BYTES = 28
+RLE_BUCKETS = (
+    (1, 0),
+    (2, 0),
+    (3, 0),
+    (4, 0),
+    (5, 1),
+    (7, 2),
+    (11, 3),
+    (19, 4),
+    (35, 5),
+    (67, 6),
+    (131, 7),
+    (259, 8),
+    (515, 9),
+    (1027, 10),
+    (2051, 11),
+    (4099, 12),
+)
 
 MIN_PROB_BITS = 8
 MAX_PROB_BITS = 14
@@ -81,6 +105,225 @@ class BigramLzModel:
     bigram_entries: tuple[int, ...]
     ev_model: FreqModel
     dist_model: FreqModel
+
+
+@dataclass(frozen=True)
+class RvqModel:
+    shape_dims: tuple[int, ...]
+    frame_stride: int
+    vocab_size: int
+    vocab_bits: int
+    num_groups: int
+    group_modes: tuple[int, ...]
+    group_models: tuple[FreqModel, ...]
+
+
+def _vocab_bits(vocab_size: int) -> int:
+    return 0 if vocab_size <= 1 else (vocab_size - 1).bit_length()
+
+
+def _decode_events_rans(
+    data: memoryview, num_events: int, model: FreqModel
+) -> list[int]:
+    if len(data) < 16:
+        raise ValueError("corrupt v3 rANS payload: shorter than 16 bytes")
+    words_len = len(data) - 16
+    if words_len & 1:
+        raise ValueError("corrupt v3 rANS payload: odd word byte length")
+    s0, s1, s2, s3 = struct.unpack_from("<4I", data, 0)
+    if s0 < RANS_L or s1 < RANS_L or s2 < RANS_L or s3 < RANS_L:
+        raise ValueError("corrupt v3 rANS payload: initial state < RANS_L")
+    states = [s0, s1, s2, s3]
+    num_words = words_len >> 1
+    words = struct.unpack_from(f"<{num_words}H", data, 16) if num_words > 0 else ()
+
+    prob_bits = model.prob_bits
+    mask = (1 << prob_bits) - 1
+    slot_sym = model.slot_sym
+    slot_freq = model.slot_freq
+    slot_off = model.slot_off
+
+    word_pos = 0
+    out = [0] * num_events
+    for i in range(num_events):
+        lane = i & 3
+        s = states[lane]
+        slot = s & mask
+        sym = slot_sym[slot]
+        s = slot_freq[slot] * (s >> prob_bits) + slot_off[slot]
+        if s < RANS_L:
+            if word_pos >= num_words:
+                raise ValueError("corrupt v3 rANS payload: unexpected end of words")
+            s = (s << 16) | words[word_pos]
+            word_pos += 1
+        states[lane] = s
+        out[i] = sym
+
+    if word_pos != num_words or states != [RANS_L, RANS_L, RANS_L, RANS_L]:
+        raise ValueError("corrupt v3 rANS payload: unconsumed words or bad final states")
+    return out
+
+
+def _read_rvq_model(
+    buf: memoryview,
+    pos: int,
+    end: int,
+    vocab_size: int,
+    prob_bits: int,
+    total_tokens: int,
+    block_tokens: int,
+) -> tuple[RvqModel, int]:
+    if pos + 1 > end:
+        raise ValueError("unexpected EOF reading RvqModel ndims")
+    ndims = buf[pos]
+    pos += 1
+    if ndims not in (2, 3):
+        raise ValueError(f"multimodal ndims must be 2 or 3, got {ndims}")
+    dims_bytes = ndims * 8
+    if pos + dims_bytes > end:
+        raise ValueError("unexpected EOF reading RvqModel shape_dims")
+    shape_dims = struct.unpack_from(f"<{ndims}Q", buf, pos)
+    pos += dims_bytes
+
+    frame_stride = 1
+    for d in shape_dims[1:]:
+        if d == 0:
+            raise ValueError("multimodal spatial/codebook dimension must be > 0")
+        frame_stride *= d
+    if shape_dims[0] * frame_stride != total_tokens:
+        raise ValueError(
+            f"shape product {shape_dims[0] * frame_stride} != total_tokens {total_tokens}"
+        )
+    if block_tokens % frame_stride != 0:
+        raise ValueError(
+            f"block_tokens {block_tokens} not divisible by frame_stride {frame_stride}"
+        )
+
+    if pos + 2 > end:
+        raise ValueError("unexpected EOF reading RvqModel num_groups")
+    num_groups = struct.unpack_from("<H", buf, pos)[0]
+    pos += 2
+    if num_groups == 0 or num_groups > MAX_RVQ_GROUPS:
+        raise ValueError(f"num_groups {num_groups} outside 1..={MAX_RVQ_GROUPS}")
+    if num_groups > frame_stride:
+        raise ValueError(f"num_groups {num_groups} exceeds frame_stride {frame_stride}")
+    if ndims == 3 and num_groups != 1:
+        raise ValueError(f"3D shape requires num_groups=1, got {num_groups}")
+
+    if pos + num_groups > end:
+        raise ValueError("unexpected EOF reading RvqModel group_modes")
+    group_modes = tuple(buf[pos : pos + num_groups])
+    pos += num_groups
+    for m in group_modes:
+        if m not in (0, 1):
+            raise ValueError(f"unknown RVQ group mode {m}")
+
+    group_models: list[FreqModel] = []
+    for m in group_modes:
+        ev_vocab = vocab_size if m == 0 else vocab_size + NUM_RLE_SYMS
+        fm, pos = _read_freq_model(buf, pos, end, ev_vocab, prob_bits)
+        if total_tokens > 0 and fm.is_empty:
+            raise ValueError("non-empty multimodal shard cannot use empty group FreqModel")
+        group_models.append(fm)
+
+    return (
+        RvqModel(
+            shape_dims=shape_dims,
+            frame_stride=frame_stride,
+            vocab_size=vocab_size,
+            vocab_bits=_vocab_bits(vocab_size),
+            num_groups=num_groups,
+            group_modes=group_modes,
+            group_models=tuple(group_models),
+        ),
+        pos,
+    )
+
+
+def _decode_rvq_block(
+    data: memoryview, num_tokens: int, model: RvqModel
+) -> list[int]:
+    fs = model.frame_stride
+    if fs == 0 or num_tokens % fs != 0:
+        raise ValueError("corrupt v3 block: num_tokens not divisible by frame_stride")
+    f = num_tokens // fs
+    ng = model.num_groups
+    vb = model.vocab_bits
+    vocab_size = model.vocab_size
+    out = [0] * num_tokens
+    pos = 0
+
+    for g in range(ng):
+        if pos + 12 > len(data):
+            raise ValueError("corrupt v3 block: truncated group header")
+        num_events, rans_len, extra_len = struct.unpack_from("<3I", data, pos)
+        pos += 12
+        rans_end = pos + rans_len
+        extra_end = rans_end + extra_len
+        if extra_end > len(data):
+            raise ValueError("corrupt v3 block: group payload exceeds block size")
+        rans_slice = data[pos:rans_end]
+        extra_slice = data[rans_end:extra_end]
+        pos = extra_end
+
+        mode = model.group_modes[g]
+        fm = model.group_models[g]
+        escape_sym = vocab_size if mode == 0 else vocab_size + NUM_RLE_SYMS
+        events = _decode_events_rans(rans_slice, num_events, fm)
+        br = BitReader(extra_slice)
+        ev_idx = 0
+
+        for s in range(g, fs, ng):
+            if mode == 0:
+                for t in range(f):
+                    if ev_idx >= len(events):
+                        raise ValueError("corrupt v3 block: ran out of events")
+                    ev = events[ev_idx]
+                    ev_idx += 1
+                    tok = br.read_bits(vb) if ev == escape_sym else ev
+                    if tok >= vocab_size:
+                        raise ValueError(f"corrupt v3 block: token {tok} >= vocab_size")
+                    out[t * fs + s] = tok
+            else:
+                t = 0
+                prev: int | None = None
+                while t < f:
+                    if ev_idx >= len(events):
+                        raise ValueError("corrupt v3 block: ran out of events")
+                    ev = events[ev_idx]
+                    ev_idx += 1
+                    if ev < vocab_size:
+                        out[t * fs + s] = ev
+                        prev = ev
+                        t += 1
+                    elif ev == escape_sym:
+                        tok = br.read_bits(vb)
+                        if tok >= vocab_size:
+                            raise ValueError(f"corrupt v3 block: token {tok} >= vocab_size")
+                        out[t * fs + s] = tok
+                        prev = tok
+                        t += 1
+                    else:
+                        if prev is None:
+                            raise ValueError("corrupt v3 block: RLE repeat before first token")
+                        code = ev - vocab_size
+                        if code >= len(RLE_BUCKETS):
+                            raise ValueError(f"corrupt v3 block: invalid RLE code {code}")
+                        base, eb = RLE_BUCKETS[code]
+                        run_len = base + (br.read_bits(eb) if eb > 0 else 0)
+                        if run_len == 0 or t + run_len > f:
+                            raise ValueError("corrupt v3 block: RLE run overflows frame count")
+                        for k in range(run_len):
+                            out[(t + k) * fs + s] = prev
+                        t += run_len
+
+        if ev_idx != len(events):
+            raise ValueError("corrupt v3 block: unconsumed events")
+        br.finish()
+
+    if pos != len(data):
+        raise ValueError("corrupt v3 block: trailing bytes after groups")
+    return out
 
 
 class BitReader:
@@ -545,6 +788,94 @@ def _decode_bigram_lz_block(
     return out
 
 
+def _parse_doc1_payload(payload: memoryview, total_tokens: int) -> list[int]:
+    if len(payload) < 8:
+        raise ValueError("DOC1 payload shorter than 8-byte num_docs")
+    num_docs = struct.unpack_from("<Q", payload, 0)[0]
+    if total_tokens == 0 and num_docs != 0:
+        raise ValueError(f"empty shard DOC1 must have num_docs=0, got {num_docs}")
+    if num_docs > total_tokens:
+        raise ValueError(f"DOC1 num_docs {num_docs} exceeds total_tokens {total_tokens}")
+    varint_bytes = len(payload) - 8
+    if num_docs > varint_bytes:
+        raise ValueError(
+            f"DOC1 num_docs {num_docs} exceeds available {varint_bytes} payload bytes"
+        )
+    doc_lengths: list[int] = []
+    pos = 8
+    running = 0
+    for doc_idx in range(num_docs):
+        value = 0
+        shift = 0
+        while True:
+            if pos >= len(payload):
+                raise ValueError(f"DOC1 document {doc_idx} truncated ULEB128 varint")
+            byte = payload[pos]
+            pos += 1
+            if shift >= 64 or (shift == 63 and (byte & 0x7E) != 0):
+                raise ValueError(f"DOC1 document {doc_idx} ULEB128 varint overflows u64")
+            value |= (byte & 0x7F) << shift
+            if (byte & 0x80) == 0:
+                break
+            shift += 7
+            if shift >= 64:
+                raise ValueError(f"DOC1 document {doc_idx} ULEB128 varint overflows u64")
+        if value == 0 or value > total_tokens:
+            raise ValueError(
+                f"DOC1 document {doc_idx} length {value} outside 1..={total_tokens}"
+            )
+        running += value
+        if running > total_tokens:
+            raise ValueError("DOC1 document length sum exceeds total_tokens")
+        doc_lengths.append(value)
+    if pos != len(payload):
+        raise ValueError(f"DOC1 has {len(payload) - pos} trailing payload bytes")
+    if running != total_tokens:
+        raise ValueError(
+            f"DOC1 document length sum {running} != total_tokens {total_tokens}"
+        )
+    return doc_lengths
+
+
+def _parse_footer_tlvs(
+    view: memoryview, ext_start: int, footer_end: int, total_tokens: int
+) -> list[int] | None:
+    pos = ext_start
+    doc_lengths: list[int] | None = None
+    while pos < footer_end:
+        remaining = footer_end - pos
+        if remaining < 12:
+            raise ValueError(
+                f"truncated TLV record header at footer byte {pos} "
+                f"({remaining} bytes remain)"
+            )
+        tag = bytes(view[pos : pos + 4])
+        payload_len = struct.unpack_from("<I", view, pos + 4)[0]
+        payload_start = pos + 8
+        payload_end = payload_start + payload_len
+        record_end = payload_end + 4
+        if record_end > footer_end:
+            raise ValueError(
+                f"truncated TLV record {tag!r}: need {record_end - ext_start} "
+                f"extension bytes, have {footer_end - ext_start}"
+            )
+        stored_crc = struct.unpack_from("<I", view, payload_end)[0]
+        actual_crc = zlib.crc32(view[pos:payload_end]) & 0xFFFFFFFF
+        if actual_crc != stored_crc:
+            raise ValueError(
+                f"TLV record {tag!r} CRC32 mismatch: expected {stored_crc:#010x}, "
+                f"got {actual_crc:#010x}"
+            )
+        if tag == b"DOC1":
+            if doc_lengths is not None:
+                raise ValueError("duplicate DOC1 TLV record")
+            doc_lengths = _parse_doc1_payload(
+                view[payload_start:payload_end], total_tokens
+            )
+        pos = record_end
+    return doc_lengths
+
+
 def decode_tpk_bytes(data: bytes | bytearray | memoryview) -> tuple[dict[str, Any], bytes]:
     """Parse, validate, decode, and SHA-256-verify an in-memory `.tpk` byte buffer."""
     view = memoryview(data)
@@ -603,6 +934,7 @@ def decode_tpk_bytes(data: bytes | bytearray | memoryview) -> tuple[dict[str, An
     pos = HEADER_SIZE
     v1_model: FreqModel | None = None
     v2_model: BigramLzModel | None = None
+    v3_model: RvqModel | None = None
 
     if codec_id == CODEC_RANS_ORDER0:
         v1_model, pos = _read_freq_model(
@@ -610,12 +942,22 @@ def decode_tpk_bytes(data: bytes | bytearray | memoryview) -> tuple[dict[str, An
         )
         if total_tokens > 0 and v1_model.is_empty:
             raise ValueError("non-empty shard cannot use empty frequency model")
-    else:
+    elif codec_id == CODEC_BIGRAM_LZ_RANS:
         v2_model, pos = _read_bigram_lz_model(
             view, pos, footer_offset, dtype_id, vocab_size
         )
         if total_tokens > 0 and v2_model.ev_model.is_empty:
             raise ValueError("non-empty shard cannot use empty event model")
+    else:
+        v3_model, pos = _read_rvq_model(
+            view,
+            pos,
+            footer_offset,
+            vocab_size,
+            prob_bits,
+            total_tokens,
+            block_tokens,
+        )
 
     payload_start = pos
     if payload_start > footer_offset:
@@ -627,6 +969,7 @@ def decode_tpk_bytes(data: bytes | bytearray | memoryview) -> tuple[dict[str, An
     expected_with_crc_bytes = expected_offset_bytes + num_blocks * 4
     expected_with_meta_crc_bytes = expected_with_crc_bytes + 4
     metadata_crc32: int | None = None
+    has_tlvs = False
     if index_len == expected_offset_bytes:
         block_crc32: tuple[int, ...] | None = None
     elif num_blocks > 0 and index_len == expected_with_crc_bytes:
@@ -644,10 +987,23 @@ def decode_tpk_bytes(data: bytes | bytearray | memoryview) -> tuple[dict[str, An
         metadata_crc32 = struct.unpack_from(
             "<I", view, footer_offset + expected_with_crc_bytes
         )[0]
+    elif index_len > expected_with_meta_crc_bytes:
+        has_tlvs = True
+        block_crc32 = (
+            struct.unpack_from(
+                f"<{num_blocks}I", view, footer_offset + expected_offset_bytes
+            )
+            if num_blocks > 0
+            else ()
+        )
+        metadata_crc32 = struct.unpack_from(
+            "<I", view, footer_offset + expected_with_crc_bytes
+        )[0]
     else:
         raise ValueError(
-            f"expected {expected_offset_bytes}, {expected_with_crc_bytes}, or "
-            f"{expected_with_meta_crc_bytes} BlockIndex bytes, got {index_len}"
+            f"expected {expected_offset_bytes}, {expected_with_crc_bytes}, "
+            f"{expected_with_meta_crc_bytes}, or {expected_with_meta_crc_bytes}+TLV "
+            f"BlockIndex bytes, got {index_len}"
         )
 
     if metadata_crc32 is not None:
@@ -655,14 +1011,27 @@ def decode_tpk_bytes(data: bytes | bytearray | memoryview) -> tuple[dict[str, An
         if actual_meta_crc != metadata_crc32:
             raise ValueError("metadata CRC32 mismatch")
 
+    doc_lengths: list[int] | None = None
+    if has_tlvs:
+        doc_lengths = _parse_footer_tlvs(
+            view,
+            footer_offset + expected_with_meta_crc_bytes,
+            footer_offset + index_len,
+            total_tokens,
+        )
+
     offsets = struct.unpack_from(f"<{num_blocks + 1}Q", view, footer_offset)
     if offsets[0] != 0 or offsets[-1] != payload_len:
         raise ValueError(
             f"BlockIndex must span 0..={payload_len}, got {offsets[0]}..={offsets[-1]}"
         )
-    min_block_bytes = (
-        MIN_V1_BLOCK_BYTES if codec_id == CODEC_RANS_ORDER0 else MIN_V2_BLOCK_BYTES
-    )
+    if codec_id == CODEC_RANS_ORDER0:
+        min_block_bytes = MIN_V1_BLOCK_BYTES
+    elif codec_id == CODEC_BIGRAM_LZ_RANS:
+        min_block_bytes = MIN_V2_BLOCK_BYTES
+    else:
+        assert v3_model is not None
+        min_block_bytes = v3_model.num_groups * MIN_V3_GROUP_BYTES
     for block_idx in range(num_blocks):
         if offsets[block_idx] > offsets[block_idx + 1]:
             raise ValueError(
@@ -695,9 +1064,12 @@ def decode_tpk_bytes(data: bytes | bytearray | memoryview) -> tuple[dict[str, An
         if codec_id == CODEC_RANS_ORDER0:
             assert v1_model is not None
             tokens = _decode_rans_block(blk_slice, count, v1_model, token_width)
-        else:
+        elif codec_id == CODEC_BIGRAM_LZ_RANS:
             assert v2_model is not None
             tokens = _decode_bigram_lz_block(blk_slice, count, v2_model)
+        else:
+            assert v3_model is not None
+            tokens = _decode_rvq_block(blk_slice, count, v3_model)
         chunks.append(struct.pack(f"<{count}{tok_char}", *tokens))
 
     raw_bytes = b"".join(chunks)
@@ -720,6 +1092,9 @@ def decode_tpk_bytes(data: bytes | bytearray | memoryview) -> tuple[dict[str, An
         "total_tokens": total_tokens,
         "num_blocks": num_blocks,
         "sha256": sha256_bytes.hex(),
+        "doc_count": None if doc_lengths is None else len(doc_lengths),
+        "doc_lengths": doc_lengths,
+        "tensor_shape": None if v3_model is None else list(v3_model.shape_dims),
     }
     return header, raw_bytes
 
@@ -757,9 +1132,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.verify_only and args.out is not None:
         args.out.write_bytes(raw_bytes)
 
+    docs_msg = (
+        f" docs={header['doc_count']}" if header["doc_count"] is not None else ""
+    )
     print(
         f"OK {args.file}: codec={header['codec']} dtype={header['dtype']} "
-        f"tokens={header['total_tokens']} blocks={header['num_blocks']} "
+        f"tokens={header['total_tokens']} blocks={header['num_blocks']}{docs_msg} "
         f"sha256={header['sha256']}"
     )
     return 0

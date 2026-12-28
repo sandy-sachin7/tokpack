@@ -35,7 +35,7 @@ MANIFEST = json.loads(MANIFEST_PATH.read_text())
 def test_vectors_directory_stays_lean() -> None:
     total_size = sum(p.stat().st_size for p in VECTORS_DIR.iterdir() if p.is_file())
     assert total_size < 150 * 1024, f"vectors dir too large: {total_size} bytes"
-    assert len(MANIFEST) == 5
+    assert len(MANIFEST) == 8
 
 
 def test_reference_decoder_uses_only_stdlib() -> None:
@@ -72,6 +72,8 @@ def test_golden_vector_matches_manifest_and_tokpack(entry: dict) -> None:
     assert header["total_tokens"] == entry["total_tokens"]
     assert header["sha256"] == entry["raw_sha256"]
     assert hashlib.sha256(ref_raw).hexdigest() == entry["raw_sha256"]
+    assert header["doc_count"] == entry.get("doc_count")
+    assert header["doc_lengths"] == entry.get("doc_lengths")
 
     shard = tokpack.TpkShard(str(tpk_path))
     assert shard.verify() is True
@@ -81,6 +83,19 @@ def test_golden_vector_matches_manifest_and_tokpack(entry: dict) -> None:
     assert shard.block_tokens == entry["block_tokens"]
     assert shard.total_tokens == entry["total_tokens"]
     assert shard.sha256 == entry["raw_sha256"]
+    assert shard.doc_count == entry.get("doc_count")
+    if entry.get("doc_lengths") is not None:
+        for doc_idx, doc_len in enumerate(entry["doc_lengths"]):
+            start, end = shard.doc_range(doc_idx)
+            assert end - start == doc_len
+            np.testing.assert_array_equal(
+                shard.read_doc(doc_idx),
+                shard.read_range(start, doc_len),
+            )
+    else:
+        assert shard.doc_count is None
+        with pytest.raises(ValueError, match="DOC1"):
+            shard.doc_range(0)
 
     le_dtype = "<u2" if entry["dtype"] == "uint16" else "<u4"
     rust_raw = np.ascontiguousarray(shard.read_all(), dtype=le_dtype).tobytes()
@@ -195,3 +210,20 @@ def test_large_bigram_table_and_rans_escape_roundtrip(tmp_path: Path) -> None:
     )
     _, esc_raw = REF_DECODE.decode_tpk_file(esc_path)
     assert esc_raw == np.ascontiguousarray(esc_arr, dtype="<u4").tobytes()
+
+
+def test_cli_reports_doc_count_for_doc1_vector() -> None:
+    if not hasattr(REF_DECODE, "decode_tpk_file"):
+        pass
+    vec = VECTORS_DIR / "v2_u32_docs.tpk"
+    proc = subprocess.run(
+        [sys.executable, "-S", str(REF_DECODER_PATH), str(vec), "--verify-only"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "docs=8" in proc.stdout
+    header, _ = REF_DECODE.decode_tpk_file(vec)
+    assert header["doc_count"] == 8
+    assert header["doc_lengths"] == [1, 300, 500, 1234, 65, 2000, 900, 1000]

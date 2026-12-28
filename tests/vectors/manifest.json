@@ -53,5 +53,58 @@
     "tpk_sha256": "eb28f591362e1618292ff4e031d353b7ad633b5c1d90a8d9192a5600fc328016",
     "raw_sha256": "53eaaa9eae69912e5cd7538659cffb98be253fada78284285f1c82c548a2d8e3",
     "tpk_bytes": 16723
+  },
+  {
+    "file": "v2_u32_docs.tpk",
+    "dtype": "uint32",
+    "codec": "bigram_lz",
+    "vocab_size": 200019,
+    "block_tokens": 1024,
+    "total_tokens": 6000,
+    "tpk_sha256": "10b29561e6ebb757c738a365d0874c138146ade4a1ec0862f760105a8acac12a",
+    "raw_sha256": "6fe95b3622647a5921094dc1285025cf5fc5576812a46d1182cdc1b940cc949a",
+    "tpk_bytes": 14823,
+    "doc_count": 8,
+    "doc_lengths": [
+      1,
+      300,
+      500,
+      1234,
+      65,
+      2000,
+      900,
+      1000
+    ]
+  },
+  {
+    "file": "v3_multimodal_rvq_u16.tpk",
+    "dtype": "uint16",
+    "codec": "multimodal_rvq",
+    "vocab_size": 2048,
+    "block_tokens": 1024,
+    "total_tokens": 4096,
+    "tensor_shape": [
+      512,
+      8
+    ],
+    "tpk_sha256": "060c5e7d1edb551160005b6216095637eb002d0a42c7a2db47f3ac123fb07bf6",
+    "raw_sha256": "8029e4ffffd5da7d5c830b18135605d2dc4e1aa5f960007f90e7cb1df43adb16",
+    "tpk_bytes": 28410
+  },
+  {
+    "file": "v3_multimodal_video_u32.tpk",
+    "dtype": "uint32",
+    "codec": "multimodal_rvq",
+    "vocab_size": 16384,
+    "block_tokens": 1024,
+    "total_tokens": 4096,
+    "tensor_shape": [
+      64,
+      8,
+      8
+    ],
+    "tpk_sha256": "a92029079827a60a76b80420bba919181a2a0cf7ae3713f0428b284dfcd3842e",
+    "raw_sha256": "83043506d50387522bbbb63e9dfda8c36ea8f83242a0260d8dd4d6638d4c6e19",
+    "tpk_bytes": 3943
   }
 ]
