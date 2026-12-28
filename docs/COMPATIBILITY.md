@@ -18,7 +18,7 @@ The 1-byte `codec` field in the `TPK1` header identifies the block and model enc
 | ---: | --- | --- | --- |
 | `1` | `RansOrder0` | `rans_order0` | Stable (v1) |
 | `2` | `BigramLzRans` | `bigram_lz` | Stable (v1) |
-| `0`, `3..=255` | Reserved | — | Unassigned (must reject) |
+| `0`, `3..=255` | Reserved | - | Unassigned (must reject) |
 
 Readers must fail closed with an explicit error on any unrecognized or malformed input. Silent fallback, truncation recovery, and ignoring unknown fields are prohibited:
 
@@ -43,5 +43,5 @@ Changes to the wire format or readers must keep all three artifacts in sync and 
 `.tpk` containers are treated as untrusted inputs:
 
 - **Fallible allocations and upfront bounds**: Header fields (`MAX_VOCAB_SIZE = 16_777_216`, `MAX_BLOCK_TOKENS = 16_777_216`), bigram limits (`MAX_BIGRAM_ENTRIES = 1_048_576`, `MAX_BIGRAM_K = 64`), and bounded reads prevent untrusted metadata from triggering unbounded memory allocations or panics.
-- **Full-stream SHA-256 integrity**: The header stores the SHA-256 digest of the uncompressed little-endian token stream. Random-access block reads validate structural framing and rANS end-state invariants per block, while `TpkReader::verify_sha256()`, `TpkShard.verify()`, `tokpack decode`, and `decode_tpk_file()` verify the full decoded byte stream against `header.sha256`.
+- **Full-stream SHA-256 and footer CRC-32 integrity**: The header stores the SHA-256 digest of the uncompressed little-endian token stream. `v1.0.0` footers append per-block IEEE CRC-32 checksums and a `metadata_crc32` over `header[0..65] || model_bytes`, verified on every local and remote partial read (legacy `TPK1` footers without CRCs remain readable). `TpkReader::verify_sha256()`, `TpkShard.verify()`, `tokpack decode`, and `decode_tpk_file()` verify the full decoded byte stream against `header.sha256`.
 - **Continuous fuzzing**: The parser and decoder surface is exercised under `cargo-fuzz` (`fuzz/fuzz_targets/fuzz_tpk_reader.rs`) to enforce panic-free, OOM-safe, fail-closed handling on arbitrary byte mutations.
