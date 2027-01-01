@@ -462,3 +462,180 @@ def test_remote_http_matches_local_and_prefetches(
         assert server.status_206_count > 0
     finally:
         server.close()
+
+
+def test_packed_prefetch_ahead_short_docs(tmp_path: Path) -> None:
+    shard_path = tmp_path / "short_docs.tpk"
+    # 40 short docs of length 8; with seq_len=64 and batch_size=2, each batch needs 16 docs.
+    _make_doc_shard(
+        shard_path,
+        [8] * 40,
+        block_tokens=64,
+        base_token=10,
+    )
+    server = _RangeFixtureServer({"short_docs.tpk": shard_path})
+    try:
+        src = TpkMixSource(name="short", urls=[server.url("short_docs.tpk")])
+        with DistributedTpkLoader(
+            [src],
+            seq_len=64,
+            batch_size=2,
+            seed=7,
+            mode="packed",
+            prefetch_batches=1,
+            backend="rust",
+        ) as loader:
+            remote_shard = loader._sources[0].shards[0]
+            with patch.object(
+                remote_shard, "prefetch_ranges", wraps=remote_shard.prefetch_ranges
+            ) as prefetch_spy:
+                next(loader)
+                assert prefetch_spy.call_count == 1
+                (ranges,), kwargs = prefetch_spy.call_args
+                assert kwargs.get("wait") is False
+                assert len(ranges) == 16
+                assert all(end - start == 8 for start, end in ranges)
+    finally:
+        server.close()
+
+
+def test_checkpoint_config_hash_rejects_mismatches(tmp_path: Path) -> None:
+    s1 = tmp_path / "s1.tpk"
+    s2 = tmp_path / "s2.tpk"
+    _make_doc_shard(s1, [32] * 16, block_tokens=128, base_token=10)
+    _make_doc_shard(s2, [48] * 16, block_tokens=128, base_token=10)
+
+    src1 = [TpkMixSource(name="main", urls=[str(s1)], weight=1.0)]
+    with DistributedTpkLoader(
+        src1,
+        seq_len=32,
+        batch_size=2,
+        seed=42,
+        mode="packed",
+        eos_token_id=None,
+    ) as base:
+        next(base)
+        state = base.state_dict()
+        assert isinstance(state.get("config_hash"), str)
+        assert len(state["config_hash"]) == 16
+        assert len(json.dumps(state)) < 1024
+
+    mismatches: list[tuple[str, list[TpkMixSource], dict[str, Any]]] = [
+        ("seq_len", src1, {"seq_len": 64, "batch_size": 2, "mode": "packed", "eos_token_id": None}),
+        ("batch_size", src1, {"seq_len": 32, "batch_size": 4, "mode": "packed", "eos_token_id": None}),
+        ("mode", src1, {"seq_len": 32, "batch_size": 2, "mode": "fsl", "eos_token_id": None}),
+        ("eos_token_id", src1, {"seq_len": 32, "batch_size": 2, "mode": "packed", "eos_token_id": 0}),
+        (
+            "weight",
+            [TpkMixSource(name="main", urls=[str(s1)], weight=2.0)],
+            {"seq_len": 32, "batch_size": 2, "mode": "packed", "eos_token_id": None},
+        ),
+        (
+            "shard_len",
+            [TpkMixSource(name="main", urls=[str(s2)], weight=1.0)],
+            {"seq_len": 32, "batch_size": 2, "mode": "packed", "eos_token_id": None},
+        ),
+    ]
+    for label, srcs, kwargs in mismatches:
+        with DistributedTpkLoader(srcs, seed=42, **kwargs) as other:
+            with pytest.raises(ValueError, match="config_hash"):
+                other.load_state_dict(state)
+
+
+def test_checkpoint_config_hash_rejects_same_counts_different_content_and_boundaries(
+    tmp_path: Path,
+) -> None:
+    # (a) Identical tokens (same sha256) and same (total_tokens=80, doc_count=2),
+    #     but different document boundaries: [32, 48] vs [48, 32].
+    tokens_a = np.arange(1, 81, dtype=np.uint32)
+    s_bounds_1 = tmp_path / "bounds_32_48.tpk"
+    s_bounds_2 = tmp_path / "bounds_48_32.tpk"
+    tokpack.encode_array(tokens_a, s_bounds_1, 256, doc_lengths=[32, 48])
+    tokpack.encode_array(tokens_a, s_bounds_2, 256, doc_lengths=[48, 32])
+
+    # (b) Different tokens (different sha256) with identical counts & boundaries [32, 48].
+    tokens_b = np.arange(101, 181, dtype=np.uint32)
+    s_diff_tok = tmp_path / "diff_tokens_32_48.tpk"
+    tokpack.encode_array(tokens_b, s_diff_tok, 256, doc_lengths=[32, 48])
+
+    with DistributedTpkLoader(
+        [TpkMixSource(name="main", urls=[str(s_bounds_1)])],
+        seq_len=16,
+        batch_size=2,
+        seed=7,
+        mode="packed",
+    ) as loader:
+        next(loader)
+        state = loader.state_dict()
+
+    for other_path in (s_bounds_2, s_diff_tok):
+        with DistributedTpkLoader(
+            [TpkMixSource(name="main", urls=[str(other_path)])],
+            seq_len=16,
+            batch_size=2,
+            seed=7,
+            mode="packed",
+        ) as other:
+            with pytest.raises(ValueError, match="config_hash"):
+                other.load_state_dict(state)
+
+
+def test_packed_prefetch_ahead_with_eos_and_multi_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    # 60 short docs of length 7 (none end with eos_token_id=999 -> effective length 8).
+    doc_lengths = [7] * 60
+    tokens = np.arange(1, sum(doc_lengths) + 1, dtype=np.uint32)
+    shard_path = tmp_path / "short_docs_eos.tpk"
+    tokpack.encode_array(tokens, shard_path, 1024, doc_lengths=doc_lengths)
+
+    server = _RangeFixtureServer({shard_path.name: shard_path})
+    try:
+        url = server.url(shard_path.name)
+        src = [TpkMixSource(name="docs", urls=[url])]
+        with DistributedTpkLoader(
+            src,
+            seq_len=32,
+            batch_size=2,
+            seed=11,
+            mode="packed",
+            prefetch_batches=2,
+            cache_blocks=64,
+            backend="rust",
+            eos_token_id=999,
+        ) as loader:
+            remote_shard = loader._sources[0].shards[0]
+            prefetched: list[tuple[int, int]] = []
+            orig_prefetch = remote_shard.prefetch_ranges
+
+            def spy_prefetch(ranges, *, wait: bool = True):
+                prefetched.extend(ranges)
+                return orig_prefetch(ranges, wait=wait)
+
+            remote_shard.prefetch_ranges = spy_prefetch  # type: ignore[method-assign]
+
+            # Step 0 triggers prefetch for steps 1 and 2.
+            next(loader)
+            predicted_set = set(prefetched)
+
+            # Record the exact doc ranges actually read during steps 1 and 2.
+            read_ranges: set[tuple[int, int]] = set()
+            orig_read_doc = remote_shard.read_doc
+
+            def spy_read_doc(local_doc_idx: int):
+                read_ranges.add(remote_shard.doc_range(local_doc_idx))
+                return orig_read_doc(local_doc_idx)
+
+            remote_shard.read_doc = spy_read_doc  # type: ignore[method-assign]
+            next(loader)
+            next(loader)
+
+            # Every doc read across steps 1 and 2 must have been prefetched at step 0.
+            assert read_ranges.issubset(predicted_set), (
+                f"missed {len(read_ranges - predicted_set)} docs across 2 prefetched steps"
+            )
+            # With eff_len=8, 2 steps * 2 * 32 = 128 tokens = 16 unique docs.
+            assert len(read_ranges) >= 16
+    finally:
+        server.close()

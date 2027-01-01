@@ -5,6 +5,8 @@ from __future__ import annotations
 import bisect
 from collections.abc import Sequence
 from dataclasses import dataclass
+import hashlib
+import json
 import math
 import os
 from typing import Any, Literal
@@ -371,6 +373,33 @@ class DistributedTpkLoader:
         self._fsl_cursors: list[int] = [0] * len(self._sources)
         self._packed_cursors: list[tuple[int, int]] = [(0, 0)] * len(self._sources)
         self._closed = False
+        shard_manifests = []
+        for src in self._sources:
+            src_entries = []
+            for sh in src.shards:
+                doc_bounds_hash: str | None = None
+                if sh.doc_count is not None:
+                    h_docs = hashlib.sha256()
+                    for d_i in range(sh.doc_count):
+                        ds, de = sh.doc_range(d_i)
+                        h_docs.update(f"{ds}:{de},".encode("ascii"))
+                    doc_bounds_hash = h_docs.hexdigest()[:16]
+                src_entries.append(
+                    [sh.sha256, sh.total_tokens, sh.doc_count, doc_bounds_hash]
+                )
+            shard_manifests.append([src.name, src.weight, src_entries])
+
+        fp_payload = json.dumps(
+            [
+                self._mode,
+                self._seq_len,
+                self._batch_size,
+                self._eos_token_id,
+                shard_manifests,
+            ],
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self._config_hash = hashlib.sha256(fp_payload).hexdigest()[:16]
 
     @property
     def seq_len(self) -> int:
@@ -467,19 +496,39 @@ class DistributedTpkLoader:
                             )
                 sim_cursors[src_idx] = base + self._world_size * self._batch_size
         else:
-            sim_doc_cursors = [dc for dc, _ in self._packed_cursors]
+            sim_cursors = list(self._packed_cursors)
             for s in range(1, self._prefetch_batches + 1):
                 src_idx = self.source_for_step(current_step + s)
                 src_state = self._sources[src_idx]
-                if any(src_state.is_remote):
-                    base_dc = sim_doc_cursors[src_idx]
-                    for b in range(self._batch_size):
-                        d_idx = self._packed_perm_doc(src_idx, base_dc + b)
-                        shard_idx, local_doc_idx = src_state.doc_location(d_idx)
-                        if src_state.is_remote[shard_idx]:
-                            rng = src_state.shards[shard_idx].doc_range(local_doc_idx)
-                            pending.setdefault((src_idx, shard_idx), []).append(rng)
-                sim_doc_cursors[src_idx] += self._batch_size
+                if not any(src_state.is_remote):
+                    continue
+                doc_cursor, doc_offset = sim_cursors[src_idx]
+                tokens_needed = self._batch_size * self._seq_len
+                while tokens_needed > 0:
+                    d_idx = self._packed_perm_doc(src_idx, doc_cursor)
+                    shard_idx, local_doc_idx = src_state.doc_location(d_idx)
+                    start_tok, end_tok = src_state.shards[shard_idx].doc_range(
+                        local_doc_idx
+                    )
+                    if src_state.is_remote[shard_idx]:
+                        pending.setdefault((src_idx, shard_idx), []).append(
+                            (start_tok, end_tok)
+                        )
+                    # Raw doc length is a strict lower bound on effective length (with or
+                    # without appended EOS), so advancing by raw_len guarantees 0 missed docs.
+                    doc_len = end_tok - start_tok
+                    remaining_doc = doc_len - doc_offset
+                    if remaining_doc <= 0:
+                        doc_cursor += 1
+                        doc_offset = 0
+                        continue
+                    take = min(tokens_needed, remaining_doc)
+                    tokens_needed -= take
+                    doc_offset += take
+                    if doc_offset >= doc_len:
+                        doc_cursor += 1
+                        doc_offset = 0
+                sim_cursors[src_idx] = (doc_cursor, doc_offset)
 
         for (src_idx, shard_idx), ranges in pending.items():
             shard = self._sources[src_idx].shards[shard_idx]
@@ -568,6 +617,7 @@ class DistributedTpkLoader:
             }
         return {
             "version": _STATE_VERSION,
+            "config_hash": self._config_hash,
             "seed": self._seed,
             "epoch": self._current_epoch(),
             "global_step": self._global_step,
@@ -584,6 +634,11 @@ class DistributedTpkLoader:
             raise ValueError(
                 f"unsupported state version: {state.get('version')!r} "
                 f"(expected {_STATE_VERSION})"
+            )
+        if state.get("config_hash") != self._config_hash:
+            raise ValueError(
+                f"state config_hash {state.get('config_hash')!r} does not match "
+                f"loader config_hash {self._config_hash!r}"
             )
         if state.get("seed") != self._seed:
             raise ValueError(

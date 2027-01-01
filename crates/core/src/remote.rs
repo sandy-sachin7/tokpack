@@ -175,9 +175,25 @@ impl LruBlockCache {
 
 struct ForkSafeRuntime {
     pid: u32,
-    runtime: Arc<Runtime>,
-    store: Arc<dyn ObjectStore>,
+    runtime: Option<Arc<Runtime>>,
+    store: Option<Arc<dyn ObjectStore>>,
+    semaphore: Arc<Semaphore>,
     path: ObjectPath,
+}
+
+impl Drop for ForkSafeRuntime {
+    fn drop(&mut self) {
+        if self.pid != std::process::id() {
+            // Never drop a parent-owned Tokio runtime or HTTP client pool in a
+            // forked child: Tokio's Drop joins worker threads that no longer exist.
+            if let Some(rt) = self.runtime.take() {
+                std::mem::forget(rt);
+            }
+            if let Some(st) = self.store.take() {
+                std::mem::forget(st);
+            }
+        }
+    }
 }
 
 type InFlightResult = Result<Arc<DecodedBlock>, String>;
@@ -503,40 +519,31 @@ fn infer_payload_start_from_footer(footer_index_bytes: &[u8], footer_offset: u64
     let max_payload_len = footer_offset.checked_sub(HEADER_SIZE as u64)?;
     let max_blocks = (footer_index_bytes.len() - MIN_BASE_FOOTER_BYTES) / 12;
 
-    for num_blocks in (0..=max_blocks).rev() {
+    let first = u64::from_le_bytes(footer_index_bytes[0..8].try_into().ok()?);
+    if first != 0 {
+        return None;
+    }
+
+    // Precompute the longest strictly-increasing offset prefix once in O(n).
+    let mut prev = 0u64;
+    let mut max_valid_blocks = 0usize;
+    for i in 1..=max_blocks {
+        let cur = u64::from_le_bytes(footer_index_bytes[i * 8..(i + 1) * 8].try_into().ok()?);
+        if cur <= prev || cur > max_payload_len {
+            break;
+        }
+        prev = cur;
+        max_valid_blocks = i;
+    }
+
+    for num_blocks in (0..=max_valid_blocks).rev() {
         let base_len = MIN_BASE_FOOTER_BYTES + num_blocks * 12;
-        if base_len > footer_index_bytes.len() {
-            continue;
-        }
-        let first = u64::from_le_bytes(footer_index_bytes[0..8].try_into().ok()?);
-        if first != 0 {
-            continue;
-        }
         let offsets_end = (num_blocks + 1) * 8;
         let last = u64::from_le_bytes(
             footer_index_bytes[offsets_end - 8..offsets_end]
                 .try_into()
                 .ok()?,
         );
-        if last > max_payload_len {
-            continue;
-        }
-        let mut strictly_increasing = true;
-        if num_blocks > 0 {
-            let mut prev = 0u64;
-            for i in 1..=num_blocks {
-                let cur =
-                    u64::from_le_bytes(footer_index_bytes[i * 8..(i + 1) * 8].try_into().ok()?);
-                if cur <= prev {
-                    strictly_increasing = false;
-                    break;
-                }
-                prev = cur;
-            }
-        }
-        if !strictly_increasing {
-            continue;
-        }
         let tlvs = &footer_index_bytes[base_len..];
         if tlvs.is_empty() || has_valid_tlv_chain(tlvs) {
             return footer_offset.checked_sub(last);
@@ -584,7 +591,12 @@ fn decode_block_to_arc(
     }
 }
 
-type RuntimeAndStore = (Arc<Runtime>, Arc<dyn ObjectStore>, ObjectPath);
+type RuntimeAndStore = (
+    Arc<Runtime>,
+    Arc<dyn ObjectStore>,
+    Arc<Semaphore>,
+    ObjectPath,
+);
 
 fn io_other(msg: impl Into<String>) -> TokpackError {
     TokpackError::Io(std::io::Error::other(msg.into()))
@@ -736,6 +748,7 @@ impl RemoteTpkShard {
         })?;
 
         let pid = std::process::id();
+        let semaphore = Arc::new(Semaphore::new(config.max_concurrency.max(1)));
         Ok(Self {
             url: url.to_string(),
             config: config.clone(),
@@ -748,8 +761,9 @@ impl RemoteTpkShard {
             stats,
             state: Mutex::new(ForkSafeRuntime {
                 pid,
-                runtime,
-                store,
+                runtime: Some(runtime),
+                store: Some(store),
+                semaphore,
                 path,
             }),
         })
@@ -787,19 +801,31 @@ impl RemoteTpkShard {
             let mut in_flight = self.lock_or_try_after_fork(&self.in_flight, "in_flight")?;
             let runtime = build_runtime()?;
             let (store, path) = build_store(&self.url, &self.config)?;
+            let semaphore = Arc::new(Semaphore::new(self.config.max_concurrency.max(1)));
             cache.clear();
             in_flight.clear();
             guard.pid = now;
-            guard.runtime = runtime;
-            guard.store = store;
+            if let Some(old_rt) = guard.runtime.replace(runtime) {
+                std::mem::forget(old_rt);
+            }
+            if let Some(old_st) = guard.store.replace(store) {
+                std::mem::forget(old_st);
+            }
+            guard.semaphore = semaphore;
             guard.path = path;
             self.owner_pid.store(now, Ordering::Release);
         }
-        Ok((
-            guard.runtime.clone(),
-            guard.store.clone(),
-            guard.path.clone(),
-        ))
+        let runtime = guard
+            .runtime
+            .as_ref()
+            .ok_or_else(|| io_other("remote shard runtime missing"))?
+            .clone();
+        let store = guard
+            .store
+            .as_ref()
+            .ok_or_else(|| io_other("remote shard store missing"))?
+            .clone();
+        Ok((runtime, store, guard.semaphore.clone(), guard.path.clone()))
     }
 
     pub fn url(&self) -> &str {
@@ -844,18 +870,49 @@ impl RemoteTpkShard {
         &self,
         runtime: &Arc<Runtime>,
         store: &Arc<dyn ObjectStore>,
+        semaphore: &Arc<Semaphore>,
         path: &ObjectPath,
         new_blocks: Vec<u64>,
         senders: HashMap<u64, InFlightSender>,
     ) -> Vec<PrefetchHandle> {
+        struct InFlightGuard {
+            in_flight: Arc<Mutex<HashMap<u64, InFlightReceiver>>>,
+            senders: Arc<Mutex<HashMap<u64, InFlightSender>>>,
+            run_start: u64,
+            run_end: u64,
+            active: bool,
+        }
+
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                if let Ok(mut inf) = self.in_flight.lock() {
+                    for b in self.run_start..=self.run_end {
+                        inf.remove(&b);
+                    }
+                }
+                let mut block_senders = Vec::new();
+                if let Ok(mut map) = self.senders.lock() {
+                    for b in self.run_start..=self.run_end {
+                        if let Some(tx) = map.remove(&b) {
+                            block_senders.push(tx);
+                        }
+                    }
+                }
+                for tx in block_senders {
+                    let _ = tx.send(Some(Err("prefetch task aborted".to_string())));
+                }
+            }
+        }
+
         let runs = contiguous_runs(&new_blocks);
-        let concurrency = self.config.max_concurrency.max(1);
-        let sem = Arc::new(Semaphore::new(concurrency));
         let senders = Arc::new(Mutex::new(senders));
         let mut handles = Vec::with_capacity(runs.len());
 
         for (run_start, run_end) in runs {
-            let sem = sem.clone();
+            let sem = semaphore.clone();
             let store = store.clone();
             let path = path.clone();
             let decoder = self.decoder.clone();
@@ -867,6 +924,13 @@ impl RemoteTpkShard {
             let senders = senders.clone();
 
             let handle = runtime.spawn(async move {
+                let mut guard = InFlightGuard {
+                    in_flight: in_flight.clone(),
+                    senders: senders.clone(),
+                    run_start,
+                    run_end,
+                    active: true,
+                };
                 let run_result: Result<Vec<(u64, Arc<DecodedBlock>)>, TokpackError> = async {
                     let _permit = sem
                         .acquire_owned()
@@ -933,6 +997,7 @@ impl RemoteTpkShard {
                                 }
                             }
                         }
+                        guard.active = false;
                         for (tx, blk) in block_senders {
                             let _ = tx.send(Some(Ok(blk)));
                         }
@@ -955,6 +1020,7 @@ impl RemoteTpkShard {
                                 }
                             }
                         }
+                        guard.active = false;
                         for tx in block_senders {
                             let _ = tx.send(Some(Err(err_msg.clone())));
                         }
@@ -973,7 +1039,7 @@ impl RemoteTpkShard {
         b0: u64,
         b1: u64,
     ) -> Result<HashMap<u64, Arc<DecodedBlock>>, TokpackError> {
-        let (runtime, store, path) = self.runtime_and_store()?;
+        let (runtime, store, semaphore, path) = self.runtime_and_store()?;
         let mut blocks = HashMap::new();
         let mut waiters: Vec<(u64, InFlightReceiver)> = Vec::new();
         let mut new_blocks = Vec::new();
@@ -1006,7 +1072,8 @@ impl RemoteTpkShard {
         }
 
         if !new_blocks.is_empty() {
-            let _handles = self.spawn_missing_blocks(&runtime, &store, &path, new_blocks, senders);
+            let _handles =
+                self.spawn_missing_blocks(&runtime, &store, &semaphore, &path, new_blocks, senders);
         }
 
         if !waiters.is_empty() {
@@ -1056,7 +1123,7 @@ impl RemoteTpkShard {
         &self,
         ranges: &[(u64, u64)],
     ) -> Result<(Arc<Runtime>, Vec<PrefetchHandle>), TokpackError> {
-        let (runtime, store, path) = self.runtime_and_store()?;
+        let (runtime, store, semaphore, path) = self.runtime_and_store()?;
         if self.config.cache_blocks == 0 || ranges.is_empty() {
             return Ok((runtime, Vec::new()));
         }
@@ -1105,7 +1172,8 @@ impl RemoteTpkShard {
         if new_blocks.is_empty() {
             return Ok((runtime, Vec::new()));
         }
-        let handles = self.spawn_missing_blocks(&runtime, &store, &path, new_blocks, senders);
+        let handles =
+            self.spawn_missing_blocks(&runtime, &store, &semaphore, &path, new_blocks, senders);
         Ok((runtime, handles))
     }
 
@@ -1306,7 +1374,7 @@ mod tests {
     use crate::CodecId;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::thread;
 
     type RequestLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
@@ -1316,6 +1384,7 @@ mod tests {
         requests: RequestLog,
         etag: Arc<Mutex<Option<String>>>,
         get_delay: Arc<Mutex<Duration>>,
+        max_active_gets: Arc<AtomicUsize>,
         shutdown: Arc<AtomicBool>,
         handle: Option<thread::JoinHandle<()>>,
     }
@@ -1338,11 +1407,15 @@ mod tests {
             let requests = Arc::new(Mutex::new(Vec::new()));
             let etag = Arc::new(Mutex::new(initial_etag));
             let get_delay = Arc::new(Mutex::new(delay));
+            let active_gets = Arc::new(AtomicUsize::new(0));
+            let max_active_gets = Arc::new(AtomicUsize::new(0));
             let shutdown = Arc::new(AtomicBool::new(false));
 
             let req_clone = requests.clone();
             let etag_clone = etag.clone();
             let delay_clone = get_delay.clone();
+            let active_clone = active_gets.clone();
+            let max_active_clone = max_active_gets.clone();
             let shut_clone = shutdown.clone();
 
             let handle = thread::spawn(move || {
@@ -1354,6 +1427,8 @@ mod tests {
                             let req_c = req_clone.clone();
                             let etag_c = etag_clone.clone();
                             let delay_c = delay_clone.clone();
+                            let active_c = active_clone.clone();
+                            let max_active_c = max_active_clone.clone();
                             let data_c = data.clone();
                             thread::spawn(move || {
                                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -1420,40 +1495,41 @@ mod tests {
                                         continue;
                                     }
 
+                                    let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                                    max_active_c.fetch_max(cur, Ordering::SeqCst);
                                     let delay = *delay_c.lock().unwrap();
                                     if !delay.is_zero() {
                                         thread::sleep(delay);
                                     }
+                                    active_c.fetch_sub(1, Ordering::SeqCst);
 
-                                    if let Some(rh) = range_hdr {
-                                        if let Some(spec) = rh.strip_prefix("bytes=") {
-                                            let (s, e) = spec.split_once('-').unwrap();
-                                            let start: usize = s.parse().unwrap();
-                                            let end_incl: usize = if e.is_empty() {
-                                                total - 1
-                                            } else {
-                                                e.parse::<usize>().unwrap().min(total - 1)
-                                            };
-                                            let slice = &payload[start..=end_incl];
-                                            let hdr = format!(
-                                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end_incl}/{total}\r\nContent-Length: {}\r\n{etag_line}Accept-Ranges: bytes\r\n\r\n",
-                                                slice.len()
-                                            );
-                                            if stream.write_all(hdr.as_bytes()).is_err()
-                                                || stream.write_all(slice).is_err()
-                                            {
-                                                break;
+                                    let res = (|| -> bool {
+                                        if let Some(rh) = range_hdr {
+                                            if let Some(spec) = rh.strip_prefix("bytes=") {
+                                                let (s, e) = spec.split_once('-').unwrap();
+                                                let start: usize = s.parse().unwrap();
+                                                let end_incl: usize = if e.is_empty() {
+                                                    total - 1
+                                                } else {
+                                                    e.parse::<usize>().unwrap().min(total - 1)
+                                                };
+                                                let slice = &payload[start..=end_incl];
+                                                let hdr = format!(
+                                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end_incl}/{total}\r\nContent-Length: {}\r\n{etag_line}Accept-Ranges: bytes\r\n\r\n",
+                                                    slice.len()
+                                                );
+                                                return stream.write_all(hdr.as_bytes()).is_ok()
+                                                    && stream.write_all(slice).is_ok();
                                             }
-                                            continue;
                                         }
-                                    }
 
-                                    let hdr = format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n{etag_line}\r\n"
-                                    );
-                                    if stream.write_all(hdr.as_bytes()).is_err()
-                                        || stream.write_all(&payload).is_err()
-                                    {
+                                        let hdr = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n{etag_line}\r\n"
+                                        );
+                                        stream.write_all(hdr.as_bytes()).is_ok()
+                                            && stream.write_all(&payload).is_ok()
+                                    })();
+                                    if !res {
                                         break;
                                     }
                                 }
@@ -1472,9 +1548,18 @@ mod tests {
                 requests,
                 etag,
                 get_delay,
+                max_active_gets,
                 shutdown,
                 handle: Some(handle),
             }
+        }
+
+        fn max_active_gets(&self) -> usize {
+            self.max_active_gets.load(Ordering::SeqCst)
+        }
+
+        fn reset_max_active_gets(&self) {
+            self.max_active_gets.store(0, Ordering::SeqCst);
         }
 
         fn request_count(&self) -> usize {
@@ -1850,6 +1935,51 @@ mod tests {
             cache_len <= cache_cap,
             "expected cache len <= {cache_cap}, got {cache_len}"
         );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_remote_shard_wide_max_concurrency() {
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let tokens = make_u32_tokens(40_000);
+        let (path, bytes) = write_temp_tpk(&tokens, 1024, None);
+
+        let srv = TestHttpServer::start(Arc::new(Mutex::new(bytes)), "\"conc-v1\"");
+        let url = format!("{}/conc.tpk", srv.addr);
+        let shard = RemoteTpkShard::open(
+            &url,
+            RemoteConfig {
+                cache_blocks: 32,
+                max_concurrency: 2,
+                max_retries: 0,
+                ..Default::default()
+            },
+        )
+        .expect("open");
+
+        srv.reset_max_active_gets();
+        srv.set_get_delay(Duration::from_millis(60));
+        // Two overlapping prefetch_ranges_async calls with 4 non-contiguous blocks each.
+        // Without a shard-wide semaphore, up to 8 requests could run concurrently.
+        let r1 = [(0, 1024), (2048, 3072), (4096, 5120), (6144, 7168)];
+        let r2 = [(8192, 9216), (10240, 11264), (12288, 13312), (14336, 15360)];
+        shard.prefetch_ranges_async(&r1).expect("prefetch r1");
+        shard.prefetch_ranges_async(&r2).expect("prefetch r2");
+
+        // Wait for all 8 blocks to finish by reading them.
+        let mut out = Vec::new();
+        for &(s, e) in r1.iter().chain(r2.iter()) {
+            shard.read_range_u32(s, (e - s) as usize, &mut out).unwrap();
+            assert_eq!(out, tokens[s as usize..e as usize]);
+        }
+
+        let max_seen = srv.max_active_gets();
+        assert!(
+            max_seen <= 2,
+            "expected at most 2 concurrent HTTP requests across overlapping prefetches, saw {max_seen}"
+        );
+        assert!(max_seen >= 1);
 
         let _ = std::fs::remove_file(path);
     }
