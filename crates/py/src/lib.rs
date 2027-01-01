@@ -383,7 +383,7 @@ fn encode_bin(
     let parsed_dtype = parse_dtype(dtype)?;
     let parsed_codec = parse_codec(codec)?;
     let parsed_docs = parse_doc_lengths(doc_lengths)?;
-    let (header, compressed_bytes) = py.allow_threads(|| {
+    let (header, compressed_bytes) = py.detach(|| {
         let src = Path::new(src_bin);
         let dst = Path::new(dst_tpk);
         match parsed_dtype {
@@ -433,7 +433,7 @@ fn encode_bytes(
         Dtype::U16 => {
             let tokens = read_buffer_tokens::<u16>(py, &buf)?;
             drop(buf);
-            py.allow_threads(|| {
+            py.detach(|| {
                 let dst = Path::new(dst_tpk);
                 let header = u16::write_file(
                     dst,
@@ -451,7 +451,7 @@ fn encode_bytes(
         Dtype::U32 => {
             let tokens = read_buffer_tokens::<u32>(py, &buf)?;
             drop(buf);
-            py.allow_threads(|| {
+            py.detach(|| {
                 let dst = Path::new(dst_tpk);
                 let header = u32::write_file(
                     dst,
@@ -495,7 +495,7 @@ fn encode_multimodal_bytes(
         Dtype::U16 => {
             let tokens = read_buffer_tokens::<u16>(py, &buf)?;
             drop(buf);
-            py.allow_threads(|| {
+            py.detach(|| {
                 let dst = Path::new(dst_tpk);
                 let header = match parsed_docs.as_deref() {
                     Some(docs) => write_multimodal_u16_file_with_docs(
@@ -518,7 +518,7 @@ fn encode_multimodal_bytes(
         Dtype::U32 => {
             let tokens = read_buffer_tokens::<u32>(py, &buf)?;
             drop(buf);
-            py.allow_threads(|| {
+            py.detach(|| {
                 let dst = Path::new(dst_tpk);
                 let header = match parsed_docs.as_deref() {
                     Some(docs) => write_multimodal_u32_file_with_docs(
@@ -607,7 +607,7 @@ impl PyTpkReader {
     #[new]
     fn open(py: Python<'_>, path: &str) -> PyResult<Self> {
         let reader = py
-            .allow_threads(|| TpkReader::open(Path::new(path)))
+            .detach(|| TpkReader::open(Path::new(path)))
             .map_err(map_tokpack_err)?;
         Ok(Self { inner: reader })
     }
@@ -664,7 +664,7 @@ impl PyTpkReader {
         num_frames: usize,
     ) -> PyResult<Bound<'py, PyByteArray>> {
         let decoded = py
-            .allow_threads(|| match self.inner.header().dtype {
+            .detach(|| match self.inner.header().dtype {
                 Dtype::U16 => {
                     let mut out = Vec::new();
                     self.inner
@@ -702,7 +702,7 @@ impl PyTpkReader {
         doc_idx: usize,
     ) -> PyResult<Bound<'py, PyByteArray>> {
         let decoded = py
-            .allow_threads(|| self.decode_doc(doc_idx))
+            .detach(|| self.decode_doc(doc_idx))
             .map_err(map_tokpack_err)?;
         decoded.into_py_bytearray(py)
     }
@@ -713,7 +713,7 @@ impl PyTpkReader {
         idx: u64,
     ) -> PyResult<Bound<'py, PyByteArray>> {
         let decoded = py
-            .allow_threads(|| self.decode_block(idx))
+            .detach(|| self.decode_block(idx))
             .map_err(map_tokpack_err)?;
         decoded.into_py_bytearray(py)
     }
@@ -725,20 +725,18 @@ impl PyTpkReader {
         length: usize,
     ) -> PyResult<Bound<'py, PyByteArray>> {
         let decoded = py
-            .allow_threads(|| self.decode_range(start, length))
+            .detach(|| self.decode_range(start, length))
             .map_err(map_tokpack_err)?;
         decoded.into_py_bytearray(py)
     }
 
     fn read_all_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyByteArray>> {
-        let decoded = py
-            .allow_threads(|| self.decode_all())
-            .map_err(map_tokpack_err)?;
+        let decoded = py.detach(|| self.decode_all()).map_err(map_tokpack_err)?;
         decoded.into_py_bytearray(py)
     }
 
     fn verify(&self, py: Python<'_>) -> PyResult<bool> {
-        let res = py.allow_threads(|| self.inner.verify_sha256());
+        let res = py.detach(|| self.inner.verify_sha256());
         match res {
             Ok(()) => Ok(true),
             Err(TokpackError::ChecksumMismatch | TokpackError::CorruptBlock(_)) => Ok(false),
@@ -748,7 +746,7 @@ impl PyTpkReader {
 }
 
 fn extract_buffer_bytes(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
-    if let Ok(b) = obj.downcast::<PyBytes>() {
+    if let Ok(b) = obj.cast::<PyBytes>() {
         return Ok(b.as_bytes().to_vec());
     }
     let buf = PyBuffer::<u8>::get(obj)?;
@@ -760,7 +758,7 @@ fn with_buffer_slice<R>(
     obj: &Bound<'_, PyAny>,
     f: impl FnOnce(&[u8]) -> PyResult<R>,
 ) -> PyResult<R> {
-    if let Ok(b) = obj.downcast::<PyBytes>() {
+    if let Ok(b) = obj.cast::<PyBytes>() {
         return f(b.as_bytes());
     }
     let bytes = extract_buffer_bytes(py, obj)?;
@@ -903,7 +901,7 @@ impl PyTpkBlockDecoder {
     ) -> PyResult<Bound<'py, PyByteArray>> {
         let payload_vec = extract_buffer_bytes(py, payload)?;
         let decoded = py
-            .allow_threads(|| self.decode_block(idx, &payload_vec))
+            .detach(|| self.decode_block(idx, &payload_vec))
             .map_err(map_tokpack_err)?;
         decoded.into_py_bytearray(py)
     }
@@ -979,7 +977,7 @@ impl PyRustRemoteShard {
         };
         let url_owned = url.to_string();
         let inner = py
-            .allow_threads(|| RemoteTpkShard::open(&url_owned, config))
+            .detach(|| RemoteTpkShard::open(&url_owned, config))
             .map_err(map_tokpack_err)?;
         Ok(Self { inner })
     }
@@ -1071,7 +1069,7 @@ impl PyRustRemoteShard {
         length: usize,
     ) -> PyResult<Bound<'py, PyByteArray>> {
         let bytes = py
-            .allow_threads(|| self.inner.read_range_bytes(start, length))
+            .detach(|| self.inner.read_range_bytes(start, length))
             .map_err(map_tokpack_err)?;
         Ok(PyByteArray::new(py, &bytes))
     }
@@ -1082,7 +1080,7 @@ impl PyRustRemoteShard {
         doc_idx: usize,
     ) -> PyResult<Bound<'py, PyByteArray>> {
         let bytes = py
-            .allow_threads(|| self.inner.read_doc_bytes(doc_idx))
+            .detach(|| self.inner.read_doc_bytes(doc_idx))
             .map_err(map_tokpack_err)?;
         Ok(PyByteArray::new(py, &bytes))
     }
@@ -1103,7 +1101,7 @@ impl PyRustRemoteShard {
         let start = idx * bt;
         let len = (header.total_tokens - start).min(bt) as usize;
         let bytes = py
-            .allow_threads(|| self.inner.read_range_bytes(start, len))
+            .detach(|| self.inner.read_range_bytes(start, len))
             .map_err(map_tokpack_err)?;
         Ok(PyByteArray::new(py, &bytes))
     }
@@ -1111,10 +1109,10 @@ impl PyRustRemoteShard {
     #[pyo3(signature = (ranges, wait=true))]
     fn prefetch_ranges(&self, py: Python<'_>, ranges: Vec<(u64, u64)>, wait: bool) -> PyResult<()> {
         if wait {
-            py.allow_threads(|| self.inner.prefetch_ranges(&ranges))
+            py.detach(|| self.inner.prefetch_ranges(&ranges))
                 .map_err(map_tokpack_err)
         } else {
-            py.allow_threads(|| self.inner.prefetch_ranges_async(&ranges))
+            py.detach(|| self.inner.prefetch_ranges_async(&ranges))
                 .map_err(map_tokpack_err)
         }
     }

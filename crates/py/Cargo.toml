@@ -3,7 +3,7 @@ name = "tokpack-py"
 description = "PyO3 Python bindings for tokpack-core"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.83"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -19,5 +19,5 @@ abi3 = ["extension-module", "pyo3/abi3-py311"]
 remote = ["tokpack-core/remote"]
 
 [dependencies]
-pyo3 = "0.24"
+pyo3 = "0.29"
 tokpack-core = { path = "../core" }

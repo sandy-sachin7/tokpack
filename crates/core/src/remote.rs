@@ -9,7 +9,7 @@ use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::http::HttpBuilder;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjectPath;
-use object_store::{ClientOptions, GetOptions, GetRange, ObjectStore, RetryConfig};
+use object_store::{ClientOptions, GetOptions, GetRange, ObjectStore, ObjectStoreExt, RetryConfig};
 use tokio::runtime::Runtime;
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
@@ -452,7 +452,7 @@ async fn fetch_range_checked(
     let expected_len = end_usize.saturating_sub(start_usize);
 
     let mut opts = GetOptions {
-        range: Some(GetRange::Bounded(start_usize..end_usize)),
+        range: Some(GetRange::Bounded(start..end_excl)),
         ..Default::default()
     };
     if verify_etag {
@@ -618,7 +618,7 @@ impl RemoteTpkShard {
             // Request 1: HEAD
             stats.requests.fetch_add(1, Ordering::Relaxed);
             let meta = store.head(&path).await.map_err(map_os_err)?;
-            let file_len = meta.size as u64;
+            let file_len = meta.size;
             let etag = meta.e_tag.clone();
 
             if file_len < (HEADER_SIZE + 8) as u64 {
