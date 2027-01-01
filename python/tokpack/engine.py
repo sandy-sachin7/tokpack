@@ -255,7 +255,7 @@ class DistributedTpkLoader:
     - Background range prefetching on remote shards (``prefetch_batches``).
     - ``mode="fsl"`` yields ``{"input_ids": LongTensor(batch_size, seq_len), "source_ids": IntTensor(batch_size)}``.
     - ``mode="packed"`` packs embedded ``DOC1`` documents greedily into exact ``seq_len``
-      sequences and yields ``{"input_ids", "doc_ids", "cu_seqlens"}``.
+      sequences and yields ``{"input_ids", "doc_ids", "cu_seqlens", "source_ids"}``.
       When ``eos_token_id`` is provided, it is appended to any document whose
       final token is not already ``eos_token_id``.
     - Exact mid-epoch checkpointing via ``state_dict()`` / ``load_state_dict()``.
@@ -379,11 +379,15 @@ class DistributedTpkLoader:
             for sh in src.shards:
                 doc_bounds_hash: str | None = None
                 if sh.doc_count is not None:
-                    h_docs = hashlib.sha256()
-                    for d_i in range(sh.doc_count):
-                        ds, de = sh.doc_range(d_i)
-                        h_docs.update(f"{ds}:{de},".encode("ascii"))
-                    doc_bounds_hash = h_docs.hexdigest()[:16]
+                    rust_doc_sha = getattr(sh, "doc_index_sha256", None)
+                    if rust_doc_sha is not None:
+                        doc_bounds_hash = rust_doc_sha[:16]
+                    else:
+                        h_docs = hashlib.sha256()
+                        for d_i in range(sh.doc_count):
+                            ds, de = sh.doc_range(d_i)
+                            h_docs.update(f"{ds}:{de},".encode("ascii"))
+                        doc_bounds_hash = h_docs.hexdigest()[:16]
                 src_entries.append(
                     [sh.sha256, sh.total_tokens, sh.doc_count, doc_bounds_hash]
                 )
@@ -601,6 +605,7 @@ class DistributedTpkLoader:
             "input_ids": torch.from_numpy(input_np),
             "doc_ids": torch.from_numpy(doc_ids_np),
             "cu_seqlens": cu_seqlens,
+            "source_ids": torch.full((self._batch_size,), src_idx, dtype=torch.int32),
         }
 
     def state_dict(self) -> dict[str, Any]:

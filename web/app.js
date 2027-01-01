@@ -2,6 +2,8 @@ import init, { WasmTpkDecoder } from "./pkg/tokpack_wasm.js";
 
 const PRESET_FINEWEB_URL =
   "https://huggingface.co/datasets/SANTHOSHSACHIN/fineweb-tokpack-sample/resolve/main/fineweb_o200k_32m.tpk";
+const PRESET_DOCS_URL = new URL("./samples/v2_u32_docs.tpk", window.location.href).href;
+const PRESET_RVQ_URL = new URL("./samples/v3_multimodal_rvq_u16.tpk", window.location.href).href;
 const TAIL_PREFETCH_BYTES = 64 * 1024;
 const PREFIX_PREFETCH_BYTES = 4 * 1024 * 1024;
 
@@ -17,6 +19,8 @@ const ui = {
   urlInput: el("url-input"),
   btnOpenUrl: el("btn-open-url"),
   btnPresetFineweb: el("btn-preset-fineweb"),
+  btnPresetDocs: el("btn-preset-docs"),
+  btnPresetRvq: el("btn-preset-rvq"),
   dropzone: el("dropzone"),
   fileInput: el("file-input"),
   statusLine: el("status-line"),
@@ -487,6 +491,16 @@ ui.remoteForm.addEventListener("submit", (ev) => {
 ui.btnPresetFineweb.addEventListener("click", () => {
   ui.urlInput.value = PRESET_FINEWEB_URL;
   handleOpenUrl(PRESET_FINEWEB_URL);
+});
+
+ui.btnPresetDocs.addEventListener("click", () => {
+  ui.urlInput.value = PRESET_DOCS_URL;
+  handleOpenUrl(PRESET_DOCS_URL);
+});
+
+ui.btnPresetRvq.addEventListener("click", () => {
+  ui.urlInput.value = PRESET_RVQ_URL;
+  handleOpenUrl(PRESET_RVQ_URL);
 });
 
 ui.fileInput.addEventListener("change", () => {

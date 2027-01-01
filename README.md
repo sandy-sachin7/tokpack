@@ -9,6 +9,8 @@
 
 `tokpack` is a seekable, lossless storage and streaming engine for text BPE and multimodal discrete token shards (`.tpk`; Audio RVQ, Video VQ; unrelated to the npm package of the same name). Implemented in Rust with zero `unsafe` in codec logic, it ships with Python bindings, native async `s3://`, `gs://`, `r2://`, `http://`, `https://`, and `file://` prefetching, optional in-file `DOC1` document boundaries, and a `60 KiB` WASM browser explorer.
 
+Live browser explorer: [sandy-sachin7.github.io/tokpack](https://sandy-sachin7.github.io/tokpack/).
+
 ## Install
 
 Prebuilt `cp310` and `cp311-abi3` wheels cover Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x86_64`) on Python `3.10` to `3.14+`:

@@ -178,6 +178,7 @@ struct ForkSafeRuntime {
     runtime: Option<Arc<Runtime>>,
     store: Option<Arc<dyn ObjectStore>>,
     semaphore: Arc<Semaphore>,
+    prefetch_semaphore: Arc<Semaphore>,
     path: ObjectPath,
 }
 
@@ -595,6 +596,7 @@ type RuntimeAndStore = (
     Arc<Runtime>,
     Arc<dyn ObjectStore>,
     Arc<Semaphore>,
+    Arc<Semaphore>,
     ObjectPath,
 );
 
@@ -748,7 +750,9 @@ impl RemoteTpkShard {
         })?;
 
         let pid = std::process::id();
-        let semaphore = Arc::new(Semaphore::new(config.max_concurrency.max(1)));
+        let max_conc = config.max_concurrency.max(1);
+        let semaphore = Arc::new(Semaphore::new(max_conc));
+        let prefetch_semaphore = Arc::new(Semaphore::new(max_conc.saturating_sub(1).max(1)));
         Ok(Self {
             url: url.to_string(),
             config: config.clone(),
@@ -764,6 +768,7 @@ impl RemoteTpkShard {
                 runtime: Some(runtime),
                 store: Some(store),
                 semaphore,
+                prefetch_semaphore,
                 path,
             }),
         })
@@ -801,7 +806,9 @@ impl RemoteTpkShard {
             let mut in_flight = self.lock_or_try_after_fork(&self.in_flight, "in_flight")?;
             let runtime = build_runtime()?;
             let (store, path) = build_store(&self.url, &self.config)?;
-            let semaphore = Arc::new(Semaphore::new(self.config.max_concurrency.max(1)));
+            let max_conc = self.config.max_concurrency.max(1);
+            let semaphore = Arc::new(Semaphore::new(max_conc));
+            let prefetch_semaphore = Arc::new(Semaphore::new(max_conc.saturating_sub(1).max(1)));
             cache.clear();
             in_flight.clear();
             guard.pid = now;
@@ -812,6 +819,7 @@ impl RemoteTpkShard {
                 std::mem::forget(old_st);
             }
             guard.semaphore = semaphore;
+            guard.prefetch_semaphore = prefetch_semaphore;
             guard.path = path;
             self.owner_pid.store(now, Ordering::Release);
         }
@@ -825,7 +833,13 @@ impl RemoteTpkShard {
             .as_ref()
             .ok_or_else(|| io_other("remote shard store missing"))?
             .clone();
-        Ok((runtime, store, guard.semaphore.clone(), guard.path.clone()))
+        Ok((
+            runtime,
+            store,
+            guard.semaphore.clone(),
+            guard.prefetch_semaphore.clone(),
+            guard.path.clone(),
+        ))
     }
 
     pub fn url(&self) -> &str {
@@ -852,6 +866,10 @@ impl RemoteTpkShard {
         self.decoder.doc_count()
     }
 
+    pub fn doc_index_sha256(&self) -> Option<String> {
+        self.decoder.doc_index_sha256()
+    }
+
     pub fn doc_range(&self, doc_idx: usize) -> Result<(u64, u64), TokpackError> {
         self.decoder.doc_range(doc_idx)
     }
@@ -866,11 +884,13 @@ impl RemoteTpkShard {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_missing_blocks(
         &self,
         runtime: &Arc<Runtime>,
         store: &Arc<dyn ObjectStore>,
         semaphore: &Arc<Semaphore>,
+        prefetch_semaphore: Option<&Arc<Semaphore>>,
         path: &ObjectPath,
         new_blocks: Vec<u64>,
         senders: HashMap<u64, InFlightSender>,
@@ -913,6 +933,7 @@ impl RemoteTpkShard {
 
         for (run_start, run_end) in runs {
             let sem = semaphore.clone();
+            let prefetch_sem = prefetch_semaphore.cloned();
             let store = store.clone();
             let path = path.clone();
             let decoder = self.decoder.clone();
@@ -932,6 +953,14 @@ impl RemoteTpkShard {
                     active: true,
                 };
                 let run_result: Result<Vec<(u64, Arc<DecodedBlock>)>, TokpackError> = async {
+                    let _prefetch_permit = match prefetch_sem {
+                        Some(psem) => Some(
+                            psem.acquire_owned()
+                                .await
+                                .map_err(|e| io_other(e.to_string()))?,
+                        ),
+                        None => None,
+                    };
                     let _permit = sem
                         .acquire_owned()
                         .await
@@ -1039,7 +1068,7 @@ impl RemoteTpkShard {
         b0: u64,
         b1: u64,
     ) -> Result<HashMap<u64, Arc<DecodedBlock>>, TokpackError> {
-        let (runtime, store, semaphore, path) = self.runtime_and_store()?;
+        let (runtime, store, semaphore, _prefetch_semaphore, path) = self.runtime_and_store()?;
         let mut blocks = HashMap::new();
         let mut waiters: Vec<(u64, InFlightReceiver)> = Vec::new();
         let mut new_blocks = Vec::new();
@@ -1072,8 +1101,9 @@ impl RemoteTpkShard {
         }
 
         if !new_blocks.is_empty() {
-            let _handles =
-                self.spawn_missing_blocks(&runtime, &store, &semaphore, &path, new_blocks, senders);
+            let _handles = self.spawn_missing_blocks(
+                &runtime, &store, &semaphore, None, &path, new_blocks, senders,
+            );
         }
 
         if !waiters.is_empty() {
@@ -1122,8 +1152,9 @@ impl RemoteTpkShard {
     fn collect_prefetch_handles(
         &self,
         ranges: &[(u64, u64)],
+        reserve_demand_permit: bool,
     ) -> Result<(Arc<Runtime>, Vec<PrefetchHandle>), TokpackError> {
-        let (runtime, store, semaphore, path) = self.runtime_and_store()?;
+        let (runtime, store, semaphore, prefetch_semaphore, path) = self.runtime_and_store()?;
         if self.config.cache_blocks == 0 || ranges.is_empty() {
             return Ok((runtime, Vec::new()));
         }
@@ -1172,8 +1203,20 @@ impl RemoteTpkShard {
         if new_blocks.is_empty() {
             return Ok((runtime, Vec::new()));
         }
-        let handles =
-            self.spawn_missing_blocks(&runtime, &store, &semaphore, &path, new_blocks, senders);
+        let prefetch_sem = if reserve_demand_permit {
+            Some(&prefetch_semaphore)
+        } else {
+            None
+        };
+        let handles = self.spawn_missing_blocks(
+            &runtime,
+            &store,
+            &semaphore,
+            prefetch_sem,
+            &path,
+            new_blocks,
+            senders,
+        );
         Ok((runtime, handles))
     }
 
@@ -1182,7 +1225,7 @@ impl RemoteTpkShard {
     /// The number of newly scheduled blocks is capped to keep transient memory bounded
     /// by `cache_blocks`.
     pub fn prefetch_ranges_async(&self, ranges: &[(u64, u64)]) -> Result<(), TokpackError> {
-        let (_runtime, _handles) = self.collect_prefetch_handles(ranges)?;
+        let (_runtime, _handles) = self.collect_prefetch_handles(ranges, true)?;
         Ok(())
     }
 
@@ -1190,7 +1233,7 @@ impl RemoteTpkShard {
     /// half-open `[start_tok, end_tok)` token ranges into the bounded LRU cache,
     /// waiting for the scheduled tasks to finish.
     pub fn prefetch_ranges(&self, ranges: &[(u64, u64)]) -> Result<(), TokpackError> {
-        let (runtime, handles) = self.collect_prefetch_handles(ranges)?;
+        let (runtime, handles) = self.collect_prefetch_handles(ranges, false)?;
         if handles.is_empty() {
             return Ok(());
         }

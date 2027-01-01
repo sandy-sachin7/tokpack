@@ -744,6 +744,14 @@ class RemoteTpkShard:
         assert self._decoder is not None
         return self._decoder.doc_count
 
+    @property
+    def doc_index_sha256(self) -> str | None:
+        """SHA-256 hex digest over the ``DOC1`` ``doc_starts`` array, or ``None`` if absent."""
+        if self._rust_shard is not None:
+            return self._rust_shard.doc_index_sha256
+        assert self._decoder is not None
+        return self._decoder.doc_index_sha256
+
     def doc_range(self, doc_idx: int) -> tuple[int, int]:
         """Return the half-open ``(start_token, end_token)`` range for document ``doc_idx``."""
         self._check_open()

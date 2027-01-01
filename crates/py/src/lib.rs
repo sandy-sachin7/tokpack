@@ -687,6 +687,11 @@ impl PyTpkReader {
         self.inner.doc_count()
     }
 
+    #[getter]
+    fn doc_index_sha256(&self) -> Option<String> {
+        self.inner.doc_index_sha256()
+    }
+
     fn doc_range(&self, doc_idx: usize) -> PyResult<(u64, u64)> {
         self.inner.doc_range(doc_idx).map_err(map_tokpack_err)
     }
@@ -872,6 +877,11 @@ impl PyTpkBlockDecoder {
         self.inner.doc_count()
     }
 
+    #[getter]
+    fn doc_index_sha256(&self) -> Option<String> {
+        self.inner.doc_index_sha256()
+    }
+
     fn doc_range(&self, doc_idx: usize) -> PyResult<(u64, u64)> {
         self.inner.doc_range(doc_idx).map_err(map_tokpack_err)
     }
@@ -1032,6 +1042,11 @@ impl PyRustRemoteShard {
     #[getter]
     fn doc_count(&self) -> Option<usize> {
         self.inner.doc_count()
+    }
+
+    #[getter]
+    fn doc_index_sha256(&self) -> Option<String> {
+        self.inner.doc_index_sha256()
     }
 
     fn doc_range(&self, doc_idx: usize) -> PyResult<(u64, u64)> {

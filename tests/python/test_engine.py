@@ -307,10 +307,9 @@ def test_checkpoint_resume_bit_exact(tmp_path: Path, mode: str) -> None:
         assert torch.equal(expected["input_ids"], actual["input_ids"]), (
             f"mode={mode} step={step_idx} input_ids mismatch"
         )
-        if mode == "fsl":
-            assert torch.equal(expected["source_ids"], actual["source_ids"]), (
-                f"step={step_idx} source_ids mismatch"
-            )
+        assert torch.equal(expected["source_ids"], actual["source_ids"]), (
+            f"step={step_idx} source_ids mismatch"
+        )
         if mode == "packed":
             assert torch.equal(expected["doc_ids"], actual["doc_ids"]), (
                 f"step={step_idx} doc_ids mismatch"
@@ -385,6 +384,9 @@ def test_packed_doc_boundaries_and_long_docs(tmp_path: Path) -> None:
             assert input_ids.shape == (2, seq_len)
             assert doc_ids.shape == (2, seq_len)
             assert doc_ids.dtype == torch.int32
+            assert batch["source_ids"].shape == (2,)
+            assert batch["source_ids"].dtype == torch.int32
+            assert batch["source_ids"].tolist() == [0, 0]
             assert len(cu_seqlens) == 2
 
             for b in range(2):
@@ -451,9 +453,8 @@ def test_remote_http_matches_local_and_prefetches(
                     assert torch.equal(lb["input_ids"], rb["input_ids"]), (
                         f"mode={mode} backend={backend} step={step} mismatch"
                     )
-                    if mode == "fsl":
-                        assert torch.equal(lb["source_ids"], rb["source_ids"])
-                    else:
+                    assert torch.equal(lb["source_ids"], rb["source_ids"])
+                    if mode == "packed":
                         assert torch.equal(lb["doc_ids"], rb["doc_ids"])
                         assert len(lb["cu_seqlens"]) == len(rb["cu_seqlens"])
                         for ce, ca in zip(lb["cu_seqlens"], rb["cu_seqlens"]):

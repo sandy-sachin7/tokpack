@@ -318,6 +318,24 @@ impl DocIndex {
         Ok((self.doc_starts[doc_idx], self.doc_starts[doc_idx + 1]))
     }
 
+    /// Computes the lowercase hex SHA-256 digest over the little-endian `doc_starts` `u64` array.
+    #[cfg(feature = "native")]
+    pub fn sha256_hex(&self) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+
+        let mut hasher = Sha256::new();
+        for &offset in &self.doc_starts {
+            hasher.update(offset.to_le_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
     /// Serializes the `DOC1` payload: `num_docs: u64 LE` followed by `num_docs` ULEB128 varints.
     pub fn encode_payload(&self) -> Result<Vec<u8>, TokpackError> {
         let count = self.doc_count();

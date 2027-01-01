@@ -554,6 +554,11 @@ class TpkShard:
         """Number of embedded documents, or ``None`` when no ``DOC1`` index is present."""
         return self._reader.doc_count
 
+    @property
+    def doc_index_sha256(self) -> str | None:
+        """SHA-256 hex digest over the ``DOC1`` ``doc_starts`` array, or ``None`` if absent."""
+        return self._reader.doc_index_sha256
+
     def doc_range(self, idx: int) -> tuple[int, int]:
         """Return the ``(start, end)`` token range of document ``idx``."""
         if idx < 0 or idx >= (1 << 64):

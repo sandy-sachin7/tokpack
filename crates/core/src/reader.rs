@@ -434,6 +434,12 @@ impl TpkBlockDecoder {
         self.index.doc_index.as_ref().map(|d| d.doc_count())
     }
 
+    /// Returns the SHA-256 hex digest over the `DOC1` `doc_starts` array when present.
+    #[cfg(feature = "native")]
+    pub fn doc_index_sha256(&self) -> Option<String> {
+        self.index.doc_index.as_ref().map(|d| d.sha256_hex())
+    }
+
     /// Returns the `(start_token, end_token)` range for document `doc_idx`.
     pub fn doc_range(&self, doc_idx: usize) -> Result<(u64, u64), TokpackError> {
         match &self.index.doc_index {
@@ -735,6 +741,11 @@ impl TpkReader {
     /// Returns the embedded document count when the `DOC1` footer extension is present.
     pub fn doc_count(&self) -> Option<usize> {
         self.decoder.doc_count()
+    }
+
+    /// Returns the SHA-256 hex digest over the `DOC1` `doc_starts` array when present.
+    pub fn doc_index_sha256(&self) -> Option<String> {
+        self.decoder.doc_index_sha256()
     }
 
     /// Returns the `(start_token, end_token)` range for document `doc_idx`.

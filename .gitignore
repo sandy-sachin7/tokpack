@@ -18,6 +18,7 @@ data/
 *.bin
 *.tpk
 !tests/vectors/*.tpk
+!web/samples/*.tpk
 *.zst
 *.lz4
 *.snappy
