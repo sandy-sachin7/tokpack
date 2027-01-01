@@ -61,7 +61,7 @@ export interface InitOutput {
     readonly wasmtpkdecoder_block_tokens: (a: number) => number;
     readonly wasmtpkdecoder_codec: (a: number, b: number) => void;
     readonly wasmtpkdecoder_decode_block_u32: (a: number, b: number, c: number, d: number, e: number) => void;
-    readonly wasmtpkdecoder_doc_count: (a: number) => number;
+    readonly wasmtpkdecoder_doc_count: (a: number, b: number) => void;
     readonly wasmtpkdecoder_dtype: (a: number, b: number) => void;
     readonly wasmtpkdecoder_file_len: (a: number) => number;
     readonly wasmtpkdecoder_format_version: (a: number) => number;

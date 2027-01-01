@@ -35,7 +35,7 @@ MANIFEST = json.loads(MANIFEST_PATH.read_text())
 def test_vectors_directory_stays_lean() -> None:
     total_size = sum(p.stat().st_size for p in VECTORS_DIR.iterdir() if p.is_file())
     assert total_size < 150 * 1024, f"vectors dir too large: {total_size} bytes"
-    assert len(MANIFEST) == 8
+    assert len(MANIFEST) == 9
 
 
 def test_reference_decoder_uses_only_stdlib() -> None:
@@ -267,3 +267,27 @@ def test_rvq_model_rejects_hostile_aggregate_symbols_and_zero_block_tokens() -> 
 
     with pytest.raises(ValueError, match="block_tokens must be > 0"):
         REF_DECODE._read_rvq_model(memoryview(buf), 0, len(buf), 16, 13, 32, 0)
+
+
+def test_v3_edge_vector_exercises_escape_and_split_rle_run() -> None:
+    data = memoryview((VECTORS_DIR / "v3_multimodal_edge_u32.tpk").read_bytes())
+    vocab_size = int.from_bytes(data[9:13], "little")
+    prob_bits = data[8]
+    total_tokens = int.from_bytes(data[17:25], "little")
+    block_tokens = int.from_bytes(data[13:17], "little")
+    footer_offset = int.from_bytes(data[-8:], "little")
+    model, _ = REF_DECODE._read_rvq_model(
+        data,
+        REF_DECODE.HEADER_SIZE,
+        footer_offset,
+        vocab_size,
+        prob_bits,
+        total_tokens,
+        block_tokens,
+    )
+    assert model.group_modes == (1, 0)
+    rle_active = set(model.group_models[0].slot_sym)
+    assert (vocab_size + 15) in rle_active
+    assert (vocab_size + 6) in rle_active
+    assert model.group_models[1].has_escape is True
+    assert vocab_size in set(model.group_models[1].slot_sym)

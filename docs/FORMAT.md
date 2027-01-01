@@ -37,8 +37,8 @@ A remote HTTP or S3 reader can seek any block in O(1) range requests:
 | 0 | 4 | `magic` | `[u8; 4]` | Must equal ASCII `"TPK1"` (`0x54 0x50 0x4B 0x31`) |
 | 4 | 2 | `version` | `u16` | Must equal `1` |
 | 6 | 1 | `dtype` | `u8` | `1` = `U16` (little-endian `u16`), `2` = `U32` (little-endian `u32`) |
-| 7 | 1 | `codec` | `u8` | `1` = `RansOrder0`, `2` = `BigramLzRans` |
-| 8 | 1 | `prob_bits` | `u8` | Must be in `8..=14` (`13` required for `BigramLzRans`) |
+| 7 | 1 | `codec` | `u8` | `1` = `RansOrder0`, `2` = `BigramLzRans`, `3` = `MultimodalRvqRans` |
+| 8 | 1 | `prob_bits` | `u8` | Must be in `8..=14` (`13` required for `BigramLzRans` and `MultimodalRvqRans`) |
 | 9 | 4 | `vocab_size` | `u32` | `<= 65_536` for `U16`, `<= 16_777_216` (`MAX_VOCAB_SIZE`) for `U32`; must be `> 0` if `total_tokens > 0` |
 | 13 | 4 | `block_tokens` | `u32` | Must be in `1..=16_777_216` (`MAX_BLOCK_TOKENS`) |
 | 17 | 8 | `total_tokens` | `u64` | Total token count in the shard (`0` allowed for empty shards) |
@@ -204,7 +204,7 @@ Designed for seekable 2D Audio RVQ `[T, Q]` (Mimi/EnCodec/DAC) and 3D Video VQ `
 - Uses the standard `TPK1` header (`prob_bits = 13`, `scale = 8192`), full-stream SHA-256 over the flattened row-major little-endian token stream, per-block CRC-32, `metadata_crc32`, and optional `DOC1` TLV footer.
 - `frame_stride = product(shape_dims[1..]) >= 1` and `block_tokens % frame_stride == 0`, so every block stores an exact integer number of frames (`frames_per_block = block_tokens / frame_stride`).
 
-### `RvqModel` Layout
+### `RvqModel` binary layout
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -212,7 +212,20 @@ Designed for seekable 2D Audio RVQ `[T, Q]` (Mimi/EnCodec/DAC) and 3D Video VQ `
 | `shape_dims` | `[u64 LE; ndims]` | Tensor dimensions; product must equal `header.total_tokens` |
 | `num_groups` | `u16 LE` | `Q` (`1..=32`) for 2D audio RVQ with `Q <= 32`, else `1` |
 | `group_modes` | `[u8; num_groups]` | `0 = Literal`, `1 = TemporalRepeatRle` |
-| `group_tables` | `[FreqModel; num_groups]` | Quantized tables with `ev_vocab = vocab_size` (mode 0) or `vocab_size + 16` (mode 1) |
+| `group_models` | `[FreqModel; num_groups]` | Quantized tables with `ev_vocab = vocab_size` (mode 0) or `vocab_size + NUM_RLE_SYMS` (mode 1) |
+
+Validation rules:
+
+- `ndims` must be `2` or `3`.
+- All spatial/codebook dimensions (`shape_dims[1..]`) must be `> 0`.
+- `frame_stride = product(shape_dims[1..])` (overflow-checked) and `shape_dims[0] * frame_stride == header.total_tokens`.
+- `block_tokens > 0` and `block_tokens % frame_stride == 0`.
+- `MAX_RVQ_GROUPS = 32`: `num_groups` must be in `1..=32` and `num_groups <= frame_stride`.
+- For 3D video shapes (`ndims == 3`), `num_groups` must equal `1`.
+- `MAX_RVQ_TOTAL_MODEL_SYMBOLS = 1 << 22` (`4_194_304`): `num_groups * (vocab_size + NUM_RLE_SYMS + 1) <= 4_194_304`, where `NUM_RLE_SYMS = 16` (caps dense `freqs + cdfs` tables to `<= 32 MiB`, safe on `wasm32`).
+- Each `group_modes[g]` must be `0` (`Literal`) or `1` (`TemporalRepeatRle`).
+- For `TemporalRepeatRle`, `ev_vocab = vocab_size + NUM_RLE_SYMS` must not overflow `u32` and must satisfy `ev_vocab <= MAX_VOCAB_SIZE` (`16_777_216`).
+- If `header.total_tokens > 0`, every group's `FreqModel` must be non-empty.
 
 ### Block Layout (Codec 3)
 
@@ -220,14 +233,37 @@ For each group `g in 0..num_groups` in order, encoding all streams `s` with `s %
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `num_events_g` | `u32 LE` | Number of events in group `g` |
-| `rans_len_g` | `u32 LE` | Byte length of headerless 4-way rANS stream (`16 + 2 * words`) |
-| `extra_len_g` | `u32 LE` | Byte length of LSB-first `extra_bits` stream |
-| `rans_bytes_g` | `[u8; rans_len_g]` | Four initial `u32 LE` states (`>= 1 << 16`) + `u16 LE` renormalization words |
-| `extra_bytes_g` | `[u8; extra_len_g]` | Extra bits for RLE run lengths and `ceil(log2(vocab_size))`-bit escaped literals |
+| `num_events` | `u32 LE` | Number of events in group `g` (`<= F * num_streams_in_group`) |
+| `rans_len` | `u32 LE` | Byte length of headerless 4-way rANS stream (`16 + 2 * words`) |
+| `extra_len` | `u32 LE` | Byte length of LSB-first `extra_bits` stream |
+| `rans_bytes` | `[u8; rans_len]` | Four initial `u32 LE` states (`>= 1 << 16`) + `u16 LE` renormalization words |
+| `extra_bytes` | `[u8; extra_len]` | Extra bits for RLE run lengths and `ceil(log2(vocab_size))`-bit escaped literals |
 
-`TemporalRepeatRle` encodes consecutive repeats of the previous frame's token at the same spatial/codebook position using 16 log-bucketed run-length symbols (`vocab_size..vocab_size + 16`, max run `8194` per symbol):
-- Codes `0..=3`: run lengths `1..=4` (0 extra bits)
-- Codes `4..=15`: base `(5, 7, 11, 19, 35, 67, 131, 259, 515, 1027, 2051, 4099)` with `(1..=12)` extra bits
+Minimum bytes per group is `MIN_V3_GROUP_BYTES = 28` (`12`-byte group header + `16`-byte rANS initial states).
 
-Escaped literals (`ev == escape_sym`, where `escape_sym = ev_vocab`) read exact `vocab_bits = ceil(log2(vocab_size))` raw bits from `extra_bits_g` instead of full 32-bit integers. Minimum bytes per group is `28` (`12`-byte header + `16`-byte rANS initial states).
+Decoders validate `num_events <= F * len(range(g, frame_stride, num_groups))` before allocating event buffers, and verify `rans_len` and `extra_len` fit within the block payload.
+
+`TemporalRepeatRle` encodes consecutive repeats of the previous frame's token at the same spatial/codebook position using `NUM_RLE_SYMS = 16` log-bucketed run-length symbols (`vocab_size..vocab_size + 16`), with maximum single-symbol run length `MAX_RLE_RUN = 8194`:
+
+| Code | Base run | Extra bits | Run range |
+| ---: | ---: | ---: | --- |
+| `0` | `1` | `0` | `1` |
+| `1` | `2` | `0` | `2` |
+| `2` | `3` | `0` | `3` |
+| `3` | `4` | `0` | `4` |
+| `4` | `5` | `1` | `5..=6` |
+| `5` | `7` | `2` | `7..=10` |
+| `6` | `11` | `3` | `11..=18` |
+| `7` | `19` | `4` | `19..=34` |
+| `8` | `35` | `5` | `35..=66` |
+| `9` | `67` | `6` | `67..=130` |
+| `10` | `131` | `7` | `131..=258` |
+| `11` | `259` | `8` | `259..=514` |
+| `12` | `515` | `9` | `515..=1026` |
+| `13` | `1027` | `10` | `1027..=2050` |
+| `14` | `2051` | `11` | `2051..=4098` |
+| `15` | `4099` | `12` | `4099..=8194` |
+
+Runs strictly longer than `MAX_RLE_RUN = 8194` are split into multiple consecutive RLE symbols (for example, a run of `8205` emits `8194` followed by `11`).
+
+Escaped literals (`ev == escape_sym`, where `escape_sym = ev_vocab`) read exact `vocab_bits = ceil(log2(vocab_size))` raw bits from `extra_bytes` (LSB-first) instead of full 32-bit integers. The decoded token must satisfy `tok < vocab_size`. After decoding all streams in a group, all four rANS states must equal `RANS_L = 1 << 16`, `rans_bytes` and `extra_bytes` must be fully consumed, and any trailing padding bits in the final byte of `extra_bytes` must be zero.

@@ -47,6 +47,11 @@ export class WasmTpkDecoder {
             wasm.wasmtpkdecoder_block_sizes(retptr, this.__wbg_ptr);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            if (r3) {
+                throw takeFromExternrefTable0(r2);
+            }
             var v1 = getArrayU32FromWasm0(r0, r1).slice();
             wasm.__wbindgen_export2(r0, r1 * 4, 4);
             return v1;
@@ -112,8 +117,15 @@ export class WasmTpkDecoder {
      * @returns {number | undefined}
      */
     doc_count() {
-        const ret = wasm.wasmtpkdecoder_doc_count(this.__wbg_ptr);
-        return ret === Number.MAX_SAFE_INTEGER ? undefined : ret;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.wasmtpkdecoder_doc_count(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r2 = getDataViewMemory0().getFloat64(retptr + 8 * 1, true);
+            return r0 === 0 ? undefined : r2;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
     }
     /**
      * Returns the token dtype (`"u16"` or `"u32"`).
@@ -199,7 +211,7 @@ export class WasmTpkDecoder {
      */
     num_blocks() {
         const ret = wasm.wasmtpkdecoder_num_blocks(this.__wbg_ptr);
-        return ret >>> 0;
+        return ret;
     }
     /**
      * Parses and validates the trailing 8-byte `footer_offset` against `file_size`.

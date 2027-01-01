@@ -23,6 +23,17 @@ Can a lossless `uint16` representation with shorter sequences (more UTF-8 bytes 
 ## Roadmap
 
 - **Phase 0 (Offline CPU gate — DONE):** Implemented Arm B (`equal_info.py`), verified SHA-256 roundtrip, and ran `bench_phase0.py` on FineWeb (`20 MB` train, `10 MB` disjoint val). Result: `eiw_65k` tightened information std-dev (`1.84` vs `4.25` bits) but failed the sequence-length gate (`3.965` vs `4.417` UTF-8 B/tok, `+11.4%` longer sequences, `1.241x` attention FLOPs) because an unaligned static byte-prefix tree fragments vocab budget across phase-shifted substrings.
-- **Phase 1 (Matched-65k tokenizer suite + `.tpk` shard prep — NEXT):** Build matched `65,536`-vocab `uint16` Standard BPE (Arm A), SuperBPE cross-whitespace BPE (Arm C), and context-conditioned 16-bit Equal-Info Windows (Arm B-v2). Gate: `>= 10%` shorter held-out sequences with SHA-256 bit-exactness, then emit non-repeating FineWeb train/val `.tpk` shards.
-- **Phase 2 (Local GTX 1650 smoke train):** Run a ~10M-parameter GPT smoke train across surviving arms to verify exact byte-level BPB accounting, VRAM instrumentation, and FLOP logging end-to-end before spending Colab GPU hours.
+- **Phase 1 (Matched-65k tokenizer suite + FineWeb gate — DONE):** Implemented `phase1_tokenizers.py` (`BPECodec`, `SuperBPECodec`, `EIWv2Codec`), unit tests (`test_phase1.py`), and `bench_phase1.py` on disjoint FineWeb (`20.00 MB` train, `10.00 MB` val, SHA-256 `33c6e31ef92c`). All arms passed 100% SHA-256 roundtrip and `uint16` bounds; `.tpk` shards verified via `tokpack.TpkShard.verify()`.
+
+| Arm | Vocab | SHA-256 | Val tokens | UTF-8 B/tok | Seq len vs Arm A | Attn FLOPs | Info std (b/tok) | `.tpk` MB | `.tpk` B/tok | Gate (`<= -10%`) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Ref: `gpt2` | 50,257 | PASS | 2,244,106 | 4.456 | +2.28% | 1.046x | 4.28 | 3.00 | 1.337 | REF |
+| Arm A: `bpe_65k` (control) | 65,536 | PASS | 2,194,059 | 4.558 | baseline | 1.000x | 4.34 | 2.99 | 1.363 | CONTROL |
+| Arm C: `superbpe_65k` (s1=45,000) | 65,536 | PASS | 1,655,074 | 6.042 | -24.57% | 0.569x | 2.90 | 2.82 | 1.704 | PASS |
+| Arm B-v2 (word): `eiw_v2_word_65k` | 65,536 | PASS | 2,334,033 | 4.284 | +6.38% | 1.132x | 4.22 | 3.05 | 1.308 | FAIL |
+| Arm B-v2 (cross): `eiw_v2_cross_65k` | 65,536 | PASS | 3,361,072 | 2.975 | +53.19% | 2.347x | 3.74 | 4.02 | 1.196 | FAIL |
+
+  - **Gate outcome:** **Arm C (`superbpe_65k`)** passed decisively (`-24.57%` shorter sequences, `0.569x` implied O(N^2) attention FLOPs, lower info std-dev `2.90` vs `4.34` b/tok, smaller `.tpk` shard `2.82 MB` vs `2.99 MB`, `90.7%` active vocab utilization vs `78.8%`). **Arm B-v2 (word)** improved over Phase 0 (`4.284` vs `3.965` B/tok) by eliminating phase-shifted roots, but still trailed `bpe_65k` (`+6.38%`) because prefix-tree tries reserve slots for intermediate prefixes. **Arm B-v2 (cross)** degraded (`2.975` B/tok, `+53.19%`) because greedy matching falls out of word-boundary phase after mid-word mismatches.
+  - **Next (Phase 2):** Emit non-repeating FineWeb train/val `.tpk` shards for the surviving arms (`bpe_65k` control vs `superbpe_65k`) and run the local GTX 1650 ~10M-param GPT smoke train.
+- **Phase 2 (Local GTX 1650 smoke train):** Run a ~10M-parameter GPT smoke train across surviving arms (`bpe_65k` vs `superbpe_65k`) to verify exact byte-level BPB accounting, VRAM instrumentation, and FLOP logging end-to-end before spending Colab GPU hours.
 - **Phase 3 (Colab L4/A100 controlled 50M–124M run):** Train surviving arms to matched FLOPs on non-repeating FineWeb `.tpk` shards and log held-out BPB vs FLOPs, wall-clock seconds, UTF-8 bytes seen, and peak activation VRAM.

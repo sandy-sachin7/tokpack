@@ -106,5 +106,20 @@
     "tpk_sha256": "a92029079827a60a76b80420bba919181a2a0cf7ae3713f0428b284dfcd3842e",
     "raw_sha256": "83043506d50387522bbbb63e9dfda8c36ea8f83242a0260d8dd4d6638d4c6e19",
     "tpk_bytes": 3943
+  },
+  {
+    "file": "v3_multimodal_edge_u32.tpk",
+    "dtype": "uint32",
+    "codec": "multimodal_rvq",
+    "vocab_size": 80000,
+    "block_tokens": 16500,
+    "total_tokens": 16500,
+    "tensor_shape": [
+      8250,
+      2
+    ],
+    "tpk_sha256": "f7dad0833c4cfe4e022e2896b33a4db2cc643c2061d68ff3321cec971869701b",
+    "raw_sha256": "931b09682282819f36589fff1fc40420d43545d176706e0fc32257976e47816a",
+    "tpk_bytes": 18130
   }
 ]
