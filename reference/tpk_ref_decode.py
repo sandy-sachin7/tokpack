@@ -40,6 +40,7 @@ CODEC_NAMES = {
 
 NUM_RLE_SYMS = 16
 MAX_RVQ_GROUPS = 32
+MAX_RVQ_TOTAL_MODEL_SYMBOLS = 1 << 22
 MIN_V3_GROUP_BYTES = 28
 RLE_BUCKETS = (
     (1, 0),
@@ -194,6 +195,8 @@ def _read_rvq_model(
         raise ValueError(
             f"shape product {shape_dims[0] * frame_stride} != total_tokens {total_tokens}"
         )
+    if block_tokens <= 0:
+        raise ValueError("block_tokens must be > 0")
     if block_tokens % frame_stride != 0:
         raise ValueError(
             f"block_tokens {block_tokens} not divisible by frame_stride {frame_stride}"
@@ -209,6 +212,13 @@ def _read_rvq_model(
         raise ValueError(f"num_groups {num_groups} exceeds frame_stride {frame_stride}")
     if ndims == 3 and num_groups != 1:
         raise ValueError(f"3D shape requires num_groups=1, got {num_groups}")
+
+    max_ev_vocab = vocab_size + NUM_RLE_SYMS + 1
+    if num_groups * max_ev_vocab > MAX_RVQ_TOTAL_MODEL_SYMBOLS:
+        raise ValueError(
+            f"aggregate RVQ model symbols ({num_groups} * {max_ev_vocab}) "
+            f"exceed maximum {MAX_RVQ_TOTAL_MODEL_SYMBOLS}"
+        )
 
     if pos + num_groups > end:
         raise ValueError("unexpected EOF reading RvqModel group_modes")
@@ -269,6 +279,9 @@ def _decode_rvq_block(
         mode = model.group_modes[g]
         fm = model.group_models[g]
         escape_sym = vocab_size if mode == 0 else vocab_size + NUM_RLE_SYMS
+        max_events = f * len(range(g, fs, ng))
+        if num_events > max_events:
+            raise ValueError("corrupt v3 block: num_events exceeds group capacity")
         events = _decode_events_rans(rans_slice, num_events, fm)
         br = BitReader(extra_slice)
         ev_idx = 0

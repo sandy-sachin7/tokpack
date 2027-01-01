@@ -4,6 +4,23 @@ All notable changes to `tokpack` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2027-01-02
+
+### Fixed
+
+- **Remote prefetcher fork safety & concurrency (`crates/core/src/remote.rs`)**:
+  - Prevented forked-child deadlocks by forgetting parent-owned Tokio `Runtime` and `ObjectStore` instances on both post-fork replacement and `Drop` when `pid != std::process::id()`, with zero `unsafe`.
+  - Shared one shard-wide `Semaphore` across overlapping `prefetch_ranges`, `prefetch_ranges_async`, and demand reads (rebuilt after fork), added `InFlightGuard` panic cleanup, and precomputed the increasing offset prefix in O(n) inside `infer_payload_start_from_footer`.
+- **Distributed loader checkpointing & packed prefetch (`python/tokpack/engine.py`)**:
+  - Fingerprinted loader config (`mode`, `seq_len`, `batch_size`, `eos_token_id`) plus each shard's `[sha256, total_tokens, doc_count, doc_bounds_hash]` in `state_dict()` and enforced it in `load_state_dict()`.
+  - Simulated packed-mode `_prefetch_ahead` across `batch_size * seq_len` tokens using O(1) `DOC1` document ranges.
+- **Multimodal codec, reference decoder, & WASM hardening (`crates/core/src/multimodal.rs`, `reference/tpk_ref_decode.py`, `crates/wasm/src/lib.rs`)**:
+  - Bounded untrusted `num_events` in both Rust (`try_reserve_exact` + `MAX_BLOCK_TOKENS`) and Python (`max_events` check before allocation) to prevent OOM on corrupt v3 blocks.
+  - Enforced `MAX_RVQ_TOTAL_MODEL_SYMBOLS = 1 << 22` across groups in both Rust and Python before allocating group frequency tables, and checked `out.len() == num_tokens` in `RvqModel::decode_block_u16`.
+  - Added `RvqModel::validate()` (checking group counts, `vocab_bits`, and per-group `freqs`/`cdfs` table lengths) before encoding or decoding.
+  - Updated `WasmTpkDecoder::block_sizes` to propagate errors as `Result<Vec<u32>, JsValue>` and avoided `u32` narrowing on `num_blocks` and `doc_count`.
+- **CI**: pinned `thiserror 2.0.12` on the Rust `1.80.0` MSRV job and isolated the Linux `os.fork()` test in a clean subprocess.
+
 ## [2.0.0] - 2026-12-29
 
 ### Added

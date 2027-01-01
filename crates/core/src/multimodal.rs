@@ -19,6 +19,10 @@ pub const MAX_RLE_RUN: u32 = 8194;
 /// Maximum per-codebook groups for 2D `[T, Q]` audio RVQ shards.
 pub const MAX_RVQ_GROUPS: usize = 32;
 
+/// Aggregate cap on model symbols across all RVQ groups (`4,194,304`),
+/// bounding dense `freqs + cdfs` tables to `<= 32 MiB` (safe even on `wasm32`).
+pub const MAX_RVQ_TOTAL_MODEL_SYMBOLS: u64 = 1 << 22;
+
 /// Minimum bytes per group inside a `CodecId::MultimodalRvqRans` block:
 /// `num_events (4) + rans_len (4) + extra_len (4) + 4 initial rANS states (16)`.
 pub const MIN_V3_GROUP_BYTES: u64 = 28;
@@ -243,6 +247,12 @@ impl RvqModel {
             .map_err(|_| TokpackError::InvalidModel("token count exceeds u64".to_string()))?;
         let frame_stride = validate_shape(shape, total_tokens, block_tokens)?;
         let num_groups = default_num_groups(shape);
+        let max_ev_vocab = u64::from(vocab_size) + u64::from(NUM_RLE_SYMS) + 1;
+        if u64::from(num_groups).saturating_mul(max_ev_vocab) > MAX_RVQ_TOTAL_MODEL_SYMBOLS {
+            return Err(TokpackError::InvalidModel(format!(
+                "aggregate RVQ model symbols ({num_groups} * {max_ev_vocab}) exceed maximum {MAX_RVQ_TOTAL_MODEL_SYMBOLS}"
+            )));
+        }
         let ng = num_groups as usize;
         let vb = vocab_bits(vocab_size);
 
@@ -310,6 +320,9 @@ impl RvqModel {
             }
         }
 
+        let rle_fits = vocab_size
+            .checked_add(NUM_RLE_SYMS)
+            .is_some_and(|v| v <= MAX_VOCAB_SIZE);
         let mut group_modes = Vec::with_capacity(ng);
         for g in 0..ng {
             let rate = if repeat_total[g] == 0 {
@@ -317,7 +330,7 @@ impl RvqModel {
             } else {
                 repeat_hits[g] as f64 / repeat_total[g] as f64
             };
-            let mode = if rate >= TEMPORAL_REPEAT_THRESHOLD {
+            let mode = if rle_fits && rate >= TEMPORAL_REPEAT_THRESHOLD {
                 RvqGroupMode::TemporalRepeatRle
             } else {
                 RvqGroupMode::Literal
@@ -489,6 +502,13 @@ impl RvqModel {
             )));
         }
 
+        let max_ev_vocab = u64::from(vocab_size) + u64::from(NUM_RLE_SYMS) + 1;
+        if u64::from(num_groups).saturating_mul(max_ev_vocab) > MAX_RVQ_TOTAL_MODEL_SYMBOLS {
+            return Err(TokpackError::InvalidModel(format!(
+                "aggregate RVQ model symbols ({num_groups} * {max_ev_vocab}) exceed maximum {MAX_RVQ_TOTAL_MODEL_SYMBOLS}"
+            )));
+        }
+
         let ng = num_groups as usize;
         let mut mode_bytes = vec![0u8; ng];
         r.read_exact(&mut mode_bytes)?;
@@ -503,9 +523,15 @@ impl RvqModel {
             let ev_vocab = match mode {
                 RvqGroupMode::Literal => vocab_size,
                 RvqGroupMode::TemporalRepeatRle => {
-                    vocab_size.checked_add(NUM_RLE_SYMS).ok_or_else(|| {
+                    let v = vocab_size.checked_add(NUM_RLE_SYMS).ok_or_else(|| {
                         TokpackError::InvalidModel("ev_vocab overflows u32".to_string())
-                    })?
+                    })?;
+                    if v > MAX_VOCAB_SIZE {
+                        return Err(TokpackError::InvalidModel(format!(
+                            "ev_vocab {v} exceeds maximum {MAX_VOCAB_SIZE}"
+                        )));
+                    }
+                    v
                 }
             };
             let fm = FreqModel::read_from(r, ev_vocab, prob_bits)?;
@@ -537,8 +563,59 @@ impl RvqModel {
         })
     }
 
+    /// Validates structural invariants of this `RvqModel`.
+    pub fn validate(&self) -> Result<(), TokpackError> {
+        let ng = self.num_groups as usize;
+        if ng == 0 || ng > MAX_RVQ_GROUPS {
+            return Err(TokpackError::InvalidModel(format!(
+                "num_groups {ng} outside 1..={MAX_RVQ_GROUPS}"
+            )));
+        }
+        if self.frame_stride == 0 || (self.num_groups as u64) > self.frame_stride {
+            return Err(TokpackError::InvalidModel(format!(
+                "invalid frame_stride {} for num_groups {}",
+                self.frame_stride, self.num_groups
+            )));
+        }
+        if self.group_modes.len() != ng
+            || self.group_models.len() != ng
+            || self.group_tables.len() != ng
+        {
+            return Err(TokpackError::InvalidModel(format!(
+                "group vector length mismatch for num_groups={ng}: modes={}, models={}, tables={}",
+                self.group_modes.len(),
+                self.group_models.len(),
+                self.group_tables.len()
+            )));
+        }
+        if self.vocab_bits != vocab_bits(self.vocab_size) {
+            return Err(TokpackError::InvalidModel(format!(
+                "vocab_bits {} does not match vocab_size {}",
+                self.vocab_bits, self.vocab_size
+            )));
+        }
+        for g in 0..ng {
+            let ev_vocab = match self.group_modes[g] {
+                RvqGroupMode::Literal => self.vocab_size as usize,
+                RvqGroupMode::TemporalRepeatRle => self.vocab_size as usize + NUM_RLE_SYMS as usize,
+            };
+            let fm = &self.group_models[g];
+            let expected_freqs = ev_vocab + 1;
+            if fm.freqs.len() != expected_freqs || fm.cdfs.len() != expected_freqs + 1 {
+                return Err(TokpackError::InvalidModel(format!(
+                    "group {g} FreqModel table length mismatch: freqs={} (expected {expected_freqs}), cdfs={} (expected {})",
+                    fm.freqs.len(),
+                    fm.cdfs.len(),
+                    expected_freqs + 1
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Encodes one block of `F = tokens.len() / frame_stride` row-major frames.
     pub fn encode_block(&self, tokens: &[u32]) -> Result<Vec<u8>, TokpackError> {
+        self.validate()?;
         let fs = self.frame_stride as usize;
         if fs == 0 || tokens.len() % fs != 0 {
             return Err(TokpackError::CorruptBlock(0));
@@ -669,8 +746,13 @@ impl RvqModel {
         num_tokens: usize,
         out: &mut [u32],
     ) -> Result<(), TokpackError> {
+        self.validate()?;
         let fs = self.frame_stride as usize;
-        if out.len() != num_tokens || fs == 0 || num_tokens % fs != 0 {
+        if out.len() != num_tokens
+            || num_tokens > crate::format::MAX_BLOCK_TOKENS as usize
+            || fs == 0
+            || num_tokens % fs != 0
+        {
             return Err(TokpackError::CorruptBlock(0));
         }
         let f = num_tokens / fs;
@@ -805,6 +887,13 @@ impl RvqModel {
         num_tokens: usize,
         out: &mut [u16],
     ) -> Result<(), TokpackError> {
+        if out.len() != num_tokens {
+            return Err(TokpackError::CorruptBlock(0));
+        }
+        self.validate()?;
+        if num_tokens > crate::format::MAX_BLOCK_TOKENS as usize {
+            return Err(TokpackError::CorruptBlock(0));
+        }
         if self.vocab_size > 65_536 {
             return Err(TokpackError::InvalidModel(format!(
                 "vocab_size {} exceeds U16 maximum 65536",
@@ -892,9 +981,10 @@ fn decode_events_rans(
     let mut word_pos = 0usize;
 
     out.clear();
-    out.resize(num_events, 0);
+    out.try_reserve_exact(num_events)
+        .map_err(|_| TokpackError::CorruptBlock(0))?;
 
-    for (i, dst) in out.iter_mut().enumerate() {
+    for i in 0..num_events {
         let lane = i & 3;
         let mut s = states[lane];
         let d = slots[(s as usize) & mask];
@@ -908,7 +998,7 @@ fn decode_events_rans(
             s = (s << 16) | u32::from(w);
         }
         states[lane] = s;
-        *dst = d.sym;
+        out.push(d.sym);
     }
 
     if word_pos != words_bytes.len() || states != [RANS_L; 4] {
@@ -1005,5 +1095,90 @@ mod tests {
         let mut vdec = vec![0u32; 8 * 16];
         vmodel.decode_block_u32(&vblk, 8 * 16, &mut vdec).unwrap();
         assert_eq!(vdec, &vtokens[..8 * 16]);
+    }
+
+    #[test]
+    fn test_corrupt_num_events_rejected_without_oom() {
+        let shape = [16u64, 4];
+        let tokens: Vec<u32> = (0..(16 * 4)).map(|i| (i % 16) as u32).collect();
+        let model = RvqModel::train(&tokens, &shape, 64, V3_PROB_BITS, 8 * 4).unwrap();
+        let mut blk = model.encode_block(&tokens[..8 * 4]).unwrap();
+        // Overwrite group 0's num_events with u32::MAX.
+        blk[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        let mut out = vec![0u32; 8 * 4];
+        let err = model.decode_block_u32(&blk, 8 * 4, &mut out).unwrap_err();
+        assert!(matches!(err, TokpackError::CorruptBlock(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn test_decode_block_u16_rejects_mismatched_out_len() {
+        let shape = [16u64, 4];
+        let tokens: Vec<u32> = (0..(16 * 4)).map(|i| (i % 16) as u32).collect();
+        let num_tokens = 8 * 4;
+        let model = RvqModel::train(&tokens, &shape, 64, V3_PROB_BITS, num_tokens as u32).unwrap();
+        let blk = model.encode_block(&tokens[..num_tokens]).unwrap();
+
+        let mut short = vec![0u16; num_tokens - 1];
+        assert!(matches!(
+            model.decode_block_u16(&blk, num_tokens, &mut short),
+            Err(TokpackError::CorruptBlock(_))
+        ));
+
+        let mut long = vec![0u16; num_tokens + 1];
+        assert!(matches!(
+            model.decode_block_u16(&blk, num_tokens, &mut long),
+            Err(TokpackError::CorruptBlock(_))
+        ));
+    }
+
+    #[test]
+    fn test_hostile_aggregate_model_symbols_rejected() {
+        let mut raw = Vec::new();
+        raw.push(2u8); // ndims = 2
+        raw.extend_from_slice(&1u64.to_le_bytes()); // T = 1
+        raw.extend_from_slice(&32u64.to_le_bytes()); // Q = 32
+        raw.extend_from_slice(&32u16.to_le_bytes()); // num_groups = 32
+        raw.extend_from_slice(&[0u8; 32]); // group_modes
+
+        let err = RvqModel::read_from(
+            &mut std::io::Cursor::new(&raw),
+            1 << 20,
+            V3_PROB_BITS,
+            32,
+            32,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
+
+        let train_err =
+            RvqModel::train(&[0u32; 32], &[1, 32], 1 << 20, V3_PROB_BITS, 32).unwrap_err();
+        assert!(
+            matches!(train_err, TokpackError::InvalidModel(_)),
+            "got {train_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_malformed_rvq_model_fails_validate_without_panic() {
+        let shape = [16u64, 4];
+        let tokens: Vec<u32> = (0..(16 * 4)).map(|i| (i % 16) as u32).collect();
+        let mut model = RvqModel::train(&tokens, &shape, 64, V3_PROB_BITS, 8 * 4).unwrap();
+        let blk = model.encode_block(&tokens[..8 * 4]).unwrap();
+
+        let mut cleared_cdfs = model.clone();
+        cleared_cdfs.group_models[0].cdfs.clear();
+        let enc_err = cleared_cdfs.encode_block(&tokens[..8 * 4]).unwrap_err();
+        assert!(
+            matches!(enc_err, TokpackError::InvalidModel(_)),
+            "got {enc_err:?}"
+        );
+
+        model.group_modes.pop();
+        model.group_tables.pop();
+
+        let mut out = vec![0u32; 8 * 4];
+        let err = model.decode_block_u32(&blk, 8 * 4, &mut out).unwrap_err();
+        assert!(matches!(err, TokpackError::InvalidModel(_)), "got {err:?}");
     }
 }

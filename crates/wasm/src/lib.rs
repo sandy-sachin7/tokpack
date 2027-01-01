@@ -86,8 +86,8 @@ impl WasmTpkDecoder {
         self.inner.header().total_tokens as f64
     }
 
-    pub fn num_blocks(&self) -> u32 {
-        self.inner.header().num_blocks as u32
+    pub fn num_blocks(&self) -> f64 {
+        self.inner.header().num_blocks as f64
     }
 
     pub fn payload_start(&self) -> f64 {
@@ -98,8 +98,8 @@ impl WasmTpkDecoder {
         self.inner.file_len() as f64
     }
 
-    pub fn doc_count(&self) -> Option<u32> {
-        self.inner.doc_count().map(|n| n as u32)
+    pub fn doc_count(&self) -> Option<f64> {
+        self.inner.doc_count().map(|n| n as f64)
     }
 
     pub fn tensor_shape(&self) -> Option<Vec<f64>> {
@@ -132,15 +132,19 @@ impl WasmTpkDecoder {
     }
 
     /// Returns the compressed byte length of every block in the shard.
-    pub fn block_sizes(&self) -> Vec<u32> {
+    pub fn block_sizes(&self) -> Result<Vec<u32>, JsValue> {
         let num_blocks = self.inner.header().num_blocks;
-        let mut sizes = Vec::with_capacity(num_blocks as usize);
+        let cap = usize::try_from(num_blocks)
+            .map_err(|_| to_js_err(format!("num_blocks {num_blocks} exceeds usize")))?;
+        let mut sizes = Vec::with_capacity(cap);
         for i in 0..num_blocks {
-            if let Ok((start, end)) = self.inner.block_byte_range(i) {
-                sizes.push((end - start).min(u64::from(u32::MAX)) as u32);
-            }
+            let (start, end) = self.inner.block_byte_range(i).map_err(to_js_err)?;
+            let len = u32::try_from(end - start).map_err(|_| {
+                to_js_err(format!("block {i} size {} exceeds u32::MAX", end - start))
+            })?;
+            sizes.push(len);
         }
-        sizes
+        Ok(sizes)
     }
 
     /// Decodes a pre-fetched compressed block payload into `u32` token IDs (works for both `u16` and `u32` shards).

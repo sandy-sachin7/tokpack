@@ -227,3 +227,43 @@ def test_cli_reports_doc_count_for_doc1_vector() -> None:
     header, _ = REF_DECODE.decode_tpk_file(vec)
     assert header["doc_count"] == 8
     assert header["doc_lengths"] == [1, 300, 500, 1234, 65, 2000, 900, 1000]
+
+
+def test_rvq_corrupt_num_events_rejected_without_oom() -> None:
+    import struct
+
+    fm = REF_DECODE.FreqModel(
+        prob_bits=8,
+        vocab_size=16,
+        is_empty=False,
+        has_escape=False,
+        slot_sym=(0,) * 256,
+        slot_freq=(256,) * 256,
+        slot_off=tuple(range(256)),
+    )
+    model = REF_DECODE.RvqModel(
+        shape_dims=(4, 2),
+        frame_stride=2,
+        vocab_size=16,
+        vocab_bits=4,
+        num_groups=2,
+        group_modes=(0, 0),
+        group_models=(fm, fm),
+    )
+    # Group 0 claims num_events = u32::MAX with minimal valid payload lengths.
+    bad_group0 = struct.pack("<3I", 0xFFFFFFFF, 16, 0) + struct.pack("<4I", *([1 << 16] * 4))
+    bad_group1 = struct.pack("<3I", 0, 16, 0) + struct.pack("<4I", *([1 << 16] * 4))
+    payload = memoryview(bad_group0 + bad_group1)
+    with pytest.raises(ValueError, match="num_events exceeds group capacity"):
+        REF_DECODE._decode_rvq_block(payload, 8, model)
+
+
+def test_rvq_model_rejects_hostile_aggregate_symbols_and_zero_block_tokens() -> None:
+    import struct
+
+    buf = struct.pack("<BQQH", 2, 1, 32, 32) + bytes(32)
+    with pytest.raises(ValueError, match="aggregate RVQ model symbols"):
+        REF_DECODE._read_rvq_model(memoryview(buf), 0, len(buf), 1 << 20, 13, 32, 32)
+
+    with pytest.raises(ValueError, match="block_tokens must be > 0"):
+        REF_DECODE._read_rvq_model(memoryview(buf), 0, len(buf), 16, 13, 32, 0)

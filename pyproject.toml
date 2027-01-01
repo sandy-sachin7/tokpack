@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "tokpack"
-version = "2.0.0"
+version = "2.0.1"
 description = "Seekable lossless storage and HTTP/S3 range streaming engine for LLM and multimodal token shards (Rust + Python .tpk)"
 readme = "README.md"
 license = { file = "LICENSE" }
