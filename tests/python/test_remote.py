@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -606,63 +607,91 @@ def test_remote_rust_file_scheme_and_doc1(tmp_path: Path) -> None:
         np.testing.assert_array_equal(remote.read_doc(1), arr[2048:])
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires Unix os.fork")
+@pytest.mark.skipif(
+    not hasattr(os, "fork") or sys.platform == "darwin",
+    reason="os.fork() with reqwest/CoreFoundation is unsupported on Windows and macOS (which defaults to spawn)",
+)
 def test_remote_rust_fork_safe_read_and_drop(tmp_path: Path) -> None:
     arr = _sample_u32(25_000, vocab_size=131072, seed=42)
     tpk_path = tmp_path / "fork.tpk"
+    expected_path = tmp_path / "expected.npy"
+    np.save(expected_path, arr)
     tokpack.encode_array(arr, tpk_path, vocab_size=131072, block_tokens=1024)
 
-    def _wait_child(pid: int, timeout: float = 5.0) -> int:
-        deadline = time.monotonic() + timeout
-        while True:
-            got_pid, status = os.waitpid(pid, os.WNOHANG)
-            if got_pid == pid:
-                if os.WIFEXITED(status):
-                    return os.WEXITSTATUS(status)
-                return -1
-            if time.monotonic() >= deadline:
-                os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
-                pytest.fail(f"forked child {pid} hung for > {timeout}s")
-            time.sleep(0.02)
+    child_script = """
+import gc, os, signal, sys, time
+import numpy as np
+import tokpack
+
+url = sys.argv[1]
+arr = np.load(sys.argv[2])
+
+def wait_child(pid, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        got_pid, status = os.waitpid(pid, os.WNOHANG)
+        if got_pid == pid:
+            if os.WIFEXITED(status):
+                return os.WEXITSTATUS(status)
+            return -os.WTERMSIG(status)
+        if time.monotonic() >= deadline:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            raise RuntimeError(f"forked child {pid} hung for > {timeout}s")
+        time.sleep(0.02)
+
+remote = tokpack.open_remote(url, cache_blocks=16, backend="rust")
+try:
+    # Warm Tokio runtime and LRU cache in parent.
+    np.testing.assert_array_equal(remote.read_range(0, 1024), arr[:1024])
+
+    # Child 1: read a range AND drop/close the shard in the child.
+    pid1 = os.fork()
+    if pid1 == 0:
+        code = 0
+        try:
+            data = remote.read_range(1024, 1024)
+            if not np.array_equal(data, arr[1024:2048]):
+                code = 2
+            remote.close()
+            del remote
+            gc.collect()
+        except BaseException:
+            code = 3
+        os._exit(code)
+    rc1 = wait_child(pid1)
+    assert rc1 == 0, f"child1 exited with {rc1}"
+
+    # Child 2: do NOT read, just drop/close the inherited shard and exit.
+    pid2 = os.fork()
+    if pid2 == 0:
+        code = 0
+        try:
+            remote.close()
+            del remote
+            gc.collect()
+        except BaseException:
+            code = 3
+        os._exit(code)
+    rc2 = wait_child(pid2)
+    assert rc2 == 0, f"child2 exited with {rc2}"
+finally:
+    remote.close()
+"""
 
     with _RangeFixtureServer({"fork.tpk": tpk_path}) as srv:
         url = f"{srv.base_url}/fork.tpk"
-        remote = tokpack.open_remote(url, cache_blocks=16, backend="rust")
-        try:
-            # Warm Tokio runtime and LRU cache in parent.
-            np.testing.assert_array_equal(remote.read_range(0, 1024), arr[:1024])
-
-            # Child 1: read a range AND drop/close the shard in the child.
-            pid1 = os.fork()
-            if pid1 == 0:
-                code = 0
-                try:
-                    data = remote.read_range(1024, 1024)
-                    if not np.array_equal(data, arr[1024:2048]):
-                        code = 2
-                    remote.close()
-                    del remote
-                    gc.collect()
-                except BaseException:
-                    code = 3
-                os._exit(code)
-            assert _wait_child(pid1, timeout=5.0) == 0
-
-            # Child 2: do NOT read, just drop/close the inherited shard and exit.
-            pid2 = os.fork()
-            if pid2 == 0:
-                code = 0
-                try:
-                    remote.close()
-                    del remote
-                    gc.collect()
-                except BaseException:
-                    code = 3
-                os._exit(code)
-            assert _wait_child(pid2, timeout=5.0) == 0
-        finally:
-            remote.close()
+        env = dict(os.environ, NO_PROXY="127.0.0.1,localhost")
+        proc = subprocess.run(
+            [sys.executable, "-c", child_script, url, str(expected_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20.0,
+        )
+        assert proc.returncode == 0, (
+            f"fork test failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+        )
 
 
 

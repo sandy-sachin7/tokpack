@@ -39,6 +39,12 @@ jobs:
         if: matrix.toolchain == 'stable'
         run: cargo fmt --check
 
+      - name: Pin MSRV-compatible transitive deps for Rust 1.80.0
+        if: matrix.toolchain == '1.80.0'
+        run: |
+          cargo generate-lockfile
+          cargo update thiserror --precise 2.0.12
+
       - name: Check minimal tokpack-core (no default features)
         run: cargo check -p tokpack-core --no-default-features
 
